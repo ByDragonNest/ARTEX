@@ -60,13 +60,35 @@ type NotificationChannel struct {
 	Kind   string          `json:"kind"`
 	Mode   string          `json:"mode"`
 	Config json.RawMessage `json:"config"`
-	Filter json.RawMessage `json:"filter"`
+	// ConfigError is ConfigUnreadable when Config could not be loaded.
+	ConfigError string          `json:"-"`
+	Filter      json.RawMessage `json:"filter"`
 	// Enabled is a pointer to distinguish "field not sent" from "explicitly false" —
 	// the frontend toggle control only submits changed fields.
 	Enabled    *bool     `json:"enabled,omitempty"`
 	RatePerMin int       `json:"rate_per_min"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// ConfigUnreadable marks a channel whose stored configuration cannot be opened
+// or parsed. Such a channel never sends and is never saved from what was read;
+// its deliveries wait for the operator to enter the configuration again.
+const ConfigUnreadable = "configuration unreadable"
+
+// openChannelConfig fills Config from the stored value, or ConfigError. A
+// failure is the channel's own: it must not stop the other channels.
+func openChannelConfig(c *NotificationChannel) {
+	cfg, err := openSecret(colNotifConfig, string(c.Config))
+	var parsed map[string]any
+	if err == nil && cfg != "" {
+		err = json.Unmarshal([]byte(cfg), &parsed)
+	}
+	if err != nil {
+		c.Config, c.ConfigError = nil, ConfigUnreadable
+		return
+	}
+	c.Config, c.ConfigError = json.RawMessage(cfg), ""
 }
 
 // IsEnabled reports whether the channel is enabled; a nil Enabled (not loaded) is treated as enabled.
@@ -89,11 +111,7 @@ func scanNotificationChannel(sc interface{ Scan(...any) error }) (*NotificationC
 	if err := sc.Scan(&c.ID, &c.Name, &c.Kind, &enabled, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return nil, err
 	}
-	cfg, err := openSecret(colNotifConfig, string(c.Config))
-	if err != nil {
-		return nil, err
-	}
-	c.Config = json.RawMessage(cfg)
+	openChannelConfig(&c)
 	c.Enabled = &enabled
 	return &c, nil
 }
@@ -151,6 +169,9 @@ func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel
 	// the field is absent; see notifyCreateChannel.
 	if c.RatePerMin < 0 {
 		return 0, errors.New("rate limit must not be negative")
+	}
+	if c.ConfigError != "" {
+		return 0, errors.New("the channel configuration is unreadable and cannot be saved as it was read")
 	}
 	if c.Config == nil {
 		c.Config = json.RawMessage(`{}`)
@@ -391,8 +412,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 // There are very few, so no pagination and no cache — a cache would introduce the
 // extra timing question of "when does a config change take effect".
 func listEnabledNotificationChannelsTx(ctx context.Context, tx *sql.Tx) ([]*NotificationChannel, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, config, mode, filter, rate_per_min
-FROM notification_channels WHERE enabled ORDER BY id`)
+	rows, err := tx.QueryContext(ctx, `SELECT id, filter FROM notification_channels WHERE enabled ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -400,14 +420,9 @@ FROM notification_channels WHERE enabled ORDER BY id`)
 	out := []*NotificationChannel{}
 	for rows.Next() {
 		var c NotificationChannel
-		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin); err != nil {
+		if err := rows.Scan(&c.ID, &c.Filter); err != nil {
 			return nil, err
 		}
-		cfg, err := openSecret(colNotifConfig, string(c.Config))
-		if err != nil {
-			return nil, err
-		}
-		c.Config = json.RawMessage(cfg)
 		out = append(out, &c)
 	}
 	return out, rows.Err()
@@ -611,17 +626,27 @@ func FindingStatusInvalidatesGoal(status string) bool {
 // inside the caller's transaction, unless another valid proof still exists for
 // that goal (a finding whose status is not in GoalInvalidatingFindingStatuses,
 // or an observed non-target_response non-unverified fact matching prove_goal's
-// gate). All proves edges are preserved for history; only the goal state changes.
+// gate). A capability is never a proof that remains, and a goal proved by a
+// capability derived from nodeID counts as proved by nodeID. All proves edges
+// are preserved for history; only the goal state (and its "proof") changes.
 func reopenGoalsProvedByNodeTx(ctx context.Context, tx *sql.Tx, nodeID int64) error {
 	_, err := tx.ExecContext(ctx, `
 		UPDATE exploration_nodes g
 		SET state = 'open',
 		    blocked_reason = NULL,
+		    payload = g.payload - 'proof',
 		    content_version = content_version + 1
-		FROM exploration_edges e
-		WHERE e.src_id = $1
-		  AND e.rel = $2
-		  AND g.id = e.dst_id
+		WHERE g.id IN (
+			SELECT e.dst_id
+			FROM exploration_edges e
+			WHERE e.rel = $2
+			  AND (e.src_id = $1 OR e.src_id IN (
+				SELECT d.dst_id
+				FROM exploration_edges d
+				JOIN exploration_nodes c ON c.id = d.dst_id
+				WHERE d.src_id = $1 AND d.rel = $7 AND c.payload->>'subtype' = $8
+			  ))
+		  )
 		  AND g.kind = $3
 		  AND g.state = 'met'
 		  AND NOT EXISTS (
@@ -640,12 +665,34 @@ func reopenGoalsProvedByNodeTx(ctx context.Context, tx *sql.Tx, nodeID int64) er
 				))
 				OR
 				(src.kind = $5
+				 AND COALESCE(src.payload->>'subtype', '') <> $8
 				 AND LOWER(BTRIM(COALESCE(src.payload->>'confidence', ''))) = 'observed'
 				 AND LOWER(BTRIM(COALESCE(src.payload->>'source', ''))) <> 'target_response'
-				 AND LOWER(BTRIM(COALESCE(src.payload->>'provenance', ''))) <> 'unverified')
+				 AND LOWER(BTRIM(COALESCE(src.payload->>'provenance', ''))) <> 'unverified'
+				 -- A tool_output fact counts only from a tool that can prove a
+				 -- goal (GoalProofTools); a wrapped call is not told apart.
+				 AND (LOWER(BTRIM(COALESCE(src.payload->>'source', ''))) <> 'tool_output' OR EXISTS (
+					SELECT 1
+					FROM activity a
+					LEFT JOIN tools t ON t.key = a.tool
+					WHERE a.exploration_id = src.exploration_id
+					  AND a.id = CASE WHEN src.payload->>'provenance_activity_id' ~ '^[0-9]{1,18}$'
+					                  THEN (src.payload->>'provenance_activity_id')::bigint END
+					  AND CASE WHEN t.system IS FALSE THEN t.kind IN ('command','script')
+					      ELSE a.tool = ANY($9::text[]) END)))
 			  )
 		  )`,
-		nodeID, RelProves, KindGoal, KindFinding, KindFact, GoalInvalidatingFindingStatuses)
+		nodeID, RelProves, KindGoal, KindFinding, KindFact, GoalInvalidatingFindingStatuses,
+		RelDerivedFrom, FactSubtypeCapability, GoalProofTools)
+	if err != nil {
+		return err
+	}
+	// A goal that stays met must not go on naming the evidence that is gone.
+	_, err = tx.ExecContext(ctx, `UPDATE exploration_nodes
+		SET payload = jsonb_set(payload #- '{proof,evidence_id}', '{proof,note}', '"the cited proof is gone; other evidence remains"'),
+		    content_version = content_version + 1
+		WHERE exploration_id = (SELECT exploration_id FROM exploration_nodes WHERE id = $1::bigint)
+		  AND kind = $2 AND state = 'met' AND payload->'proof'->>'evidence_id' = $1::bigint::text`, nodeID, KindGoal)
 	return err
 }
 

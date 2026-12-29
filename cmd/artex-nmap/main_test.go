@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -398,5 +399,33 @@ func TestWorkerImageInstallsTaskProxyScan(t *testing.T) {
 		if !strings.Contains(df, want) {
 			t.Fatalf("Dockerfile.worker lacks %q", want)
 		}
+	}
+}
+
+// A global proxy that does not answer says nothing about the port.
+func TestDeadGlobalProxyIsInconclusive(t *testing.T) {
+	useServices(t)
+	pol, err := sandbox.NewEgressPolicy("t1", nil, []string{"10.1.2.3/32"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, err := egressroute.New("socks5://10.9.9.9:1080", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.Route = &route
+	pol.ProxyHop = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("down") }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = sandbox.NewEgressProxy(pol).ServeSOCKS5(ctx, ln) }()
+	t.Cleanup(func() { cancel(); _ = ln.Close() })
+	var out, errOut bytes.Buffer
+	run([]string{"-p", "80", "10.1.2.3"}, envOf(map[string]string{"ALL_PROXY": "socks5h://" + ln.Addr().String()}), &out, &errOut)
+	m := portLine.FindStringSubmatch(out.String())
+	if m == nil || m[2] != stateUnknown {
+		t.Fatalf("output = %s %s", out.String(), errOut.String())
 	}
 }

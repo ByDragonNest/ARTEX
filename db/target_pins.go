@@ -288,7 +288,7 @@ func (d *DB) FindOrCreateTargetRequest(r TargetRequest) (id int64, created bool,
 	if err := r.Scope.check(); err != nil {
 		return 0, false, err
 	}
-	raw := json.RawMessage(r.ToolInput)
+	raw := json.RawMessage(RedactToolInput(r.ToolName, r.ToolInput))
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
@@ -368,19 +368,14 @@ func (d *DB) ResolveTargetRequestWith(id int64, allowed bool, approver, remoteAd
 // decisionActor is who settles a target request: a human, named by the subject
 // of the session token and the remote address of the request, or Turbo.
 type decisionActor struct {
-	class      string // human | turbo
+	class      string // human
 	approver   string
 	remoteAddr string
 }
 
 // resolveTargetRequest is the one transaction that settles an open target
-// request, for a human and for Turbo alike. Turbo only ever allows, and only
-// while the task of the request is in Turbo mode: the task row is locked first,
-// as a switch of the mode locks it, so a decision never commits after the
-// switch off did. A request Turbo may not decide is left as it was
-// (ErrTurboNotApplied).
+// request. Only a person decides one: Turbo has no path into it.
 func (d *DB) resolveTargetRequest(id int64, allowed bool, by decisionActor, resolved *TargetAddresses) (pin *TargetPin, ok bool, err error) {
-	turbo := by.class == DecidedByTurbo
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, false, err
@@ -396,29 +391,17 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL`, id).Scan(&initialT
 	if err != nil {
 		return nil, false, err
 	}
-	if turbo && !initialTaskID.Valid && !initialConvID.Valid {
-		return nil, false, ErrTurboNotApplied
-	}
-	taskGateEnabled, taskTurbo, convTurbo := true, false, false
+	taskGateEnabled := true
 	if allowed && initialTaskID.Valid {
 		taskIDValue, parseErr := strconv.ParseInt(initialTaskID.String, 10, 64)
 		if parseErr != nil {
 			return nil, false, fmt.Errorf("target request %d: task id %q: %w", id, initialTaskID.String, parseErr)
 		}
 		// Lock task before pending, matching task deletion's lock order.
-		lockErr := tx.QueryRow(`SELECT target_gate, turbo FROM tasks
-WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskIDValue).Scan(&taskGateEnabled, &taskTurbo)
+		lockErr := tx.QueryRow(`SELECT target_gate FROM tasks
+WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskIDValue).Scan(&taskGateEnabled)
 		if errors.Is(lockErr, sql.ErrNoRows) {
-			taskGateEnabled, taskTurbo = false, false
-		} else if lockErr != nil {
-			return nil, false, lockErr
-		}
-	} else if turbo && initialConvID.Valid {
-		// Lock conversation before pending, matching conversation deletion's lock order.
-		lockErr := tx.QueryRow(`SELECT turbo FROM conversations
-WHERE id=$1 FOR UPDATE`, initialConvID.Int64).Scan(&convTurbo)
-		if errors.Is(lockErr, sql.ErrNoRows) {
-			convTurbo = false
+			taskGateEnabled = false
 		} else if lockErr != nil {
 			return nil, false, lockErr
 		}
@@ -433,19 +416,6 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 	}
 	if err != nil {
 		return nil, false, err
-	}
-	if turbo {
-		if taskID.Valid {
-			if !taskTurbo {
-				return nil, false, ErrTurboNotApplied
-			}
-		} else if convID.Valid {
-			if !convTurbo {
-				return nil, false, ErrTurboNotApplied
-			}
-		} else {
-			return nil, false, ErrTurboNotApplied
-		}
 	}
 	if allowed && taskID.Valid && !taskGateEnabled {
 		if err := systemDenyTargetRequest(tx, id, TargetGateDisabledReason); err != nil {
@@ -462,15 +432,9 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 			return nil, false, err
 		}
 	}
-	if turbo && audit.HumanOnly {
-		return nil, false, ErrTurboNotApplied
-	}
 	// who is the subject of the recorded reason; the approver of the pin is the
-	// session subject of a human, and the actor class for Turbo.
+	// session subject.
 	who, approver := "user", by.approver
-	if turbo {
-		who, approver = "Turbo", DecidedByTurbo
-	}
 	status, action, reason, execution := "denied", "deny", "user rejected the target; nothing was pinned", "not_executed"
 	if allowed {
 		if len(audit.Targets) != 1 {
@@ -489,11 +453,6 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 		}
 		if pin, err = writeTargetPin(tx, scope, id, &audit.Targets[0], approver, by.remoteAddr); err != nil {
 			return nil, false, err
-		}
-		if turbo && scope.TaskID > 0 {
-			if err = promoteTargetForTurboTx(tx, scope.TaskID, &audit.Targets[0]); err != nil {
-				return nil, false, err
-			}
 		}
 		status, action = "allowed", "allow"
 		// A plain target request is host-level: no single call owns its result.
@@ -614,7 +573,7 @@ func (d *DB) LogTargetDecision(r TargetDecision) (int64, error) {
 	if err := r.Scope.check(); err != nil {
 		return 0, err
 	}
-	raw := json.RawMessage(r.ToolInput)
+	raw := json.RawMessage(RedactToolInput(r.ToolName, r.ToolInput))
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
@@ -657,6 +616,17 @@ func (d *DB) TargetExemptions() (list []TargetExemption, raw string, err error) 
 // change to target_gate_exemption_log, in one transaction. digest identifies
 // the new list in the log and in the audit of the calls that use it.
 func (d *DB) ReplaceTargetExemptions(list []TargetExemption, changedBy, digest string) error {
+	return d.ReplaceTargetExemptionsIf(list, changedBy, digest, nil)
+}
+
+// ErrTargetExemptionsChanged refuses a write built on a list that is no longer
+// the stored one.
+var ErrTargetExemptionsChanged = errors.New("the exemption list changed since it was read; nothing was saved")
+
+// ReplaceTargetExemptionsIf is ReplaceTargetExemptions that writes only while
+// unchanged accepts the stored value ("" when none is stored), read in the same
+// transaction. A nil unchanged always writes.
+func (d *DB) ReplaceTargetExemptionsIf(list []TargetExemption, changedBy, digest string, unchanged func(stored string) bool) error {
 	if list == nil {
 		list = []TargetExemption{}
 	}
@@ -669,6 +639,11 @@ func (d *DB) ReplaceTargetExemptions(list []TargetExemption, changedBy, digest s
 		return err
 	}
 	defer tx.Rollback()
+	// FOR UPDATE locks nothing while the row does not exist yet: writers of the
+	// list queue on an advisory lock of its key instead.
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext($1))`, SettingTargetExemptHosts); err != nil {
+		return err
+	}
 	var before *string
 	var stored string
 	switch err := tx.QueryRow(`SELECT value FROM settings WHERE key=$1 FOR UPDATE`, SettingTargetExemptHosts).Scan(&stored); {
@@ -677,6 +652,9 @@ func (d *DB) ReplaceTargetExemptions(list []TargetExemption, changedBy, digest s
 		return err
 	case json.Valid([]byte(stored)):
 		before = &stored
+	}
+	if unchanged != nil && !unchanged(stored) {
+		return ErrTargetExemptionsChanged
 	}
 	if _, err := tx.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)

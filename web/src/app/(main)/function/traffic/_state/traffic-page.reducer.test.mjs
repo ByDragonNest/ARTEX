@@ -1,4 +1,4 @@
-import { createTrafficPageState, trafficPageReducer } from "./traffic-page.reducer.ts";
+import { createTrafficPageState, detailOf, trafficPageReducer } from "./traffic-page.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -85,13 +85,16 @@ test("previous/next page clamp like the old functional updaters", () => {
 test("detail lifecycle: loading resets the tab, stream exchanges open on Stream", () => {
   const s = reduce([
     { type: "inspectorChanged", patch: { tab: "replay" } },
-    { type: "detailLoadStarted" },
-    { type: "detailLoaded", detail: { req: "r", resp: "", stream_kind: "websocket" } },
+    { type: "detailLoadStarted", id: "x" },
+    { type: "detailLoaded", id: "x", detail: { req: "r", resp: "", stream_kind: "websocket" } },
     { type: "detailLoadFinished" },
   ]);
   assert.equal(s.inspector.tab, "stream");
   assert.equal(s.inspector.loading, false);
-  const plain = reduce([{ type: "detailLoadStarted" }, { type: "detailLoaded", detail: { req: "r", resp: "" } }]);
+  const plain = reduce([
+    { type: "detailLoadStarted", id: "x" },
+    { type: "detailLoaded", id: "x", detail: { req: "r", resp: "" } },
+  ]);
   assert.equal(plain.inspector.tab, "request");
   const cleared = reduce([{ type: "inspectorChanged", patch: { tab: "response" } }, { type: "detailCleared" }], s);
   assert.equal(cleared.inspector.tab, "request");
@@ -120,4 +123,40 @@ test("delete success clears selection, refetches from the first page; filter mod
   assert.deepEqual(byHosts.hostPicker.selected, []);
   assert.equal(byHosts.hostPicker.open, false);
   assert.equal(reduce([{ type: "request/finished", key: "delete" }], byHosts).requests.delete.pending, false);
+});
+
+test("the hosts to delete are those shown when the confirmation opened", () => {
+  let state = createTrafficPageState();
+  state = trafficPageReducer(state, { type: "deleteRequested", mode: "filter" });
+  state = trafficPageReducer(state, { type: "deleteHostsListed", hosts: ["shop.it", "eshop.it"] });
+  // A later listing, a new filter or new checks change nothing.
+  state = trafficPageReducer(state, { type: "deleteHostsListed", hosts: ["other.example"] });
+  state = trafficPageReducer(state, { type: "filterInputChanged", field: "host", value: "o" });
+  state = trafficPageReducer(state, { type: "filtersDebounced" });
+  state = trafficPageReducer(state, { type: "hostToggled", host: "other.example" });
+  assert.deepEqual(state.deleteHosts, ["shop.it", "eshop.it"]);
+  state = trafficPageReducer(state, { type: "deleteHostDropped", host: "eshop.it" });
+  assert.deepEqual(state.deleteHosts, ["shop.it"]);
+  state = trafficPageReducer(state, { type: "deleteDialogClosed" });
+  assert.equal(state.deleteHosts, null);
+
+  state = trafficPageReducer(state, { type: "deleteRequested", mode: "selected" });
+  state = trafficPageReducer(state, { type: "hostToggled", host: "late.example" });
+  assert.deepEqual(state.deleteHosts, ["other.example"]);
+});
+
+test("a late answer for the exchange left behind is dropped", () => {
+  const a = { req: "A", resp: "" };
+  const b = { req: "B", resp: "" };
+  let state = createTrafficPageState();
+  state = trafficPageReducer(state, { type: "detailLoadStarted", id: "a" });
+  state = trafficPageReducer(state, { type: "detailLoaded", id: "a", detail: a });
+  // B is selected, not requested yet: A's messages are not B's.
+  assert.equal(detailOf(state.inspector, "b"), null);
+  state = trafficPageReducer(state, { type: "detailLoadStarted", id: "b" });
+  state = trafficPageReducer(state, { type: "detailLoaded", id: "a", detail: a });
+  assert.equal(detailOf(state.inspector, "b"), null);
+  state = trafficPageReducer(state, { type: "detailLoaded", id: "b", detail: b });
+  state = trafficPageReducer(state, { type: "detailLoaded", id: "a", detail: a });
+  assert.equal(detailOf(state.inspector, "b"), b);
 });

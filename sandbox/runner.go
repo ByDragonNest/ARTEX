@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/artex/landlock"
 )
@@ -31,6 +33,12 @@ type RunnerServer struct {
 	version string
 	backend Backend
 	mux     *http.ServeMux
+
+	recovering atomic.Bool
+	blocker    atomic.Pointer[string] // why the last recovery attempt failed
+	// Recovery timings: the attempt made before serving, the first pause
+	// between the others and how often an unchanged failure is logged.
+	recoverFirst, recoverWait, recoverLog time.Duration
 }
 
 // NewRunnerServer builds an authenticated RunnerServer. Empty token is refused,
@@ -51,12 +59,17 @@ func NewRunnerServer(token, version string, backend Backend) (*RunnerServer, err
 		version: version,
 		backend: backend,
 		mux:     http.NewServeMux(),
+
+		recoverFirst: 10 * time.Second,
+		recoverWait:  time.Second,
+		recoverLog:   5 * time.Minute,
 	}
-	rs.mux.HandleFunc("POST /v1/tasks/{id}/mcp", rs.withAuth(rs.handleMCP))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/mcp", rs.withAuth(rs.whenRecovered(rs.handleMCP)))
 	rs.mux.HandleFunc("GET /v1/health", rs.withAuth(rs.handleHealth))
-	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.handleExec))
+	rs.mux.HandleFunc("POST /v1/tasks/{id}/exec", rs.withAuth(rs.whenRecovered(rs.handleExec)))
 	rs.mux.HandleFunc("POST /v1/tasks/{id}/kill", rs.withAuth(rs.handleKill))
 	rs.mux.HandleFunc("DELETE /v1/tasks/{id}", rs.withAuth(rs.handleDelete))
+	rs.mux.HandleFunc("PUT /v1/tasks/{id}/egress", rs.withAuth(rs.whenRecovered(rs.handleEgress)))
 	return rs, nil
 }
 
@@ -79,8 +92,108 @@ func (rs *RunnerServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// recoveryBlockedError is a failed recovery that can say, in words safe to
+// publish in health, what blocks it.
+type recoveryBlockedError struct {
+	what string
+	err  error
+}
+
+func (e *recoveryBlockedError) Error() string { return e.what + ": " + e.err.Error() }
+func (e *recoveryBlockedError) Unwrap() error { return e.err }
+
+// StartRecovery takes over the containers of a previous run. Until an attempt
+// succeeds the runner refuses to run commands or change a policy: what an old
+// egress proxy still allows is not known. Call it before serving: the first
+// attempt is short, so that Kill and Delete are not kept waiting for it.
+func (rs *RunnerServer) StartRecovery(ctx context.Context) {
+	var logged time.Time
+	var last string
+	try := func(limit time.Duration) bool {
+		attempt, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		n, err := rs.backend.Recover(attempt)
+		if err == nil {
+			log.Printf("[runner] recovered %d managed task container(s) by label", n)
+			rs.blocker.Store(nil)
+			rs.recovering.Store(false)
+			return true
+		}
+		what := "the containers of the previous run cannot be read"
+		var blocked *recoveryBlockedError
+		if errors.As(err, &blocked) {
+			what = blocked.what
+		}
+		rs.blocker.Store(&what)
+		if what != last || time.Since(logged) >= rs.recoverLog {
+			log.Printf("[runner] container recovery failed, not accepting commands: %v", err)
+			last, logged = what, time.Now()
+		}
+		return false
+	}
+	rs.recovering.Store(true)
+	if try(rs.recoverFirst) {
+		return
+	}
+	go func() {
+		for wait := rs.recoverWait; ; wait = min(2*wait, 30*time.Second) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			if try(2 * time.Minute) {
+				return
+			}
+		}
+	}()
+}
+
+func (rs *RunnerServer) whenRecovered(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if rs.recovering.Load() {
+			writeRunnerJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ErrRecovering.Error() + "; retry later", "code": ErrCodeRecovering})
+			return
+		}
+		next(w, r)
+	}
+}
+
 type taskIDLister interface {
 	TaskIDs() []string
+}
+
+// egressUpdater applies a policy to a running task (FeatureEgressUpdate).
+type egressUpdater interface {
+	UpdateEgress(ctx context.Context, taskID string, spec *EgressSpec) (EgressUpdateResponse, error)
+}
+
+func (rs *RunnerServer) handleEgress(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if err := ValidateTaskID(taskID); err != nil {
+		writeRunnerErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Unknown fields are refused: a restriction this runner does not know must
+	// not be reported as applied.
+	var req EgressUpdateRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Egress == nil {
+		writeRunnerErr(w, http.StatusBadRequest, "invalid egress update request")
+		return
+	}
+	u, ok := rs.backend.(egressUpdater)
+	if !ok {
+		rs.writeBackendErr(w, fmt.Errorf("%w: %w: egress update", ErrBadRequest, ErrUnsupported))
+		return
+	}
+	out, err := u.UpdateEgress(r.Context(), taskID, req.Egress)
+	if err != nil {
+		rs.writeBackendErr(w, err)
+		return
+	}
+	writeRunnerJSON(w, http.StatusOK, out)
 }
 
 // landlockManifest describes the base policy in this build. It contains no
@@ -111,6 +224,16 @@ func (rs *RunnerServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		TaskIDs:     taskIDs,
 		Version:     rs.version,
 		LandlockABI: landlock.ABI(),
+		Recovering:  rs.recovering.Load(),
+	}
+	if what := rs.blocker.Load(); what != nil {
+		resp.RecoveryBlocker = *what
+	}
+	if reporter, ok := rs.backend.(interface{ Boot() string }); ok {
+		resp.Boot = reporter.Boot()
+	}
+	if reporter, ok := rs.backend.(interface{ Features() []string }); ok {
+		resp.Features = reporter.Features()
 	}
 	// Older panels render the full 409 body as a task error.
 	if dockerOK || r.URL.Query().Get("details") == "1" {
@@ -183,7 +306,19 @@ func (rs *RunnerServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rs *RunnerServer) writeBackendErr(w http.ResponseWriter, err error) {
+	coded := func(status int, code string) {
+		writeRunnerJSON(w, status, map[string]any{"error": err.Error(), "code": code})
+	}
+	var stale *StalePolicyError
 	switch {
+	case errors.As(err, &stale):
+		writeRunnerJSON(w, http.StatusPreconditionFailed, map[string]any{"error": err.Error(), "code": ErrCodeStalePolicy, "revision": stale.Revision, "boot": stale.Boot})
+	// Before the Docker case: the panel must stop the task's commands.
+	case errors.Is(err, ErrEgressOpen):
+		log.Printf("[runner] %v", err)
+		coded(http.StatusBadGateway, ErrCodeEgressOpen)
+	case errors.Is(err, ErrUnsupported):
+		coded(http.StatusBadRequest, ErrCodeUnsupported)
 	case errors.Is(err, ErrBadRequest):
 		writeRunnerErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrNotFound):

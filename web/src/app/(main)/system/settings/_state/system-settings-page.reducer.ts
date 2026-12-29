@@ -35,6 +35,11 @@ export type SystemSettingsPageState = {
   webSearch: WebSearchSettings;
   apiKeys: Record<ApiKeyProvider, ApiKeyField>;
   globalProxy: string;
+  /** Exceptions of the global proxy, one CIDR per line. */
+  proxyExceptions: string;
+  /** True while the matching input holds an edit not yet saved. */
+  globalProxyDirty: boolean;
+  proxyExceptionsDirty: boolean;
   runtime: RuntimeSettings;
   /** Traffic retention in days, as typed; "0" keeps traffic forever. */
   trafficRetention: string;
@@ -49,6 +54,9 @@ export type SystemSettingsPageAction =
   | { type: "apiKeyInputChanged"; provider: ApiKeyProvider; input: string }
   | { type: "apiKeySaved"; provider: ApiKeyProvider; settings: Settings }
   | { type: "globalProxyChanged"; value: string }
+  | { type: "globalProxySaved"; value: string }
+  | { type: "proxyExceptionsChanged"; value: string }
+  | { type: "proxyExceptionsSaved"; value: string }
   | { type: "retentionChanged"; value: string }
   | { type: "retentionSaved"; days: number }
   | { type: "runtimeChanged"; patch: Partial<RuntimeSettings> };
@@ -68,6 +76,9 @@ export const initialSystemSettingsPageState: SystemSettingsPageState = {
     keenable: { set: false, input: "" },
   },
   globalProxy: "",
+  proxyExceptions: "",
+  globalProxyDirty: false,
+  proxyExceptionsDirty: false,
   runtime: { pythonInterpreter: "", workers: "3" },
   trafficRetention: "0",
   retentionDirty: false,
@@ -103,7 +114,13 @@ function applySettings(state: SystemSettingsPageState, s: Settings): SystemSetti
   next = setApiKey(next, "brave", { set: !!s.brave_key_set });
   next = setApiKey(next, "tavily", { set: !!s.tavily_key_set });
   next = setApiKey(next, "keenable", { set: !!s.keenable_key_set });
-  next = setSlice(next, "globalProxy", s.global_proxy ?? "");
+  // Saving anything else must not wipe what is being typed here.
+  if (!state.globalProxyDirty) {
+    next = setSlice(next, "globalProxy", s.global_proxy ?? "");
+  }
+  if (!state.proxyExceptionsDirty) {
+    next = setSlice(next, "proxyExceptions", s.global_proxy_exceptions ?? "");
+  }
   if (!state.retentionDirty) {
     next = setSlice(next, "trafficRetention", String(s.traffic_retention_days ?? 0));
   }
@@ -138,7 +155,13 @@ export function systemSettingsPageReducer(
     case "apiKeySaved":
       return setApiKey(applySettings(state, action.settings), action.provider, { input: "" });
     case "globalProxyChanged":
-      return setSlice(state, "globalProxy", action.value);
+      return setSlice(setSlice(state, "globalProxy", action.value), "globalProxyDirty", true);
+    case "globalProxySaved":
+      return setSlice(setSlice(state, "globalProxy", action.value), "globalProxyDirty", false);
+    case "proxyExceptionsChanged":
+      return setSlice(setSlice(state, "proxyExceptions", action.value), "proxyExceptionsDirty", true);
+    case "proxyExceptionsSaved":
+      return setSlice(setSlice(state, "proxyExceptions", action.value), "proxyExceptionsDirty", false);
     case "runtimeChanged":
       return setSlice(state, "runtime", mergePatch(state.runtime, action.patch));
   }

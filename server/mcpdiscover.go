@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -94,11 +95,16 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	}
 	defer cl.Close()
 	ts, err := cl.Tools(ctx)
-	if err != nil {
+	incomplete := errors.Is(err, mcphttp.ErrToolListIncomplete)
+	if err != nil && !incomplete {
 		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
 		return err
 	}
-	_ = s.m.pg.UpdateMCPHealth(m.ID, true, "")
+	_ = s.m.pg.UpdateMCPHealth(m.ID, true, mcpListNote(cl, len(ts), err))
+	if incomplete {
+		return err // the cached list stays
+	}
+	logRemovedMCPTools(m, ts)
 	tools := make([]db.MCPTool, 0, len(ts))
 	for _, t := range ts {
 		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})

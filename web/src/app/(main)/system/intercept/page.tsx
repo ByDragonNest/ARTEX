@@ -7,6 +7,16 @@ import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2I
 import { toast } from "sonner";
 
 import { ReadErrorNotice } from "@/components/read-error-notice";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -24,10 +34,21 @@ import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
+import {
+  assetDeletionUnguarded,
+  judgeFailActionUsed,
+  judgeUnsaved,
+  missingDefaultTools,
+  persistenceUnguarded,
+  type RuleRisk,
+  ruleRisks,
+  runOrAsk,
+} from "@/lib/intercept-safety";
 import { refreshQueries, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
 import { useFreshRead, useReadState } from "@/lib/query/use-fresh-read";
 import type { InterceptAction, InterceptRule, JudgeConfig, JudgeDayUsage, Tool } from "@/lib/types";
+import { visibleText } from "@/lib/visible-text";
 
 import { initialInterceptPageState, interceptPageReducer, type RuleForm } from "./_state/intercept-page.reducer";
 import { initialJudgeCardState, judgeCardReducer } from "./_state/judge-card.reducer";
@@ -90,12 +111,16 @@ function sdkTool(key: string, description: string): Tool {
 const SDK_EXEC: Tool[] = [
   sdkTool("Bash", t("Execute commands in a shell")),
   sdkTool("WebFetch", t("Make HTTP/HTTPS requests (with proxy support)")),
+  sdkTool("RawHTTP", t("Send raw HTTP/1.1 requests byte for byte")),
+  sdkTool("RaceHTTP", t("Send a synchronized burst of raw HTTP requests")),
   sdkTool("web_search", t("Web search")),
   sdkTool("shell_open", t("Open a persistent PTY interactive session")),
   sdkTool("shell_send", t("Send input to an interactive session")),
   sdkTool("shell_read", t("Read output from an interactive session")),
   sdkTool("shell_close", t("Close an interactive session")),
   sdkTool("shell_list", t("List all interactive sessions")),
+  sdkTool("Monitor", t("Start a background command and watch its output")),
+  sdkTool("ExecuteExtraTool", t("Run MCP tools and other tools loaded on demand")),
 ];
 
 const SDK_WRITE: Tool[] = [
@@ -131,6 +156,67 @@ function argvLabel(pattern: string): string {
     // not a JSON array: show the raw pattern
   }
   return pattern;
+}
+
+const RULE_RISKS: Record<RuleRisk, string> = {
+  delete: t("The rule is deleted."),
+  disable: t("The rule is switched off."),
+  allow: t("The rule lets calls through without approval."),
+  "block-to-ask": t("A block becomes a request: an approval lets the call run."),
+  match: t("What the rule matches changes."),
+  priority: t("The priority changes: another rule may now decide first."),
+  "auto-allow": t("An approval nobody answers in time is allowed without a person deciding."),
+  "builtin-persistence": t(
+    "Without this built-in rule, agents can create or change custom tools, MCP servers and skills without any approval.",
+  ),
+  builtin: t("Without this built-in rule, the action it guards no longer asks for approval."),
+  "builtin-block": t("Planner and main agent will no longer be stopped by this rule."),
+};
+
+type PendingChange = {
+  rule: Pick<InterceptRule, "name" | "action" | "pattern">;
+  risks: RuleRisk[];
+  run: () => void;
+};
+
+function RuleConfirmDialog({ pending, onClose }: { pending: PendingChange | null; onClose: () => void }) {
+  return (
+    <AlertDialog open={pending !== null} onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("Confirm this rule change")}</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-2">
+              <p className="break-words font-medium text-foreground">{visibleText(pending?.rule.name ?? "")}</p>
+              <div className="flex items-start gap-2">
+                {pending && <ActionBadge action={pending.rule.action} />}
+                <code className="min-w-0 break-all rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+                  {visibleText(pending?.rule.pattern ?? "")}
+                </code>
+              </div>
+              <ul className="list-disc pl-5">
+                {pending?.risks.map((risk) => (
+                  <li key={risk}>{RULE_RISKS[risk]}</li>
+                ))}
+              </ul>
+              <p>{t("Calls that this rule held back may be able to run.")}</p>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            onClick={() => {
+              pending?.run();
+              onClose();
+            }}
+          >
+            {t("Confirm")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 // ---- small components ----
@@ -217,9 +303,22 @@ function JudgeCard() {
     onError: (e) => toast.error(t("Restore failed: {error}", { error: e.message })),
   });
   const saving = saveRequest.isPending || restoreRequest.isPending;
+  // A form that could not be read holds defaults: saving it would overwrite the stored values.
+  const unreadable = configQuery.isError;
+  const unsaved = !loading && judgeUnsaved(cfg, judgeConfig);
+  const failActionUsed = judgeFailActionUsed(cfg.mode);
 
   return (
     <div className="space-y-4">
+      {unreadable && <ReadErrorNotice error={configQuery.error} onRetry={() => void configQuery.refetch()} />}
+      {unsaved && (
+        <p
+          role="alert"
+          className="sticky top-0 z-10 rounded-lg border border-amber-400/60 bg-amber-50 px-4 py-2.5 text-amber-700 text-sm dark:bg-amber-950 dark:text-amber-400"
+        >
+          {t("Unsaved changes: the judge still works with the previous settings.")}
+        </p>
+      )}
       {/* Enable switch — standalone highlighted bar */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
@@ -304,7 +403,7 @@ function JudgeCard() {
                   size="sm"
                   className="h-7 text-xs"
                   onClick={() => restoreRequest.mutate()}
-                  disabled={saving}
+                  disabled={saving || unreadable}
                 >
                   {t("Restore default template")}
                 </Button>
@@ -379,6 +478,7 @@ function JudgeCard() {
                 <Field label={t("When the model fails (error / timeout / unparsable)")}>
                   <Select
                     value={cfg.fail_action}
+                    disabled={!failActionUsed}
                     onValueChange={(v) =>
                       dispatch({ type: "configChanged", patch: { fail_action: v as JudgeConfig["fail_action"] } })
                     }
@@ -392,6 +492,11 @@ function JudgeCard() {
                       <SelectItem value="deny">{t("Block")}</SelectItem>
                     </SelectContent>
                   </Select>
+                  {!failActionUsed && (
+                    <p className="text-muted-foreground text-xs">
+                      {t("In this mode a model error always asks a person.")}
+                    </p>
+                  )}
                 </Field>
               </div>
 
@@ -432,13 +537,18 @@ function JudgeCard() {
                   </Select>
                 </Field>
               </div>
+              {cfg.ask_timeout_action === "allow" && (
+                <p role="alert" className="text-amber-600 text-xs dark:text-amber-400">
+                  {t("An approval nobody answers in time is allowed without a person deciding.")}
+                </p>
+              )}
             </CardContent>
           </Card>
         </div>
       )}
 
       <div className="flex justify-end">
-        <Button size="sm" onClick={() => saveRequest.mutate()} disabled={saving || loading}>
+        <Button size="sm" onClick={() => saveRequest.mutate()} disabled={saving || loading || unreadable}>
           {saving ? t("Saving…") : t("Save config")}
         </Button>
       </div>
@@ -469,6 +579,8 @@ export default function InterceptPage() {
   const scopeSeen = useReadState(queryKeys.interceptGetToolConfig()).seen;
   const scopeKnown = scopeQuery.data !== undefined;
   const scopeTools = scopeQuery.data?.enabled_tools ?? [];
+  const unheldTools = persistenceUnguarded(rules);
+  const missingTools = scopeKnown ? missingDefaultTools(scopeTools, scopeQuery.data?.default_tools ?? []) : [];
   const allTools = useQuery({ queryKey: queryKeys.tools(), queryFn: api.tools, enabled: false }).data ?? [];
 
   const load = () => refreshQueries(queryClient, { queryKey: queryKeys.interceptRules() });
@@ -528,7 +640,13 @@ export default function InterceptPage() {
       toast.error(t("Pattern cannot be empty"));
       return;
     }
-    saveRequest.mutate(editing);
+    changeRule(editing ?? form, ruleRisks(editing, form), () => saveRequest.mutate(editing));
+  }
+
+  const [pendingChange, setPendingChange] = React.useState<PendingChange | null>(null);
+  // changeRule runs a change at once, or after a confirmation when it widens what may run.
+  function changeRule(shown: PendingChange["rule"], risks: RuleRisk[], run: () => void) {
+    runOrAsk(risks, run, (pending) => setPendingChange({ ...pending, rule: shown }));
   }
 
   async function handleDelete(id: number) {
@@ -580,11 +698,23 @@ export default function InterceptPage() {
     scopeLoadRequest.mutate();
   }
 
+  const scopeAddRequest = useMutation({
+    mutationFn: (tools: string[]) => api.interceptAddTools(tools),
+    onSuccess: async () => {
+      toast.success(t("Interception scope saved"));
+      await refreshQueries(queryClient, { queryKey: queryKeys.interceptGetToolConfig() });
+    },
+    onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
+  });
+
   const scopeSaveRequest = useMutation({
     mutationFn: (tools: string[]) => api.interceptSetToolConfig(tools),
     onSuccess: (_, tools) => {
       toast.success(t("Interception scope saved"));
-      void writeQueryData(queryClient, queryKeys.interceptGetToolConfig(), { enabled_tools: tools });
+      void writeQueryData(queryClient, queryKeys.interceptGetToolConfig(), {
+        enabled_tools: tools,
+        default_tools: scopeQuery.data?.default_tools ?? [],
+      });
       dispatch({ type: "scopeOpenChanged", open: false });
     },
     onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
@@ -652,6 +782,51 @@ export default function InterceptPage() {
           {t("Adjust scope")}
         </Button>
       </div>
+      {missingTools.length > 0 && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-400/60 bg-amber-50/50 px-4 py-2.5 text-amber-700 text-sm dark:bg-amber-950/20 dark:text-amber-500">
+          <p className="min-w-0">
+            {t("{tools}: not subject to interception rules", { tools: missingTools.join(", ") })}
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            disabled={scopeAddRequest.isPending}
+            onClick={() => scopeAddRequest.mutate(missingTools)}
+          >
+            {t("Add")}
+          </Button>
+        </div>
+      )}
+
+      {rulesQuery.data !== undefined && assetDeletionUnguarded(rules) && (
+        <p
+          role="alert"
+          className="rounded-lg border border-amber-400/60 bg-amber-50/50 px-4 py-2.5 text-amber-700 text-sm dark:bg-amber-950/20 dark:text-amber-500"
+        >
+          {t(
+            "The built-in approval for delete_assets_by_host is off or missing. Unless another rule blocks it, an agent can delete assets without asking.",
+          )}{" "}
+          {t(
+            "Without the built-in rule, a rule of your own that asks does not show the current state on its card, and nothing is compared when the call runs.",
+          )}
+        </p>
+      )}
+
+      {rulesQuery.data !== undefined && unheldTools.length > 0 && (
+        <p
+          role="alert"
+          className="rounded-lg border border-amber-400/60 bg-amber-50/50 px-4 py-2.5 text-amber-700 text-sm dark:bg-amber-950/20 dark:text-amber-500"
+        >
+          {t(
+            "{tools}: the built-in approval is off or missing. Unless another rule blocks them, an agent can use them without asking.",
+            { tools: unheldTools.join(", ") },
+          )}{" "}
+          {t(
+            "Without the built-in rule, a rule of your own that asks does not show the current state on its card, and nothing is compared when the call runs.",
+          )}
+        </p>
+      )}
 
       <Tabs value={tab} onValueChange={setTab} className="flex-1">
         <TabsList>
@@ -730,9 +905,26 @@ export default function InterceptPage() {
                         </TableCell>
                         <TableCell>
                           <ActionBadge action={rule.action} />
+                          {rule.action === "ask" && rule.timeout_enabled && rule.timeout_action === "allow" && (
+                            <span
+                              title={t("An approval nobody answers in time is allowed without a person deciding.")}
+                              className="ml-1 text-amber-600 text-xs dark:text-amber-400"
+                            >
+                              {t("Auto-allow")}
+                            </span>
+                          )}
                         </TableCell>
                         <TableCell className="text-center">
-                          <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
+                          <Switch
+                            checked={rule.enabled}
+                            onCheckedChange={() =>
+                              changeRule(
+                                rule,
+                                ruleRisks(rule, { ...rule, enabled: !rule.enabled }),
+                                () => void handleToggle(rule),
+                              )
+                            }
+                          />
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center justify-end gap-0.5">
@@ -750,7 +942,7 @@ export default function InterceptPage() {
                               variant="ghost"
                               className="h-7 w-7 text-destructive hover:text-destructive"
                               disabled={!rulesRead.seen}
-                              onClick={() => handleDelete(rule.id)}
+                              onClick={() => changeRule(rule, ruleRisks(rule, null), () => void handleDelete(rule.id))}
                             >
                               <Trash2Icon className="h-3.5 w-3.5" />
                             </Button>
@@ -770,6 +962,8 @@ export default function InterceptPage() {
           <JudgeCard />
         </TabsContent>
       </Tabs>
+
+      <RuleConfirmDialog pending={pendingChange} onClose={() => setPendingChange(null)} />
 
       {/* ---- editor sheet ---- */}
       <Sheet open={open} onOpenChange={(next) => dispatch({ type: "editorChanged", patch: { open: next } })}>
@@ -943,6 +1137,11 @@ export default function InterceptPage() {
                       </Select>
                     </Field>
                   </div>
+                )}
+                {form.timeout_enabled && form.timeout_action === "allow" && (
+                  <p role="alert" className="text-amber-600 text-xs dark:text-amber-400">
+                    {t("An approval nobody answers in time is allowed without a person deciding.")}
+                  </p>
                 )}
               </>
             )}

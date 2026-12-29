@@ -1,6 +1,11 @@
 package db
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"slices"
+)
 
 // seedPersistenceApprovalRules inserts the built-in approval rules for the platform
 // tools that store something the agents load or run later (custom tools, MCP
@@ -63,6 +68,102 @@ INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, p
 SELECT $1, true, 95, 'tool_name', 'regex', '^set_finding_status$', 'ask', $2, false, 60, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		name, "Approval needed: the agent asks to change the triage status of one or more findings. Approve only if the findings and requested disposition are correct.",
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", name, err)
+	}
+	return d.SetSetting(flag, "done")
+}
+
+// wireToolsEnabledFlag marks the one-time addition of RawHTTP and RaceHTTP to a
+// saved intercept_enabled_tools list.
+const wireToolsEnabledFlag = "intercept_wire_tools_v1"
+
+// seedWireToolsEnabled adds RawHTTP and RaceHTTP to a saved list of intercepted
+// tools that already holds WebFetch or Bash: such a list replaces the default,
+// so the two tools would stay outside every rule. A list without both is a
+// choice of the operator and is left alone. It runs once; a list or a flag that
+// cannot be read writes nothing and is tried again on the next start.
+func (d *DB) seedWireToolsEnabled() error {
+	v, _, err := d.GetSetting(wireToolsEnabledFlag)
+	if err != nil {
+		slog.Warn("[db] wire tool migration not run, retried on the next start", "err", err)
+		return nil
+	}
+	if v == "done" {
+		return nil
+	}
+	raw, ok, err := d.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		slog.Warn("[db] wire tool migration not run, retried on the next start", "err", err)
+		return nil
+	}
+	if ok {
+		var names []string
+		if err := json.Unmarshal([]byte(raw), &names); err != nil {
+			slog.Warn("[db] intercept_enabled_tools is not a list, wire tool migration retried on the next start", "err", err)
+			return nil
+		}
+		if slices.Contains(names, "WebFetch") || slices.Contains(names, "Bash") {
+			for _, add := range []string{"RawHTTP", "RaceHTTP"} {
+				if !slices.Contains(names, add) {
+					names = append(names, add)
+				}
+			}
+			b, err := json.Marshal(names)
+			if err != nil {
+				return err
+			}
+			if err := d.SetSetting("intercept_enabled_tools", string(b)); err != nil {
+				return err
+			}
+		}
+	}
+	return d.SetSetting(wireToolsEnabledFlag, "done")
+}
+
+// seedAssetDeletionApprovalRule installs the operator approval for the tool that
+// deletes assets from the library every task shares. It has its own one-shot
+// flag, so a later disable by the operator is never undone.
+func (d *DB) seedAssetDeletionApprovalRule() error {
+	const flag = "intercept_asset_delete_rule_v1"
+	v, _, err := d.GetSetting(flag)
+	if err != nil {
+		return err
+	}
+	if v == "done" {
+		return nil
+	}
+	const name = "[built-in] Asset deletion"
+	if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 95, 'tool_name', 'regex', '^delete_assets_by_host$', 'ask', $2, false, 60, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+		name, "Approval needed: the agent asks to delete assets from the library shared by every task. The deletion cannot be undone.",
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", name, err)
+	}
+	return d.SetSetting(flag, "done")
+}
+
+// seedExternalScanApprovalRule installs the operator approval for scans created
+// on an external platform through MCP, under any server name. It has its own
+// one-shot flag, so a later disable by the operator is never undone.
+func (d *DB) seedExternalScanApprovalRule() error {
+	const flag = "intercept_external_scan_rule_v1"
+	v, _, err := d.GetSetting(flag)
+	if err != nil {
+		return err
+	}
+	if v == "done" {
+		return nil
+	}
+	const name = "[built-in] External scan"
+	if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 95, 'tool_name', 'regex', $2, 'ask', $3, false, 60, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+		name, `(?i)^mcp__.+__(?:create_scan_task|create_project)$`,
+		"Approval needed: the agent asks to create a scan or a project on an external scan platform. Approve only for targets you are authorized to test.",
 	); err != nil {
 		return fmt.Errorf("rule %q: %w", name, err)
 	}

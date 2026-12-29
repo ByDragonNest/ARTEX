@@ -18,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 )
 
 // Opt-in environment flags for the SOCKS5 inbound listener (P4.1a).
@@ -685,6 +686,10 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net
 }
 
 func mapDialErrorToSOCKS5Reply(err error) byte {
+	// A proxy failure is not an answer of the target: never "refused".
+	if errors.Is(err, egressroute.ErrProxy) || errors.Is(err, egressroute.ErrBlocked) {
+		return socks5RepGeneralFailure
+	}
 	if _, blocked := intercept.IsTargetBlocked(err); blocked {
 		return socks5RepNotAllowed
 	}

@@ -253,7 +253,7 @@ export default function ChatBridgePage() {
             </div>
             <p className="text-muted-foreground text-xs">
               {t(
-                "Off: answers of the main agent are announced with a link, and unnamed tasks are listed as (unnamed). On: the bot also sends filtered excerpts of what agents and operators wrote. The filter masks common credential shapes but cannot catch every one.",
+                "Off: answers of the main agent are announced with a link, and unnamed tasks are listed as (unnamed). On: the bot also sends filtered excerpts of what agents and operators wrote. The filter masks common credential shapes but cannot catch every one. Approval requests offer Allow only when this is on and the message holds the whole request unaltered; otherwise only Block.",
               )}
             </p>
           </div>

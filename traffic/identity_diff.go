@@ -58,6 +58,9 @@ func (t *Traffic) DiffIdentity(ctx context.Context, baselineID, comparisonID str
 		return IdentityDiff{}, errors.New("baseline_id and comparison_id must name two different exchanges")
 	}
 	var captures []identityCapture
+	if err := t.Visible(ctx, baselineID, comparisonID); err != nil {
+		return IdentityDiff{}, err
+	}
 	err := t.ReadEvidence(ctx, []string{baselineID, comparisonID}, func(e EvidenceExchange) error {
 		c := identityCapture{method: e.Method, url: e.URL, status: e.Status}
 		_, reqHeaders := parseStoredRequestHead(e.ReqHead)
@@ -295,7 +298,7 @@ func identityJSON(body []byte) (any, bool) {
 }
 
 func (t *Traffic) identityDiffTool() actool.CoreTool {
-	return actool.Build(actool.Spec{
+	return t.buildScoped(actool.Spec{
 		Name: "diff_identity",
 		Description: "Compare two already-recorded HTTP exchanges from authorization tests using different sessions. " +
 			"Returns status codes, whether method/URL/non-credential headers/request body match, observed credential differences (Authorization, Cookie, X-API-Key), " +

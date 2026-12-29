@@ -16,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -68,6 +69,11 @@ func (c *fakeScopeConn) Prepare(string) (driver.Stmt, error) {
 func (c *fakeScopeConn) Close() error              { return nil }
 func (c *fakeScopeConn) Begin() (driver.Tx, error) { return nil, errors.New("not supported") }
 
+// The policy is read in one transaction.
+func (c *fakeScopeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return fakeScopeTx{}, nil
+}
+
 func (c *fakeScopeConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.store.mu.Lock()
 	defer c.store.mu.Unlock()
@@ -104,6 +110,11 @@ func (c *fakeScopeConn) QueryContext(_ context.Context, query string, args []dri
 	return &fakeScopeRows{cols: []string{"kind", "value"}}, nil
 }
 
+type fakeScopeTx struct{}
+
+func (fakeScopeTx) Commit() error   { return nil }
+func (fakeScopeTx) Rollback() error { return nil }
+
 type fakeScopeRows struct {
 	cols []string
 	data [][]driver.Value
@@ -136,6 +147,9 @@ func openFakeScopePG(t *testing.T, initial []fakeScopeRow) (*db.DB, *fakeScopeDB
 // the in-flight context must pick up the newly approved domain immediately (and
 // drop it again if revoked).
 func TestEngineTaskSandboxRefreshesApprovedRootDomainMidRun(t *testing.T) {
+	// A Manager of an earlier test leaves its route source installed, which
+	// makes WebFetch ignore the proxy passed to it here.
+	intercept.SetEgressRoute(nil)
 	prev := agent.CurrentSandboxExecutor()
 	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
 

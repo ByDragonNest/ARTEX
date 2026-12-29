@@ -17,7 +17,12 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { SSProject, SSTask } from "@/lib/types";
 
-import { type Dimension, initialSyncWorkbenchState, syncWorkbenchReducer } from "./_state/sync-workbench.reducer";
+import {
+  addressChanged,
+  type Dimension,
+  initialSyncWorkbenchState,
+  syncWorkbenchReducer,
+} from "./_state/sync-workbench.reducer";
 
 type SSStatus = {
   exists: boolean;
@@ -183,6 +188,11 @@ function DataSourceCard({
                 />
               </div>
             </div>
+            {!apiKey.trim() && addressChanged(status.url, url) && (
+              <p className="text-amber-600 text-sm dark:text-amber-500">
+                {t("The address changed: enter the API key again")}
+              </p>
+            )}
             <div className="flex items-center gap-2">
               <Button onClick={save} disabled={busy}>
                 {t("Save & enable")}

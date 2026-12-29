@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -123,7 +124,7 @@ type canonText struct {
 
 func isPlatformVoiceInvisible(r rune) bool {
 	if r < 0x80 {
-		return false
+		return r == 0
 	}
 	if unicode.Is(unicode.Cf, r) {
 		return true
@@ -284,6 +285,10 @@ func isASCIIWordChar(b byte) bool {
 func isNextNonInvisibleWordChar(s string, idx int) bool {
 	for idx < len(s) {
 		b := s[idx]
+		if b == 0 {
+			idx++
+			continue
+		}
 		if b < utf8.RuneSelf {
 			return isASCIIWordChar(b)
 		}
@@ -342,7 +347,7 @@ func canonicalizeForPlatformVoice(s string, withOffsets bool) canonText {
 		b := s[i]
 		if b < utf8.RuneSelf {
 			switch b {
-			case '*', '`', '~':
+			case 0, '*', '`', '~':
 				i++
 				continue
 			case '_':
@@ -991,6 +996,12 @@ func (tr *hookRefusalTracker) consumePlatformRefusal(toolName, out string) (stri
 		}
 	}
 	return "", false
+}
+
+// awaitsTargetApproval reports whether a recorded platform refusal is the
+// target gate waiting for an approval.
+func awaitsTargetApproval(refusal string) bool {
+	return strings.HasPrefix(refusal, platformControlBanner+" "+intercept.TargetApprovalPending+":")
 }
 
 // trackWebFetchDialRefusal records genuine platform-control refusals returned

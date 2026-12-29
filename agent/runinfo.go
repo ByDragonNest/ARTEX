@@ -65,3 +65,36 @@ func WithSourceTasks(ctx context.Context, ids []int64) context.Context {
 }
 
 type sourceTasksKey struct{}
+
+type companyTasksKey struct{}
+
+// WithCompanyTasks names, from server state, the tasks a chat turn works for:
+// list_companies then shows only their approved companies, none for no task.
+func WithCompanyTasks(ctx context.Context, ids []int64) context.Context {
+	return context.WithValue(ctx, companyTasksKey{}, append([]int64{}, ids...))
+}
+
+// companyTasks are the tasks whose companies ctx's run is limited to; false for
+// the operator's own chat, which sees every company.
+func companyTasks(ctx context.Context, own int64) ([]int64, bool) {
+	if ids, ok := ctx.Value(companyTasksKey{}).([]int64); ok {
+		return ids, true
+	}
+	if ri := RunInfoFrom(ctx); ri.TaskID > 0 {
+		return []int64{ri.TaskID}, true
+	}
+	if own > 0 {
+		return []int64{own}, true
+	}
+	ids := SourceTasksFrom(ctx)
+	return ids, len(ids) > 0
+}
+
+type trafficTaskKey struct{}
+
+// WithTrafficTask names, from server state, who the traffic of a run without
+// RunInfo.TaskID is recorded for: a retest ("retest-<conversation>") or a chat
+// started by one task's trigger.
+func WithTrafficTask(ctx context.Context, owner string) context.Context {
+	return context.WithValue(ctx, trafficTaskKey{}, owner)
+}

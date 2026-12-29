@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,11 +35,13 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.traffic.SetScopeResolver(m.trafficScope)
 	task, err := m.CreateTask("traffic evidence API", "local evidence", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
+	evidenceTask = task.ID
 	t.Cleanup(func() {
 		_, _ = m.pg.DeleteFindingsByTask(tid)
 		_, _ = m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid)
@@ -72,9 +75,13 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	return s, f, request
 }
 
+// evidenceTask is the capture owner of the exchanges seeded after
+// trafficEvidenceServer.
+var evidenceTask string
+
 func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
 	t.Helper()
-	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'')`, id, len(body))
+	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'',?)`, id, len(body), evidenceTask)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +258,11 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 		t.Fatalf("offline verification of the export: %+v", res)
 	}
 	// Reports can use snapshots with capture stopped and original rows gone.
-	result, err := s.toolGetFindingTraffic().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
+	evidenceOwner, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: *evidenceOwner.TaskID}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
 	if err != nil || !strings.Contains(result.Flatten(), "proof note") {
 		t.Fatal(result, err)
 	}
@@ -287,11 +298,22 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}
 	sid, _ := strconv.ParseInt(sharedTask.ID, 10, 64)
 	defer s.m.pg.DeleteTask(sid)
-	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original"}})
+	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.m.pg.DeleteFinding(shared.FindingID)
+	// Two tasks sharing one snapshot: a binding made before traffic had to be
+	// the finding's own, which stays.
+	if err := s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		snapshot := list.Bindings[0].Snapshot
+		return db.AddFindingTrafficTx(tx, shared.FindingID, []db.PreparedTrafficEvidence{{Ref: db.TrafficRef{TrafficID: "original", Role: "supporting"}, Snapshot: snapshot}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if shared.Traffic, err = s.m.pg.GetFindingTraffic(ctx, shared.FindingID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +379,14 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if restored.Version != list.Version || b.ID != list.Bindings[0].ID || b.Note != "keep note" || b.Role != "proof" || b.Position != 0 {
 		t.Fatalf("restored: %+v", restored)
 	}
+	// The saved owner comes back with the binding (the task keeps its id), so it
+	// stays proof although the capture no longer holds the exchange.
+	if err = s.evidenceStore().MarkInvalid(ctx, restored); err != nil {
+		t.Fatal(err)
+	}
+	if o := restored.Bindings[0].ProofOwner; o == nil || *o != strconv.FormatInt(tid, 10) || restored.Bindings[0].Invalid != "" || restored.Bindings[0].Unchecked != "" {
+		t.Fatalf("restored origin: %v %+v", o, restored.Bindings[0])
+	}
 	if err = s.evidenceStore().WithBinding(ctx, f.FindingID, b.ID, func(b db.FindingTrafficBinding) error {
 		r, _, err := s.evidenceStore().OpenBody(b.Snapshot, "response")
 		if err != nil {
@@ -402,7 +432,7 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 	// A nil server makes any attempted trigger fail this test immediately.
 	scheduler := &Scheduler{pg: s.m.pg}
 	scheduler.fireToolCalls([]*db.AgentTrigger{{OnToolCall: true, ToolNames: []string{"report_finding"}, AgentKey: "reporter"}})
-	if got := scheduler.mustState(schedKeyLastToolCall); got != strconv.FormatInt(id, 10) {
+	if got, err := scheduler.state(schedKeyLastToolCall); err != nil || got != strconv.FormatInt(id, 10) {
 		t.Fatal("failed finding must still advance watermark", got)
 	}
 }
@@ -447,7 +477,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, err := s.m.CreateTaskWithOptions("inherited evidence API", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*finding.TaskID}})
+	child, err := s.m.CreateTaskWithOptions("inherited evidence API", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*finding.TaskID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,5 +539,37 @@ func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
 	entry := archive.File[0]
 	if entry.NonUTF8 || !utf8.ValidString(entry.Name) || !strings.HasPrefix(entry.Name, "high_跨站脚本") || !strings.HasSuffix(entry.Name, ".md") {
 		t.Fatalf("entry name %q (NonUTF8=%v)", entry.Name, entry.NonUTF8)
+	}
+}
+
+// D-42: deleting the hosts the dialog listed leaves evidence already bound to a
+// finding readable and unchanged, and a failed file cleanup still answers with
+// the number deleted.
+func TestExactHostDeletionKeepsBoundEvidence(t *testing.T) {
+	s, f, req := trafficEvidenceServer(t)
+	body := []byte("proof\x00\xff")
+	seedServerEvidenceFlow(t, s, "a", body)
+	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
+	w := req("POST", base, `{"traffic_refs":[{"traffic_id":"a","role":"proof"}]}`)
+	var list db.FindingTraffic
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+		t.Fatalf("bind: %d %s", w.Code, w.Body)
+	}
+	detail := fmt.Sprintf("%s/%d", base, list.Bindings[0].ID)
+	before := req("GET", detail, "").Body.String()
+
+	w = req("POST", "/api/traffic/hosts/impact", `{"hosts":["evidence.local"]}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"exchanges":1`) {
+		t.Fatalf("impact: %d %s", w.Code, w.Body)
+	}
+	w = req("DELETE", "/api/traffic/hosts", `{"hosts":["evidence.local"]}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"deleted":1`) {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if after := req("GET", detail, "").Body.String(); after != before {
+		t.Fatalf("evidence changed:\n%s\n%s", before, after)
+	}
+	if w = req("GET", detail+"/body?side=response&download=1", ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), body) {
+		t.Fatalf("evidence body: %d", w.Code)
 	}
 }

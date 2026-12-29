@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -26,9 +27,33 @@ func TestTaskCredentialsFlow(t *testing.T) {
 			{"domain": "target.example.com", "username": "", "password": ""}
 		]
 	}`)
-	if resp.Code != http.StatusBadRequest {
-		t.Fatalf("an entry without a username must be rejected, got HTTP %d: %s", resp.Code, resp.Body.String())
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "row 2") || strings.Contains(resp.Body.String(), "s3cret") {
+		t.Fatalf("an entry without a username must be rejected by row number, got HTTP %d: %s", resp.Code, resp.Body.String())
 	}
+	// The task used to be created anyway and ran without its accounts after a
+	// restart. A refused request must leave nothing, also when the database is the
+	// one refusing (a NUL byte), after the task row was already inserted.
+	noTask := func() {
+		t.Helper()
+		var n int
+		if err := s.m.PG().QueryRow(`SELECT (SELECT count(*) FROM tasks WHERE description = 'credential flow test')
+			+ (SELECT count(*) FROM explorations WHERE description = 'credential flow test')`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("a refused request left %d rows (%v)", n, err)
+		}
+	}
+	noTask()
+	resp = request("POST", "/api/tasks", `{
+		"description": "credential flow test",
+		"goal": "Verify credential handling against the lab target at http://127.0.0.1:9/v1 and record the outcome.",
+		"credentials": [
+			{"domain": "target.example.com", "username": "alias@test", "password": "s3cret!"},
+			{"domain": "target.example.com", "username": "bad\u0000name", "password": "s3cret!"}
+		]
+	}`)
+	if resp.Code != http.StatusInternalServerError || strings.Contains(resp.Body.String(), "s3cret") {
+		t.Fatalf("a failed save must fail the request, got HTTP %d: %s", resp.Code, resp.Body.String())
+	}
+	noTask()
 
 	resp = request("POST", "/api/tasks", `{
 		"description": "credential flow test",
@@ -51,8 +76,6 @@ func TestTaskCredentialsFlow(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = s.m.pg.DeleteTask(id)
-		// The first POST with an invalid credential entry returns 400 after
-		// creating a task/exploration row; remove any remaining fixture rows.
 		_, _ = s.m.PG().Exec(`DELETE FROM tasks WHERE description = 'credential flow test'`)
 		_, _ = s.m.PG().Exec(`DELETE FROM explorations WHERE description = 'credential flow test'`)
 		_, _ = s.m.PG().Exec(`DELETE FROM assets WHERE type = 'ip' AND ip = '127.0.0.1'`)

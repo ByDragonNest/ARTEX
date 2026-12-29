@@ -11,11 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/internal/managementnet"
 	"golang.org/x/net/idna"
 )
@@ -66,6 +68,9 @@ type EgressLogEntry struct {
 	Protocol   string `json:"protocol"`
 	Decision   string `json:"decision"`
 	Bytes      int64  `json:"bytes"`
+	// Route is how the connection leaves while a global proxy is configured:
+	// proxy, exception or direct (ADB).
+	Route string `json:"route,omitempty"`
 }
 
 // EgressLogger writes JSONL connection records to stdout and optionally a per-task file.
@@ -138,12 +143,21 @@ const egressScopeHint = " (approve target in Task Scope; target-gate approval on
 var errManagementNetwork = errors.New("egress denied: protected management network; task scope cannot allow this destination")
 
 type EgressPolicy struct {
-	TaskID   string
-	Domains  []string
-	CIDRs    []netip.Prefix
-	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
-	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger   *EgressLogger
+	TaskID  string
+	Domains []string
+	// ExactDomains open one name each, without its subdomains.
+	ExactDomains []string
+	// Route is the global proxy setting of the task's egress proxy; nil means
+	// none. ProxyForbidden lists the ARTEX networks the proxy must not resolve
+	// into, and ProxyHop opens the connection to it (nil uses a net.Dialer).
+	Route          *egressroute.Route
+	ProxyForbidden []netip.Prefix
+	ProxyHop       func(ctx context.Context, network, addr string) (net.Conn, error)
+	proxySeen      *proxyMemory
+	CIDRs          []netip.Prefix
+	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
+	Dialer         func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger         *EgressLogger
 	// Never lists prefixes denied even when a scope CIDR covers them (the
 	// Kubernetes backend passes cluster and metadata ranges here).
 	Never []netip.Prefix
@@ -216,6 +230,47 @@ func IsNeverAllowedPrefix(pfx netip.Prefix) bool {
 	return false
 }
 
+// DeniesPrefix reports whether one block rule or fixed ban covers the whole of
+// pfx, so that no scope entry inside it opens anything.
+func (p *EgressPolicy) DeniesPrefix(pfx netip.Prefix) bool {
+	pfx = unmapDenyPrefix(pfx).Masked()
+	covers := func(q netip.Prefix) bool { return q.Bits() <= pfx.Bits() && q.Contains(pfx.Addr()) }
+	if slices.ContainsFunc(neverCIDRs, func(raw string) bool { return covers(netip.MustParsePrefix(raw)) }) {
+		return true
+	}
+	return p.RulesDenyPrefix(pfx)
+}
+
+// RulesDenyPrefix is DeniesPrefix without the runner's fixed bans: whether this
+// policy itself, as the panel tools use it, refuses the whole of pfx.
+func (p *EgressPolicy) RulesDenyPrefix(pfx netip.Prefix) bool {
+	pfx = unmapDenyPrefix(pfx).Masked()
+	covers := func(q netip.Prefix) bool { return q.Bits() <= pfx.Bits() && q.Contains(pfx.Addr()) }
+	if slices.ContainsFunc(p.denyCIDRs, covers) || slices.ContainsFunc(p.Never, covers) || managementnet.Contains(pfx.Addr()) {
+		return true
+	}
+	return pfx.IsSingleIP() && slices.Contains(p.denyIPs, pfx.Addr())
+}
+
+// DeniesDomainTree reports whether the block rules leave no name open at or
+// under d: d itself is denied, and a suffix rule or a fuzzy text denies every
+// name below it. A fuzzy ".example.com" alone leaves example.com open.
+func (p *EgressPolicy) DeniesDomainTree(d string) bool {
+	if _, hit := p.deniedDomain(d); !hit {
+		return false
+	}
+	h := canonicalDenyDomain(d, "exact_domain")
+	return slices.ContainsFunc(p.denyDomains, func(r DenyRule) bool {
+		switch r.Kind {
+		case "domain_suffix":
+			return h == r.Pattern || strings.HasSuffix(h, "."+r.Pattern)
+		case "fuzzy_domain":
+			return strings.Contains("."+h, r.Pattern)
+		}
+		return false
+	})
+}
+
 // HostInScope checks a declaration without DNS. Runtime address checks still apply.
 func (p *EgressPolicy) HostInScope(host string) bool {
 	if addr, err := netip.ParseAddr(host); err == nil {
@@ -242,8 +297,9 @@ type DenyRule struct {
 // NewEgressPolicy parses comma-separated domain suffixes and IP/CIDR entries.
 func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogger) (*EgressPolicy, error) {
 	p := &EgressPolicy{
-		TaskID: taskID,
-		Logger: logger,
+		TaskID:    taskID,
+		Logger:    logger,
+		proxySeen: &proxyMemory{},
 	}
 	if len(domains) > 0 {
 		p.Domains = make([]string, 0, len(domains))
@@ -509,6 +565,11 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
+	for _, e := range p.ExactDomains {
+		if !strings.HasPrefix(e, "*") && h == toLowerFast(strings.TrimSuffix(strings.TrimSpace(e), ".")) {
+			return true
+		}
+	}
 	if p.domainSet != nil && len(p.Domains) == p.domainSetLen {
 		for rem := h; ; {
 			if _, ok := p.domainSet[rem]; ok {
@@ -569,6 +630,9 @@ func (p *EgressPolicy) current(ctx context.Context) (*EgressPolicy, error) {
 	}
 	if p.Dialer != nil {
 		current.Dialer = p.Dialer
+	}
+	if p.Route != nil {
+		current.Route, current.ProxyForbidden, current.ProxyHop, current.proxySeen = p.Route, p.ProxyForbidden, p.ProxyHop, p.proxySeen
 	}
 	if p.Logger != nil {
 		current.Logger = p.Logger
@@ -680,6 +744,14 @@ var ErrEgressUpstream = errors.New("upstream connection failed")
 const (
 	EgressDecisionResolveFailed = "resolve_failed"
 	EgressDecisionError         = "error"
+	// EgressDecisionDenyProxy: the target was the global proxy itself. It says
+	// nothing about the scope.
+	EgressDecisionDenyProxy = "deny_proxy"
+	// EgressDecisionProxyError: the global proxy failed, not the target.
+	EgressDecisionProxyError = "proxy_error"
+	// EgressDecisionOpen is written when a connection is established, so one
+	// cut by a proxy replacement, which logs no "allow", still leaves a record.
+	EgressDecisionOpen = "open"
 )
 
 func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -868,8 +940,22 @@ func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int
 		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 		dialFn = d.DialContext
 	}
-	conn, err := dialFn(ctx, "tcp", target)
+	var conn net.Conn
+	var err error
+	if p.Route == nil {
+		conn, err = dialFn(ctx, "tcp", target)
+	} else {
+		conn, err = p.dialRoute(ctx, host, target, addr, port, protocol, dialFn)
+	}
 	if err != nil {
+		if errors.Is(err, errProxyTarget) {
+			p.logDecision(host, port, addr.String(), protocol, EgressDecisionDenyProxy, 0)
+			return nil, err
+		}
+		if isRouteError(err) {
+			p.logDecision(host, port, addr.String(), protocol, EgressDecisionProxyError, 0)
+			return nil, fmt.Errorf("egress: %w", err)
+		}
 		p.logDecision(host, port, addr.String(), protocol, EgressDecisionError, 0)
 		return nil, fmt.Errorf("egress: %w to %s: %w", ErrEgressUpstream, target, err)
 	}
@@ -878,6 +964,10 @@ func (p *EgressPolicy) dialPinnedAddr(ctx context.Context, host string, port int
 
 func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision string, n int64) {
 	if p.Logger != nil {
+		route := ""
+		if decision != "deny" && decision != EgressDecisionDenyProxy && decision != EgressDecisionResolveFailed {
+			route = p.routeLabel(ip, port, protocol)
+		}
 		p.Logger.Log(EgressLogEntry{
 			TaskID:     p.TaskID,
 			Host:       host,
@@ -886,6 +976,7 @@ func (p *EgressPolicy) logDecision(host string, port int, ip, protocol, decision
 			Protocol:   protocol,
 			Decision:   decision,
 			Bytes:      n,
+			Route:      route,
 		})
 	}
 }

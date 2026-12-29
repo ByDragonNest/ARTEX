@@ -1,16 +1,32 @@
 import { t } from "@/i18n";
 import { clearSession } from "@/lib/auth";
+import type { TaskEgressGrant } from "@/lib/types";
 
 export function getToken(): string | null {
   if (typeof window === "undefined") return null;
   return localStorage.getItem("artex_token");
 }
 
+// What approving a company on a task would freeze; version goes with the approval.
+export type CompanyGrantPreview = {
+  company_id: number;
+  name: string;
+  egress: TaskEgressGrant[];
+  version: string;
+};
+
 // ApiError is what http() throws for a non-2xx response: the message is the
 // server's {error} (or "METHOD path: status"), and status lets callers tell
 // failures apart.
 export class ApiError extends Error {
   status: number;
+  // Set on a 409 for a broad scope value: repeating the request with this value
+  // as "confirm" approves it.
+  confirm?: { value: string; reason: string; narrower?: string };
+  // Set on a 409 for a company whose rules changed since they were listed.
+  companyPreview?: CompanyGrantPreview;
+  // Scope rows already revoked by a request that then failed.
+  revoked?: string[];
   constructor(message: string, status: number) {
     super(message);
     this.name = "ApiError";

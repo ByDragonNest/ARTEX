@@ -16,6 +16,7 @@ import {
 
 import { CopyButton } from "@/components/copy-button";
 import { Markdown } from "@/components/markdown";
+import { RetestProposalBadge } from "@/components/retest-proposal";
 import { StatusBadge } from "@/components/status-badge";
 import {
   AlertDialog,
@@ -295,6 +296,7 @@ export function FindingsTable({
                     <div className="flex flex-wrap items-center gap-1">
                       <Badge variant="outline">{t("Traffic evidence: {count}", { count: f.traffic_count ?? 0 })}</Badge>
                       <VerificationBadge finding={f} />
+                      {f.retest_proposal && !f.inherited && <RetestProposalBadge />}
                     </div>
                   </div>
                 </TableCell>

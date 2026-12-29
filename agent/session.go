@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -26,8 +30,30 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 	if SandboxRequired() || !hasShellTool(opts.Tools) {
 		opts.DisableBackgroundTasks = true
 	}
+	guardWebSearch(&opts)
 	opts.Hooks = wrapHookRefusalTracking(opts.Hooks)
 	return agentcore.NewSession(opts)
+}
+
+// guardWebSearch keeps a search from going out directly when its proxy cannot be
+// used: the library ignores an address it cannot parse. The session then gets a
+// web_search that only reports the problem, and sends nothing.
+func guardWebSearch(opts *agentcore.Options) {
+	opts.WebSearchProxy = strings.TrimSpace(opts.WebSearchProxy)
+	if !opts.EnableWebSearch || opts.WebSearchProxy == "" {
+		return
+	}
+	// The error never quotes the address, which may carry credentials.
+	_, err := egressroute.ParseProxyURL(opts.WebSearchProxy)
+	if err == nil {
+		return
+	}
+	msg := "web_search failed, no request was sent: the saved search proxy cannot be used (" + err.Error() +
+		"). The operator has to correct it in the system settings."
+	opts.EnableWebSearch = false
+	opts.Tools = append(slices.Clone(opts.Tools), readTool("web_search", "Search the web.",
+		obj(map[string]any{"query": map[string]any{"type": "string"}}),
+		func(context.Context, json.RawMessage) (actool.Result, error) { return actool.Errorf(msg), nil }))
 }
 
 // hasShellTool reports whether the session offers Bash or the interactive shell

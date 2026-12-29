@@ -135,7 +135,7 @@ func TestRenderedTargetUsesTheGateDecision(t *testing.T) {
 		"url":                 GateRenderedURL(g.ctx(), "probe", appURL),
 		"url, ip and port":    GateRenderedURL(g.ctx(), "probe", "http://198.51.100.9:8080/x"),
 		"command":             GateRenderedCommand(g.ctx(), "probe", "curl -s '"+appURL+"'"),
-		"command, no target":  GateRenderedCommand(g.ctx(), "probe", "nmap -sV app.example.com"),
+		"command, no target":  GateRenderedCommand(g.ctx(), "probe", "nmap -sV -iL targets.txt"),
 		"command, ip literal": GateRenderedCommand(g.ctx(), "probe", "nc 198.51.100.9:8080"),
 	} {
 		if res != (TargetResult{}) {

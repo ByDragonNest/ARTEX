@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +113,22 @@ func parseProfileID(raw json.RawMessage) int64 {
 	return 0
 }
 
+// validProfileIDParam accepts what parseProfileID reads: absent, null, an
+// integer, or a string holding one (empty = inherit).
+func validProfileIDParam(raw json.RawMessage) bool {
+	var n int64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) == nil {
+		return true
+	}
+	var str string
+	if json.Unmarshal(raw, &str) != nil {
+		return false
+	}
+	str = strings.TrimSpace(str)
+	_, err := strconv.ParseInt(str, 10, 64)
+	return str == "" || err == nil
+}
+
 func objSchema(props map[string]any, required ...string) map[string]any {
 	m := map[string]any{"type": "object", "properties": props}
 	if len(required) > 0 {
@@ -165,18 +182,37 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if !ok {
 		return actool.Errorf("task not found: " + head.TaskID), nil
 	}
+	// A caller that works for a task reads another one only under the rule
+	// between tasks (D-21), and inherits through it nothing it cannot see. A
+	// chat the operator opened without a task names the task itself.
+	v, err := s.m.caller(ctx)
+	if err != nil {
+		return actool.Errorf("cannot determine which tasks this run may read: " + err.Error()), nil
+	}
+	store := t.Store
+	if v.bound() {
+		if id, err := strconv.ParseInt(t.ID, 10, 64); err != nil || !slices.Contains(v.visible, id) {
+			return actool.Errorf("task not found: " + head.TaskID), nil
+		}
+		store = store.OnlySources(v.visible)
+	}
 	var m map[string]json.RawMessage
 	_ = json.Unmarshal(in, &m)
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
-	tsx := agent.NewToolSet(t.Store, "orchestrator")
+	tsx := agent.NewToolSet(store, "orchestrator")
+	// add_task_hint: traffic_refs are checked against the target task's capture.
+	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		tsx.SetTaskID(id)
+		tsx.SetFindingRecorder(s.evidenceStore())
+	}
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	tsx.SetNotify(t.Notify)                                // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
-	tsx.SetResumeTask(func() { s.reviveTaskFromAgent(t) }) // set_goals → pulls a completed/paused task back to running (never timed-out/settling/budget-exhausted)
-	tsx.SetNotifyGoal(t.NotifyGoal)                        // set_goals → records a goal-added trigger and wakes the planner
-	tsx.SetNotifyHint(t.NotifyHint)                        // add_hint → records an "orchestrator added N strategic hints: ..." entry and wakes the planner
+	tsx.SetNotify(t.Notify)                                              // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
+	tsx.SetResumeTask(func() string { return s.reviveTaskFromAgent(t) }) // set_goals → pulls a completed/paused task back to running (never timed-out/settling/budget-exhausted or held by the operator)
+	tsx.SetNotifyGoal(t.NotifyGoal)                                      // set_goals → records a goal-added trigger and wakes the planner
+	tsx.SetNotifyHint(t.NotifyHint)                                      // add_hint → records an "orchestrator added N strategic hints: ..." entry and wakes the planner
 	return pick(tsx).Call(ctx, inner, nil)
 }
 
@@ -205,9 +241,13 @@ func (s *Server) buildDomainReg() map[string]actool.CoreTool {
 
 func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
-		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
+		"List the tasks (id/description/goal/status/run duration/parent task/LLM profile). An agent that works for a task gets only the tasks it can see: its own, those of the same companies, and linked ones the operator confirmed. The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
 		objSchema(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			v, err := s.m.caller(ctx)
+			if err != nil {
+				return actool.Errorf("cannot determine which tasks this run may read: " + err.Error()), nil
+			}
 			lastAct, _ := s.m.PG().LastActivityAll()
 			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
@@ -218,6 +258,9 @@ func (s *Server) toolListTasks() actool.CoreTool {
 			}
 			out := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
+				if !v.names(t.ID) {
+					continue
+				}
 				status := s.deriveTaskStatus(t)
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
@@ -230,7 +273,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					dur = end - t.CreatedAt
 				}
 				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
-				if t.ParentRef != "" {
+				if t.ParentRef != "" && v.names(t.ParentRef) {
 					row["parent_ref"] = t.ParentRef
 				}
 				llmState := t.llmStateSnapshot()
@@ -294,7 +337,14 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
 			}
-			_ = json.Unmarshal(in, &a)
+			// A parameter of the wrong type is refused, not dropped: the model would
+			// believe a limit or a link it asked for is in force.
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid parameters: " + err.Error()), nil
+			}
+			if !validProfileIDParam(a.LLMProfileID) {
+				return actool.Errorf("invalid parameters: llm_profile_id must be an integer"), nil
+			}
 			if strings.TrimSpace(a.Description) == "" {
 				a.Description = "Unnamed task"
 			}
@@ -308,6 +358,19 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if len(a.SourceTaskIDs) > db.MaxTaskSourceCount {
 				return actool.Errorf(fmt.Sprintf("at most %d source tasks may be selected", db.MaxTaskSourceCount)), nil
 			}
+			// A tool links only sources its caller already sees; in a chat
+			// without a task the link waits for the operator (D-21).
+			v, err := s.m.caller(ctx)
+			if err != nil {
+				return actool.Errorf("cannot determine which tasks this run may read: " + err.Error()), nil
+			}
+			trustedBy := ""
+			if v.bound() {
+				trustedBy = "agent"
+			}
+			if a.ParentRef != "" && !v.names(a.ParentRef) {
+				return actool.Errorf("parent task not found: " + a.ParentRef), nil
+			}
 			sourceIDs := make([]int64, 0, len(a.SourceTaskIDs))
 			seenSources := map[int64]bool{}
 			for _, raw := range a.SourceTaskIDs {
@@ -315,7 +378,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				if err != nil || id <= 0 || seenSources[id] {
 					return actool.Errorf("invalid or duplicate source task id"), nil
 				}
-				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok || v.bound() && !slices.Contains(v.visible, id) {
 					return actool.Errorf(fmt.Sprintf("source task #%d not found", id)), nil
 				}
 				seenSources[id] = true
@@ -352,13 +415,13 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			var gate *bool
 			var blockRules []db.TaskInterceptRuleInput
 			var callerID int64
-			turbo := true
+			// Turbo is inherited from a calling task only: a chat, whatever its own
+			// switch, or a call with no scope creates a task with Turbo off.
+			turbo := false
 			if scope, ok := intercept.TargetScopeFromContext(ctx); ok {
-				if scope.Turbo != nil {
-					turbo = scope.Turbo()
-				}
 				if id, err := strconv.ParseInt(scope.TaskID, 10, 64); err == nil && id > 0 {
 					callerID = id
+					turbo = scope.Turbo != nil && scope.Turbo()
 				}
 				if scope.Enabled != nil && scope.Enabled() {
 					on := true
@@ -376,6 +439,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
 				SourceTaskIDs:        sourceIDs,
+				SourcesTrustedBy:     trustedBy,
 				CompanyIDs:           companyIDs,
 				CompanyScopeByAgent:  true,
 				CompanyScopeCallerID: callerID,
@@ -400,23 +464,33 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// seed + a visibly-in-background goal decomposition (round 0 / LLM steps / per-goal) + engine.Run.
 			// seed_first_intent defaults to false (the standard plan-then-execute flow); simple tasks may enable it to issue one work test directly.
 			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
-			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
+			note := ""
+			if len(sourceIDs) > 0 && trustedBy == "" {
+				note = "\nThe source links wait for the operator's confirmation: until then the new task inherits nothing from them unless they are of the same company."
+			}
+			return actool.Text(fmt.Sprintf("task created: %s", t.ID) + note), nil
 		})
 }
 
 func (s *Server) toolPauseTask() actool.CoreTool {
-	return wrTool("pause_task", "Pause the given task by stopping its active planner and worker loops while preserving all graph progress and artifacts. Reversible via operator resume or adding a new goal with set_goals.",
+	return wrTool("pause_task", "Pause the given task by stopping its active planner and worker loops while preserving all graph progress and artifacts. Reversible via operator resume, or by adding a new goal with set_goals unless the operator or a safety pause holds the task.",
 		objSchema(map[string]any{"task_id": strParam("the id of the task to pause")}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
 			_ = json.Unmarshal(in, &a)
+			v, err := s.m.caller(ctx)
+			if err != nil {
+				return actool.Errorf("cannot determine which tasks this run may read: " + err.Error()), nil
+			}
 			t, ok := s.m.Task(a.TaskID)
-			if !ok {
+			if !ok || !v.names(a.TaskID) {
 				return actool.Errorf("task not found: " + a.TaskID), nil
 			}
+			undo := s.pausesOwnTask(ctx, t.ID)
 			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {
+				undo()
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text("task paused: " + a.TaskID), nil
@@ -563,6 +637,9 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			// The report is saved above; verification only decides the status. A
 			// downgrade is recorded and reported, never used to drop the report.
 			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
+			if status == "" {
+				return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)\nverification: verified, %s", nodeID, len(a.Report), note)), nil
+			}
 			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
 				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
 			}
@@ -639,6 +716,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessage() // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
 	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
 	s.seedFindingWorkflowTools()
+	s.upgradeUpdateMCPTool()
+	s.seedGoalProofDescriptions()      // prove_goal / record_capability: a capability proves nothing by itself
 	s.seedFindingVerificationSchema()  // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
 	s.seedFindingEvidenceSchema()      // optional counterevidence / confidence_rationale on report_finding, added once per DB
 	s.seedFactInputSchema()            // restore record_fact single/batch contracts

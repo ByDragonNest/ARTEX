@@ -300,6 +300,7 @@ func (s *mcpServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 			"name":        strings.TrimSpace(a.Name),
 			"description": strings.TrimSpace(a.Description),
 			"goal":        strings.TrimSpace(a.Goal),
+			"turbo":       false,
 		}
 		if m := strings.TrimSpace(a.TaskMode); m != "" {
 			payload["task_mode"] = m

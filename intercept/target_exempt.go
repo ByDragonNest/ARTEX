@@ -117,18 +117,31 @@ func (i *Interceptor) Exemptions() ([]db.TargetExemption, string, error) {
 // port between 1 and 65535. It returns the list as stored (hosts normalised,
 // duplicates dropped) and its digest.
 func (i *Interceptor) SetExemptions(list []db.TargetExemption, changedBy string) ([]db.TargetExemption, string, error) {
-	out := []db.TargetExemption{}
+	_, _, out, digest, err := i.SetExemptionsIf(list, changedBy, "")
+	return out, digest, err
+}
+
+// SetExemptionsIf is SetExemptions for a caller that says which list it read:
+// when expect is not empty and is not the digest of the stored list, nothing is
+// written and the error is db.ErrTargetExemptionsChanged. before is the list the
+// write replaced, read in its transaction; known is false when that stored value
+// cannot be read as a list.
+func (i *Interceptor) SetExemptionsIf(list []db.TargetExemption, changedBy, expect string) (before []db.TargetExemption, known bool, out []db.TargetExemption, digest string, err error) {
+	refuse := func(err error) ([]db.TargetExemption, bool, []db.TargetExemption, string, error) {
+		return nil, false, nil, "", err
+	}
+	out = []db.TargetExemption{}
 	seen := map[string]bool{}
 	for _, e := range list {
 		kind, host, ok := normalizeHost(e.Host, true)
 		switch {
 		case !ok || kind == TargetCIDR || kind == TargetDomain && !validHostname(host):
-			return nil, "", fmt.Errorf("%w: %q is not an exact host name or IP address", ErrInvalidExemption, e.Host)
+			return refuse(fmt.Errorf("%w: %q is not an exact host name or IP address", ErrInvalidExemption, e.Host))
 		case e.Port < 1 || e.Port > 65535:
-			return nil, "", fmt.Errorf("%w: %s needs a port between 1 and 65535, got %d", ErrInvalidExemption, host, e.Port)
+			return refuse(fmt.Errorf("%w: %s needs a port between 1 and 65535, got %d", ErrInvalidExemption, host, e.Port))
 		}
 		if err := ValidateExemptionHost(host); err != nil {
-			return nil, "", fmt.Errorf("%w: %v", ErrInvalidExemption, err)
+			return refuse(fmt.Errorf("%w: %v", ErrInvalidExemption, err))
 		}
 		if key := db.TargetKey(host, e.Port); !seen[key] {
 			seen[key] = true
@@ -137,13 +150,20 @@ func (i *Interceptor) SetExemptions(list []db.TargetExemption, changedBy string)
 	}
 	raw, err := json.Marshal(out)
 	if err != nil {
-		return nil, "", err
+		return refuse(err)
 	}
-	digest := digestInput(raw)
-	if err := i.db.ReplaceTargetExemptions(out, changedBy, digest); err != nil {
-		return nil, "", err
+	digest = digestInput(raw)
+	unchanged := func(stored string) bool {
+		if stored == "" {
+			stored = "[]" // as dbTargetStore.Exemptions digests a missing list
+		}
+		known = json.Unmarshal([]byte(stored), &before) == nil
+		return expect == "" || digestInput([]byte(stored)) == expect
 	}
-	return out, digest, nil
+	if err := i.db.ReplaceTargetExemptionsIf(out, changedBy, digest, unchanged); err != nil {
+		return refuse(err)
+	}
+	return before, known, out, digest, nil
 }
 
 // exemptions is the exemption list as one gated call sees it. storedName holds

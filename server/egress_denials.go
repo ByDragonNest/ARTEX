@@ -38,12 +38,18 @@ func (s *Server) taskEgressDenials(taskID int64) []agent.EgressDeniedHost {
 		for _, d := range info.ScopeDomains {
 			grants = append(grants, db.ScopeEgress{Kind: "domain", Value: d})
 		}
+		for _, d := range info.ExactDomains {
+			grants = append(grants, db.ScopeEgress{Kind: grantExactDomain, Value: d})
+		}
 		for _, c := range info.ScopeCIDRs {
 			grants = append(grants, db.ScopeEgress{Kind: "cidr", Value: c})
 		}
 	}
 	return egressDenials(entries, grants)
 }
+
+// grantExactDomain is a grant of one name, without its subdomains.
+const grantExactDomain = "exact_domain"
 
 // egressDenials reduces the audit entries (oldest first) to the hosts whose
 // last decision is a deny or a resolve_failed and marks the ones the grants cover.
@@ -53,6 +59,11 @@ func egressDenials(entries []sandbox.EgressLogEntry, grants []db.ScopeEgress) []
 	}
 	latest := map[string]last{}
 	for _, e := range entries {
+		// A refusal of the global proxy's own address is not a scope refusal:
+		// it is not reported and hides none.
+		if e.Decision == sandbox.EgressDecisionDenyProxy {
+			continue
+		}
 		// The proxy logs the destination as the worker sent it: a record
 		// whose host is not a host name never reaches the planner.
 		h, ok := agent.EgressDenialHost(e.Host)
@@ -91,6 +102,10 @@ func egressGranted(host string, grants []db.ScopeEgress) bool {
 	}
 	for _, g := range grants {
 		switch g.Kind {
+		case grantExactDomain:
+			if ipErr != nil && strings.TrimSuffix(host, ".") == strings.TrimSuffix(strings.ToLower(g.Value), ".") {
+				return true
+			}
 		case "domain":
 			d := strings.TrimSuffix(strings.ToLower(g.Value), ".")
 			if d != "" && ipErr != nil && (host == d || strings.HasSuffix(host, "."+d)) {

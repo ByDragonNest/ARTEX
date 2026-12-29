@@ -82,6 +82,24 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if state != Archiving || taskID != snapshot.TaskID || expID != snapshot.ExplorationID {
 		return fmt.Errorf("%w: archive snapshot identity/state mismatch", ErrTaskArchiveState)
 	}
+	// Findings and retests are deleted below. Lock them in the order every
+	// writer uses (task, finding, retest) and require what the package holds:
+	// a decision changes a retest without changing the number of rows.
+	for _, check := range []struct{ table, query string }{
+		{"findings", archiveFindings + " FOR UPDATE"},
+		{"finding_retests", archiveFindingRetests + " FOR UPDATE OF r"},
+	} {
+		current, _, err := queryArchiveRows(tx, check.query, taskID)
+		if err != nil {
+			return err
+		}
+		if err := refuseRunningRetest(tx, taskID); err != nil {
+			return err
+		}
+		if !bytes.Equal(current, snapshot.Tables[check.table]) {
+			return fmt.Errorf("%w: %s changed during archive", ErrTaskArchiveState, check.table)
+		}
+	}
 	// A setting or late usage charge may have committed while the package was
 	// being written. Roll back compaction rather than discard a newer value.
 	current, _, err := queryArchiveRows(tx, archiveDreamerState+" FOR UPDATE", taskID)
@@ -180,6 +198,9 @@ AND NOT EXISTS (
 WHERE id=$1`, taskID); err != nil {
 		return err
 	}
+	if err := revokeInheritedTurbo(tx, 0, taskID, "system", ""); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE task_archives SET
 	 state=$2,phase='ready',progress=100,error='',archive_path=$3,sha256=$4,
 	 original_size=$5,compressed_size=$6,data_counts=$7,aggregate_stats=$8,
@@ -251,6 +272,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("%w: restore snapshot identity/state mismatch", ErrTaskArchiveState)
 	}
 	warnings := []string{}
+	if snapshot.FormatVersion < taskArchiveRetestVersion {
+		warnings = append(warnings, "retest history not present in the archive")
+	}
 	assetMap, assetWarnings, err := restoreArchiveAssets(tx, taskID, snapshot.Tables["assets"])
 	if err != nil {
 		return nil, err
@@ -368,6 +392,13 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
+	if snapshot.FormatVersion >= taskArchiveRetestVersion {
+		warning, err := restoreRetestHistory(tx, snapshot, taskID, expID)
+		if err != nil {
+			return nil, fmt.Errorf("restore retest history: %w", err)
+		}
+		warnings = append(warnings, warning...)
+	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
@@ -399,6 +430,67 @@ FROM task_archives a WHERE a.id=$1 AND a.task_id=s.task_id AND a.aggregate_stats
 	return warnings, tx.Commit()
 }
 
+// taskArchiveRetestVersion is the first format that holds the retests and the
+// planner state.
+const taskArchiveRetestVersion = 4
+
+// restoreRetestHistory brings back the retests, with their IDs, and the planner
+// state. A retest is accepted only for a finding of the restored task.
+func restoreRetestHistory(tx *sql.Tx, snapshot *TaskArchiveSnapshot, taskID, expID int64) ([]string, error) {
+	decoded := map[string][]map[string]any{}
+	for _, table := range []string{"findings", "finding_retests", "planner_progress"} {
+		raw, present := snapshot.Tables[table]
+		rows, err := decodeArchiveRows(raw)
+		if err != nil {
+			return nil, err
+		}
+		if count, counted := snapshot.DataCounts[table]; !present || !counted || count != int64(len(rows)) {
+			return nil, fmt.Errorf("%w: incomplete %s", ErrTaskArchiveFormatMismatch, table)
+		}
+		decoded[table] = rows
+	}
+	own := map[int64]bool{}
+	for _, row := range decoded["findings"] {
+		if id, ok := jsonInt64(row["id"]); ok {
+			if task, ok := jsonInt64(row["task_id"]); ok && task == taskID {
+				own[id] = true
+			}
+		}
+	}
+	warnings := []string{}
+	for _, row := range decoded["finding_retests"] {
+		if id, ok := jsonInt64(row["finding_id"]); !ok || !own[id] {
+			return nil, fmt.Errorf("%w: a retest belongs to a finding of another task", ErrTaskArchiveFormatMismatch)
+		}
+		// The chat may have been deleted meanwhile; the history stays.
+		if id, ok := jsonInt64(row["conversation_id"]); ok && id > 0 {
+			live, err := lockArchivedReference(tx, "conversations", id)
+			if err != nil {
+				return nil, err
+			}
+			if !live {
+				row["conversation_id"] = nil
+				warnings = append(warnings, fmt.Sprintf("conversation %d has been deleted; restored retest history no longer references it", id))
+			}
+		}
+	}
+	for _, row := range decoded["planner_progress"] {
+		if id, ok := jsonInt64(row["exploration_id"]); !ok || id != expID {
+			return nil, fmt.Errorf("%w: planner state of another exploration", ErrTaskArchiveFormatMismatch)
+		}
+	}
+	for _, table := range []string{"finding_retests", "planner_progress"} {
+		encoded, err := json.Marshal(decoded[table])
+		if err != nil {
+			return nil, err
+		}
+		if err := insertArchiveRows(tx, table, encoded); err != nil {
+			return nil, fmt.Errorf("%s: %w", table, err)
+		}
+	}
+	return warnings, nil
+}
+
 func restoreExplorationStub(tx *sql.Tx, raw json.RawMessage, expID int64) error {
 	_, err := tx.Exec(`UPDATE explorations current SET
  description=archived.description,goal=archived.goal,status=archived.status,
@@ -423,6 +515,7 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
+ turbo=false,
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::tasks,$2::json) archived
 WHERE current.id=$1 AND archived.id=$1`, taskID, string(raw), remaining)
@@ -499,6 +592,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
+		"finding_retests": true, "planner_progress": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -723,7 +817,15 @@ func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]stri
 			continue
 		}
 		created, _ := row["created_at"].(string)
-		if _, err := tx.Exec(`INSERT INTO task_relations(task_id,source_task_id,created_at) VALUES($1,$2,COALESCE($3::timestamptz,now())) ON CONFLICT DO NOTHING`, taskID, sourceID, nilIfEmptyString(created)); err != nil {
+		// A restored link keeps its value; an archive without it gives NULL.
+		var trusted any
+		if v, ok := row["trusted"].(bool); ok {
+			trusted = v
+		}
+		trustedBy, _ := row["trusted_by"].(string)
+		trustedAt, _ := row["trusted_at"].(string)
+		if _, err := tx.Exec(`INSERT INTO task_relations(task_id,source_task_id,created_at,trusted,trusted_by,trusted_at)
+VALUES($1,$2,COALESCE($3::timestamptz,now()),$4,$5,$6::timestamptz) ON CONFLICT DO NOTHING`, taskID, sourceID, nilIfEmptyString(created), trusted, trustedBy, nilIfEmptyString(trustedAt)); err != nil {
 			return nil, err
 		}
 	}

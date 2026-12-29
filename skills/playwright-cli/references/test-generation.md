@@ -153,6 +153,10 @@ test -f playwright.config.ts || test -f playwright.config.js
 npx --no-install playwright --version
 ```
 
+Installing downloads packages from the npm registry: do it **only with the operator's approval**,
+and note that it does **not work in the base worker**, which has no Node or Playwright. If
+`node --version` fails, or the approval is refused, say so and stop; do not install by other means.
+
 If there is no Playwright install, add the test runner at the version ARTEX ships (its Chromium is already installed in the image), then write a minimal `playwright.config.ts` with `testDir: './tests'`:
 
 ```bash

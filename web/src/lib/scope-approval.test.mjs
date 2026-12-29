@@ -1,4 +1,12 @@
-import { pendingScopeApprovals, scopeAddTarget, scopeApprovalTarget } from "@/lib/scope-approval";
+import {
+  confirmedStillPending,
+  emptyScopeView,
+  pendingScopeApprovals,
+  scopeAddTarget,
+  scopeApprovalTarget,
+  scopeViewFailed,
+  scopeViewLoaded,
+} from "@/lib/scope-approval";
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -405,7 +413,8 @@ test("an approved trailing-dot root domain exact key clears an inherited copy", 
   assert.deepEqual(pending, []);
 });
 
-test("an approved root domain does not hide a pending subdomain", () => {
+// The grant already opens the subdomain, so asking again would push to "Approve all" (D-10).
+test("an approved root domain hides a pending subdomain it already opens", () => {
   const pending = pendingScopeApprovals(
     [
       row({ id: 1, kind: "root_domain", domain: "example.com", approved_by_operator: true }),
@@ -413,9 +422,23 @@ test("an approved root domain does not hide a pending subdomain", () => {
     ],
     "7",
   );
+  assert.deepEqual(pending, []);
+});
+
+test("domain coverage follows label boundaries, never upwards, and reads frozen company domains", () => {
+  const pending = pendingScopeApprovals(
+    [
+      row({ id: 1, kind: "subdomain", domain: "app.example.com", approved_by_operator: true }),
+      row({ id: 2, kind: "root_domain", domain: "example.com" }),
+      row({ id: 3, kind: "subdomain", domain: "evilapp.example.com" }),
+      row({ id: 4, kind: "subdomain", domain: "api.frozen.test" }),
+    ],
+    "7",
+    [{ kind: "domain", value: "frozen.test" }],
+  );
   assert.deepEqual(
     pending.map((p) => p.value),
-    ["api.example.com"],
+    ["example.com", "evilapp.example.com"],
   );
 });
 
@@ -680,4 +703,23 @@ test("an equivalent mapped IPv6 spelling is one cidr host", () => {
     kind: "cidr",
     value: "::ffff:192.0.2.1/128",
   });
+});
+
+test("an entry added while the confirmation is open is not approved", () => {
+  const first = row({ id: 1, kind: "subdomain", domain: "a.test" });
+  const second = row({ id: 2, kind: "subdomain", domain: "b.test" });
+  const confirmed = pendingScopeApprovals([first], "7");
+  assert.deepEqual(
+    confirmedStillPending(confirmed, [first, second], "7").map((entry) => entry.value),
+    ["a.test"],
+  );
+  assert.deepEqual(confirmedStillPending(confirmed, [second], "7"), []);
+});
+
+test("a failed read keeps the last list and flags it; a later read clears the flag", () => {
+  const loaded = scopeViewLoaded({ scope: [row({ kind: "subdomain", domain: "a.test" })], egress: [] });
+  const stale = scopeViewFailed(loaded);
+  assert.deepEqual([stale.rows, stale.failed], [loaded.rows, true]);
+  assert.equal(scopeViewLoaded({ scope: [] }).failed, false);
+  assert.equal(scopeViewFailed(emptyScopeView).rows, null);
 });

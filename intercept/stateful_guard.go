@@ -3,6 +3,7 @@ package intercept
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -1086,6 +1087,10 @@ func extractShellCommandText(toolName string, input json.RawMessage, renderedTex
 	return "", false
 }
 
+// wordsFrom returns words[i:], or nothing when i is past the end: an option
+// that takes a value moves i two words on even when it is the last word.
+func wordsFrom(words []callWord, i int) []callWord { return words[min(i, len(words)):] }
+
 func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 	for len(words) > 0 {
 		if !words[0].Literal {
@@ -1128,7 +1133,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		case "timeout":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -1151,7 +1156,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 			if i < len(rest) {
 				i++
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		case "command", "nohup", "time":
 			i := 0
 			for i < len(rest) && rest[i].Literal && strings.HasPrefix(rest[i].Value, "-") {
@@ -1176,7 +1181,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		case "sudo":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -1195,7 +1200,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		case "stdbuf":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -1210,7 +1215,7 @@ func unwrapSimpleCommand(words []callWord) (string, []callWord) {
 				}
 				break
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		case "exec":
 			i := 0
 			for i < len(rest) && rest[i].Literal {
@@ -1323,7 +1328,7 @@ func adbShellRemoteWords(args []callWord) (isShell bool, remote []callWord) {
 		}
 		break
 	}
-	return true, args[j:]
+	return true, wordsFrom(args, j)
 }
 
 func isDirectAndroidCommand(prog string, args []callWord) bool {
@@ -1634,7 +1639,7 @@ func unwrapAndroidRemoteCommand(words []callWord) (string, []callWord) {
 				}
 				i++
 			}
-			words = rest[i:]
+			words = wordsFrom(rest, i)
 		default:
 			return prog, rest
 		}
@@ -1941,7 +1946,7 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 
 	if explicitMethod != "" {
 		if len(input) > 0 {
-			for _, t := range ExtractTargets(toolName, input) {
+			for _, t := range httpTargets(toolName, input) {
 				addHost(t.Host)
 			}
 		}
@@ -1953,7 +1958,7 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 
 	if toolName == "WebFetch" {
 		if len(input) > 0 {
-			for _, t := range ExtractTargets(toolName, input) {
+			for _, t := range httpTargets(toolName, input) {
 				addHost(t.Host)
 			}
 		}
@@ -1977,7 +1982,7 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 				return hosts, astMut
 			}
 			if len(input) > 0 {
-				for _, t := range ExtractTargets(toolName, input) {
+				for _, t := range httpTargets(toolName, input) {
 					addHost(t.Host)
 				}
 			}
@@ -1989,7 +1994,7 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 	}
 
 	if len(input) > 0 {
-		for _, t := range ExtractTargets(toolName, input) {
+		for _, t := range httpTargets(toolName, input) {
 			addHost(t.Host)
 		}
 	}
@@ -2004,10 +2009,22 @@ func classifyHTTPActionOther(toolName string, input json.RawMessage, renderedTex
 	return hosts, mutating
 }
 
+// refuseOnPanic is deferred by the stateful checks: a panic becomes an error,
+// so the call is refused, never let through.
+func refuseOnPanic(toolName string, err *error) {
+	if v := recover(); v != nil {
+		LogRecoveredPanic("stateful check", toolName, v)
+		*err = errors.New("the stateful safety check failed, the request cannot be verified")
+	}
+}
+
 // CheckStatefulTool enforces the pre-mutation baseline gate and per-(task, host)
 // mutation lease using the StatefulTargetGuard and StatefulActor on ctx. Only
-// hosts with a mutating request need a baseline or a lease.
-func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
+// hosts with a mutating request need a baseline or a lease. A panic while
+// reading the request refuses the call: custom tools call this outside the
+// hook, so the guard's own recovery does not cover them.
+func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) (err error) {
+	defer refuseOnPanic(toolName, &err)
 	if !StatefulGuardEnabled() {
 		return nil
 	}
@@ -2043,7 +2060,8 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 // tools use it in the pre-tool hook so a malformed or later rejected call
 // cannot acquire a host lease before the tool validates batch shape and egress;
 // the tool handler runs CheckStatefulTool after validation and acquires leases.
-func CheckStatefulBaseline(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
+func CheckStatefulBaseline(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) (err error) {
+	defer refuseOnPanic(toolName, &err)
 	if !StatefulGuardEnabled() {
 		return nil
 	}
@@ -2066,8 +2084,14 @@ func CheckStatefulBaseline(ctx context.Context, toolName string, input json.RawM
 }
 
 // RecordStatefulReadOnly records a baseline snapshot for each host touched by a
-// completed non-mutating HTTP call, and refreshes the holder's heartbeat.
+// completed non-mutating HTTP call, and refreshes the holder's heartbeat. A
+// panic while reading the request records no baseline.
 func RecordStatefulReadOnly(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) {
+	defer func() {
+		if v := recover(); v != nil {
+			LogRecoveredPanic("stateful baseline", toolName, v)
+		}
+	}()
 	if !StatefulGuardEnabled() {
 		return
 	}

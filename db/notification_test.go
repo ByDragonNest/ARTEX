@@ -977,8 +977,11 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	if err := d.QueryRow(`SELECT status FROM findings WHERE id=$1`, f.FindingID).Scan(&status); err != nil {
 		t.Fatal(err)
 	}
-	if status != FindingFixed {
-		t.Fatalf("status should be fixed after the retest judged fixed, got %s", status)
+	if status != FindingPending {
+		t.Fatalf("a fixed verdict is only a proposal, got status %s", status)
+	}
+	if err := d.DecideFindingRetest(ctx, rt.ID, RetestConfirmed, "operator"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Key assertion: there must be a status-change event with correct from/to.
@@ -986,7 +989,7 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	err = d.QueryRow(`SELECT snapshot FROM notification_events WHERE finding_id=$1 AND kind=$2 ORDER BY id DESC LIMIT 1`,
 		f.FindingID, notify.EventFindingStatusChanged).Scan(&snapshot)
 	if err != nil {
-		t.Fatalf("a retest judging fixed should register a status-change delivery event (otherwise channels with on_status_change never hear about it): %v", err)
+		t.Fatalf("confirming a fixed retest should register a status-change delivery event (otherwise channels with on_status_change never hear about it): %v", err)
 	}
 	var snap notify.Snapshot
 	if err := json.Unmarshal(snapshot, &snap); err != nil {

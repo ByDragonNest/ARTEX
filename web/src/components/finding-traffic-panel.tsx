@@ -30,7 +30,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { proofReason } from "@/lib/proof-recording";
 import type { FindingTraffic, TrafficEvidenceRole } from "@/lib/types";
+import { visibleText } from "@/lib/visible-text";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: t("Baseline"),
@@ -160,9 +162,21 @@ export function FindingTrafficPanel({
                   className="h-auto justify-start p-0 text-left whitespace-normal"
                   onClick={() => dispatch({ type: "previewChanged", id: b.id })}
                 >
-                  <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
+                  <span className="break-all font-mono text-xs">{visibleText(b.snapshot.url)}</span>
                 </Button>
-                {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
+                {b.invalid ? (
+                  <p className="font-medium text-destructive text-xs">
+                    {t("Not valid as proof")}: {proofReason(b.invalid)}
+                  </p>
+                ) : null}
+                {b.unchecked ? (
+                  <div className="text-muted-foreground text-xs">
+                    <p className="font-medium">{t("Origin cannot be checked")}</p>
+                    <p>{proofReason(b.unchecked)}</p>
+                    <p>{t("It cannot prove a new goal, but it does not remove a verification already made.")}</p>
+                  </div>
+                ) : null}
+                {b.note ? <p className="text-sm whitespace-pre-wrap">{visibleText(b.note)}</p> : null}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-muted-foreground">
                     {new Date(b.snapshot.captured_at * 1000).toLocaleString(intlLocale)}

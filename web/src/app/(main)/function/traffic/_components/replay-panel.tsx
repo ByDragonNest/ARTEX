@@ -67,6 +67,7 @@ function describeError(e: unknown): { title: string; message: string } {
 
 // ReplayPanel edits the selected exchange's request and sends it again through
 // the proxy. Host comes from the URL and hop-by-hop headers are not sent.
+// The form is filled once: mount it with the exchange id as key.
 export function ReplayPanel({
   exchange,
   raw,
@@ -84,18 +85,10 @@ export function ReplayPanel({
   const [sending, setSending] = React.useState(false);
   const [result, setResult] = React.useState<TrafficReplayResult | null>(null);
   const [error, setError] = React.useState<{ title: string; message: string } | null>(null);
-  // Answers for an older exchange are dropped.
+  // Answers to an older send are dropped.
   const generation = React.useRef(0);
   const methodListId = React.useId();
   const applyRulesId = React.useId();
-
-  React.useEffect(() => {
-    generation.current++;
-    setForm(initialForm(exchange, raw));
-    setSending(false);
-    setResult(null);
-    setError(null);
-  }, [exchange, raw]);
 
   const update = (patch: Partial<ReplayForm>) => setForm((f) => ({ ...f, ...patch }));
   const updateRow = (key: number, patch: Partial<TrafficReplayHeader>) =>

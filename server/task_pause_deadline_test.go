@@ -42,19 +42,19 @@ func TestQueuedPauseCleanupAndWriteFailure(t *testing.T) {
 	}
 	// Force the conditional UPDATE to affect zero rows. Restore the row
 	// before reconciliation to simulate PostgreSQL accepting writes again.
-	setPaused := func(value bool) {
+	setHidden := func(hidden bool) {
 		t.Helper()
-		if _, err := m.pg.Exec("UPDATE tasks SET paused=$1 WHERE id=$2", value, task.ID); err != nil {
+		if _, err := m.pg.Exec("UPDATE tasks SET deleted_at=CASE WHEN $1 THEN now() END WHERE id=$2", hidden, task.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	setPaused(true)
+	setHidden(true)
 	survived := errors.New("fixture: local cleanup incomplete")
 	s.engine.localCleanup = func(string, ExecPrivilege) error { return survived }
 	if _, err := s.applyTaskControl(task, "pause"); !errors.Is(err, survived) {
 		t.Fatalf("double failure: %v", err)
 	}
-	setPaused(false)
+	setHidden(false)
 	s.reconcileConcurrency()
 	if !task.lifecycleSnapshot().Queued || !s.engine.IsPaused(task.ID) {
 		t.Fatal("queue admitted the task after the pause write and process cleanup both failed")

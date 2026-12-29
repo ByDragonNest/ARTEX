@@ -18,7 +18,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,9 +34,11 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
+	"gopkg.in/yaml.v3"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -204,7 +208,15 @@ func (s *Server) beginTaskDelete(taskID string) bool {
 	if s.engine.IsDeleting(taskID) {
 		return false
 	}
-	return s.engine.BeginDelete(taskID)
+	if !s.engine.BeginDelete(taskID) {
+		return false
+	}
+	if s.m != nil {
+		if t, ok := s.m.Task(taskID); ok {
+			t.cancelStopAttempt()
+		}
+	}
+	return true
 }
 
 // abortTaskDelete restores the execution barrier from the committed task row,
@@ -218,9 +230,13 @@ func (s *Server) abortTaskDelete(taskID string) {
 	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && s.m != nil && s.m.pg != nil {
 		if persisted, getErr := s.m.pg.GetTask(id); getErr == nil && persisted != nil {
 			keepPaused = persisted.Paused || persisted.Queued
+			// A pause that is not finished may not be in the row yet.
+			if task, ok := s.m.Task(taskID); ok && task.lifecycleSnapshot().incomplete() {
+				keepPaused = true
+			}
 		} else if task, ok := s.m.Task(taskID); ok {
 			state := task.lifecycleSnapshot()
-			keepPaused = state.Paused || state.Queued
+			keepPaused = state.Paused || state.Queued || state.incomplete()
 			if getErr != nil {
 				slog.Warn("[task-delete] failed to read persisted state, restoring barrier from in-memory state", "task_id", taskID, "err", getErr)
 			}
@@ -244,6 +260,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
+	if err := s.engine.heldError(id); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if !s.beginTaskDelete(id) {
 		writeErr(w, http.StatusConflict, "task is being deleted")
 		return
@@ -252,7 +272,9 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if !deleted {
 			s.abortTaskDelete(id)
+			return
 		}
+		s.pumpTriggers() // forgets the reports that were still to be written
 	}()
 
 	// Main-agent runs use a separate context from planner/workers. Cancel it, then
@@ -262,6 +284,11 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
 		writeErr(w, http.StatusConflict, "task still has running agents; deletion cancelled")
+		return
+	}
+
+	if err := s.drainTriggeredRuns(drainCtx, id); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 
@@ -1010,6 +1037,15 @@ func maskMCPEnv(raw json.RawMessage) json.RawMessage {
 	return out
 }
 
+// badMCPEnvName spots a mistyped header line ("Authorization: Bearer …=") taken
+// as a name, with the secret inside it: names are not masked. The error never
+// quotes one.
+func badMCPEnvName(k string) bool {
+	return strings.ContainsFunc(k, func(r rune) bool { return r == ':' || unicode.IsSpace(r) })
+}
+
+var errBadMCPEnvName = errors.New("env names cannot contain spaces or ':' (write each entry as NAME=value); nothing was saved")
+
 // unmaskMCPEnv puts the stored value back for every env key sent as the mask,
 // so a client echoing the list response never overwrites the stored secret.
 // As in notify.PrepareConfigUpdate, a stored secret is only kept for the
@@ -1033,11 +1069,20 @@ func unmaskMCPEnv(pg *db.DB, m *db.MCPServer) error {
 	}
 	moved := stored != nil && (stored.Transport != m.Transport || stored.Command != m.Command ||
 		stored.URL != m.URL || canonicalMCPArgs(stored.Args) != canonicalMCPArgs(m.Args))
+	for k := range env {
+		// A name already stored stays, so that its server can still be edited.
+		if _, ok := storedEnv[k]; badMCPEnvName(k) && !ok {
+			return errBadMCPEnvName
+		}
+	}
 	for k, v := range env {
 		if s, ok := v.(string); ok && notify.IsMasked(s) {
 			old, ok := storedEnv[k]
 			if !ok {
 				return fmt.Errorf("env %q: masked value but nothing stored to keep", k)
+			}
+			if moved && badMCPEnvName(k) {
+				return errBadMCPEnvName
 			}
 			if moved {
 				return fmt.Errorf("the MCP destination (transport, command, args or url) changed: re-enter the env values (%q is masked) or clear them; stored secrets are not sent to a new destination", k)
@@ -1077,6 +1122,11 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	left, err := s.rulesLeftByRename(&m)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1093,7 +1143,28 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		cancel()
 	}
-	writeJSON(w, 200, map[string]any{"id": id})
+	writeJSON(w, 200, map[string]any{"id": id, "rules_left": left})
+}
+
+// rulesLeftByRename lists the intercept rules and settings that an operator's
+// rename of a server makes stop or start applying. The rename is the operator's
+// to make: they are told, not refused.
+func (s *Server) rulesLeftByRename(m *db.MCPServer) ([]string, error) {
+	if m.ID == 0 || s.m.interceptor == nil {
+		return nil, nil
+	}
+	cur, err := s.m.pg.GetMCP(m.ID)
+	if errors.Is(err, db.ErrMCPNotFound) {
+		return nil, nil
+	}
+	if err != nil || cur.Name == m.Name {
+		return nil, err
+	}
+	tools, err := s.m.pg.MCPToolNames(m.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.m.interceptor.RulesSeparatingMCPNames(cur.Name, m.Name, tools)
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
@@ -1135,12 +1206,21 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
+	// An incomplete list is not a failure: the answer says so.
+	if err := s.discoverAndCacheMCP(ctx, target); err != nil && !errors.Is(err, mcphttp.ErrToolListIncomplete) {
 		writeErr(w, 502, "tool discovery failed: "+err.Error())
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
-	writeJSON(w, 200, map[string]any{"tools": tools})
+	res := map[string]any{"tools": tools}
+	if all, err := pg.ListMCP(); err == nil {
+		for _, m := range all {
+			if m.ID == id && m.LastConnectOK != nil && *m.LastConnectOK && m.LastConnectErr != nil {
+				res["warning"] = *m.LastConnectErr
+			}
+		}
+	}
+	writeJSON(w, 200, res)
 }
 
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.
@@ -1170,6 +1250,8 @@ type skillFileNode struct {
 	Compatibility string   `json:"compatibility,omitempty"`
 	MCPs          []string `json:"mcps,omitempty"`
 	Files         []string `json:"files"`
+	// Broken says why the header or the description of SKILL.md cannot be read.
+	Broken string `json:"broken,omitempty"`
 	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that
 	// was never invoked — the ledger only has rows for skills agents actually loaded.
 	Calls    int        `json:"calls"`
@@ -1208,7 +1290,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := []skillFileNode{}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		dirName := e.Name()
@@ -1222,6 +1304,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			node.Compatibility = meta.Compatibility
 			node.MCPs = meta.MCPs
 		}
+		node.Broken = brokenSkill(s.skillDir, dirName)
 		node.Files, _ = walkSkillFiles(filepath.Join(s.skillDir, dirName))
 		if node.Files == nil {
 			node.Files = []string{}
@@ -1310,56 +1393,39 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "skill already exists")
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, body.Name)
-	if err := os.MkdirAll(skillPath, 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	// Build a spec-compliant SKILL.md (agentskills.io format):
-	//   YAML frontmatter: name (required), description (required),
-	//                     license, compatibility (optional)
-	//   Markdown body:    step-by-step instructions
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	fmt.Fprintf(&sb, "name: %s\n", yamlScalar(body.Name))
-	fmt.Fprintf(&sb, "description: %s\n", yamlScalar(body.Description))
-	if body.License != "" {
-		fmt.Fprintf(&sb, "license: %s\n", yamlScalar(body.License))
-	}
-	if body.Compatibility != "" {
-		fmt.Fprintf(&sb, "compatibility: %s\n", yamlScalar(body.Compatibility))
-	}
-	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
-	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
-		quoted := make([]string, len(mcps))
-		for i, m := range mcps {
-			quoted[i] = yamlScalar(m)
-		}
-		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(quoted, ", "))
-	}
-	sb.WriteString("---\n")
-	if strings.TrimSpace(body.Instructions) != "" {
-		sb.WriteString(body.Instructions)
-	} else {
+	header := skillHeader{Name: body.Name, Description: body.Description, License: body.License,
+		Compatibility: body.Compatibility, MCPs: body.MCPs}.clean()
+	instructions := body.Instructions
+	if strings.TrimSpace(instructions) == "" {
 		// scaffold a minimal Markdown body so the file is immediately useful
-		fmt.Fprintf(&sb, "## %s\n\n", body.Name)
-		sb.WriteString("<!-- Describe step-by-step instructions in Markdown. -->\n\n")
-		sb.WriteString("1. \n2. \n3. \n")
+		instructions = fmt.Sprintf("## %s\n\n<!-- Describe step-by-step instructions in Markdown. -->\n\n1. \n2. \n3. \n", body.Name)
 	}
-	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
-		_ = os.RemoveAll(skillPath)
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	// Verify with the real parser: a description containing ": " (or any value that
-	// is not plain-safe YAML) used to break the whole frontmatter silently, leaving
-	// a skill whose fields were all empty and whose name came from the directory.
-	if err := verifySkillFile(skillPath, body.Name, cleanStrs(body.MCPs)); err != nil {
-		_ = os.RemoveAll(skillPath)
+	content := buildSkillMD(header, instructions)
+	if err := checkNewSkillMD(content, header); err != nil {
 		writeErr(w, 400, "generated SKILL.md does not round-trip through the skill parser: "+err.Error())
 		return
 	}
+	if err := createSkill(s.skillDir, body.Name, content, nil); err != nil {
+		writeSkillErr(w, err)
+		return
+	}
 	writeJSON(w, 201, map[string]any{"name": body.Name})
+}
+
+// writeSkillErr maps an error of the skill write path to a response.
+func writeSkillErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errSkillExists):
+		writeErr(w, 409, errSkillExists.Error())
+	case errors.Is(err, errFileExists):
+		writeErr(w, 409, errFileExists.Error())
+	case errors.Is(err, errSkillNotFound):
+		writeErr(w, 404, errSkillNotFound.Error())
+	case errors.Is(err, errPathEscape):
+		writeErr(w, 400, "invalid path")
+	default:
+		writeErr(w, 500, safeFSErr(err))
+	}
 }
 
 // fsUpdateSkillMeta rewrites the SKILL.md frontmatter fields that are safe to
@@ -1383,44 +1449,219 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	skillExists, cp, err := resolveSkillFile(s.skillDir, name, "SKILL.md")
+	var rewriteErr error
+	err := editSkillFile(s.skillDir, name, "SKILL.md", func(raw []byte) ([]byte, error) {
+		var updated []byte
+		updated, rewriteErr = rewriteSkillFrontmatter(raw, body.MCPs, body.Description, body.License, body.Compatibility)
+		return updated, rewriteErr
+	})
+	if rewriteErr != nil {
+		writeErr(w, 400, rewriteErr.Error())
+		return
+	}
 	if err != nil {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	if !skillExists || !cp.exists {
-		writeErr(w, 404, "skill not found")
-		return
-	}
-	raw, err := os.ReadFile(cp.realPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			writeErr(w, 404, "skill not found")
-			return
-		}
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	updated, err := rewriteSkillFrontmatter(raw, body.MCPs, body.Description, body.License, body.Compatibility)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := os.WriteFile(cp.realPath, updated, 0o644); err != nil {
-		writeErr(w, 500, safeFSErr(err))
+		writeSkillErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // yamlScalar renders one frontmatter scalar so the emitted YAML is valid by
-// construction: plain-safe tokens stay bare, everything else is single-quoted
-// with internal quotes doubled (YAML single-quote escaping).
+// construction: it is always one line, plain-safe strings stay bare, everything
+// else is single-quoted with internal quotes doubled (YAML single-quote escaping).
 func yamlScalar(s string) string {
-	if s != "" && !strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`,\n") && !strings.HasPrefix(s, " ") && !strings.HasSuffix(s, " ") {
+	s = singleLine(s)
+	if s != "" && !strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`,") && !strings.HasPrefix(s, " ") && !strings.HasSuffix(s, " ") &&
+		!strings.ContainsRune("-?~", rune(s[0])) && yamlReadsAsString(s) {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// singleLine turns line breaks, tabs and other control characters into spaces, so
+// that a value can never add a line to the frontmatter.
+func singleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, strings.ReplaceAll(s, "\r\n", "\n"))
+}
+
+// yamlReadsAsString reports whether the bare text is read back as itself, and
+// not as null, a boolean, a number or a date.
+func yamlReadsAsString(s string) bool {
+	var v map[string]any
+	if yaml.Unmarshal([]byte("k: "+s), &v) != nil {
+		return false
+	}
+	got, ok := v["k"].(string)
+	return ok && got == s
+}
+
+type mcpsChange struct{ before, after []string }
+
+// checkSkillReplacement reads the SKILL.md extracted from an upload, as the
+// archive can hold two entries of one name. It refuses to replace a readable
+// skill with one agents could not read, or with one taking the name of another
+// skill, and returns how the mcps change.
+func (s *Server) checkSkillReplacement(name, staged string) (mcpsChange, error) {
+	var change mcpsChange
+	content, err := os.ReadFile(filepath.Join(staged, "SKILL.md"))
+	if err != nil {
+		return change, errors.New("SKILL.md of the archive cannot be read")
+	}
+	exists, cp, err := resolveSkillFile(s.skillDir, name, "SKILL.md")
+	if err == nil && exists && cp.exists {
+		if brokenSkill(s.skillDir, name) == "" {
+			if err := skillProblem(content); err != nil {
+				return change, fmt.Errorf("skill %s is not replaced: %w", name, err)
+			}
+		}
+		change.before, _ = skillMCPs(cp.realPath)
+	}
+	change.after, _ = skillMCPs(filepath.Join(staged, "SKILL.md"))
+	if owner := skillNameOwner(s.skillDir, name, declaredSkillName(content, name)); owner != "" {
+		return change, fmt.Errorf("the skill is not installed: its name belongs to the skill %s", owner)
+	}
+	return change, nil
+}
+
+// declaredSkillName is the name agents call a skill by: the one its header
+// declares, else dirName.
+func declaredSkillName(content []byte, dirName string) string {
+	var h struct {
+		Name string `yaml:"name"`
+	}
+	if head, err := skillFrontmatterHead(content); err == nil && skillProblem(content) == nil {
+		if yaml.Unmarshal([]byte(head), &h) == nil && h.Name != "" {
+			return h.Name
+		}
+	}
+	return dirName
+}
+
+// skillNameOwner returns the other skill, if any, that agents already call name.
+// Two skills of one name hide each other, with their mcps.
+func skillNameOwner(skillDir, self, name string) string {
+	entries, err := os.ReadDir(skillDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		dirName := e.Name()
+		if strings.HasPrefix(dirName, ".") || strings.EqualFold(dirName, self) {
+			continue
+		}
+		path, fallback := "", dirName
+		if e.IsDir() {
+			if exists, cp, err := resolveSkillFile(skillDir, dirName, "SKILL.md"); err == nil && exists && cp.exists {
+				path = cp.realPath
+			}
+		} else if strings.HasSuffix(dirName, ".md") {
+			path, fallback = filepath.Join(skillDir, dirName), strings.TrimSuffix(dirName, ".md")
+		}
+		if path == "" {
+			continue
+		}
+		if content, err := os.ReadFile(path); err == nil && declaredSkillName(content, fallback) == name {
+			return dirName
+		}
+	}
+	return ""
+}
+
+// skillHeader is the frontmatter ARTEX writes for a new skill.
+type skillHeader struct {
+	Name, Description, License, Compatibility string
+	MCPs                                      []string
+}
+
+// clean returns the values as they are written and read back.
+func (h skillHeader) clean() skillHeader {
+	value := func(s string) string { return strings.TrimSpace(singleLine(s)) }
+	mcps := make([]string, 0, len(h.MCPs))
+	for _, m := range h.MCPs {
+		mcps = append(mcps, value(m))
+	}
+	return skillHeader{Name: h.Name, Description: value(h.Description), License: value(h.License),
+		Compatibility: value(h.Compatibility), MCPs: cleanStrs(mcps)}
+}
+
+// mcpsValue renders the mcps list. Always a list: a single name holding a comma
+// or a bracket would be split if it were written as a scalar.
+func mcpsValue(mcps []string) string {
+	quoted := make([]string, len(mcps))
+	for i, m := range mcps {
+		quoted[i] = yamlScalar(m)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// buildSkillMD writes a spec-compliant SKILL.md (agentskills.io format): name and
+// description, optional license, compatibility and mcps, then the instructions.
+func buildSkillMD(h skillHeader, body string) []byte {
+	var sb strings.Builder
+	sb.WriteString("---\n")
+	fmt.Fprintf(&sb, "name: %s\n", yamlScalar(h.Name))
+	fmt.Fprintf(&sb, "description: %s\n", yamlScalar(h.Description))
+	if h.License != "" {
+		fmt.Fprintf(&sb, "license: %s\n", yamlScalar(h.License))
+	}
+	if h.Compatibility != "" {
+		fmt.Fprintf(&sb, "compatibility: %s\n", yamlScalar(h.Compatibility))
+	}
+	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
+	if len(h.MCPs) > 0 {
+		fmt.Fprintf(&sb, "mcps: %s\n", mcpsValue(h.MCPs))
+	}
+	sb.WriteString("---\n")
+	sb.WriteString(body)
+	return []byte(sb.String())
+}
+
+// loadSkillCopy reads a SKILL.md with the loader agents use, from a copy outside
+// the skill directory, so that nothing unchecked is ever loaded from there.
+func loadSkillCopy(content []byte, check func(dir string) error) error {
+	dir, err := os.MkdirTemp("", "artex-skill-*")
+	if err != nil {
+		return errors.New("cannot make a copy to check the skill")
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), content, 0o600); err != nil {
+		return errors.New("cannot make a copy to check the skill")
+	}
+	return check(dir)
+}
+
+// checkNewSkillMD accepts a generated SKILL.md only if every field reads back as
+// asked and the frontmatter holds no other key.
+func checkNewSkillMD(content []byte, want skillHeader) error {
+	got, err := skillFrontmatter(content)
+	if err != nil {
+		return err
+	}
+	expected := map[string]string{"name": want.Name, "description": want.Description}
+	if want.License != "" {
+		expected["license"] = want.License
+	}
+	if want.Compatibility != "" {
+		expected["compatibility"] = want.Compatibility
+	}
+	keys := len(expected)
+	if len(want.MCPs) > 0 {
+		keys++
+	}
+	if len(got) != keys {
+		return fmt.Errorf("the frontmatter holds unexpected keys")
+	}
+	for k, v := range expected {
+		if got[k] != any(v) {
+			return fmt.Errorf("parsed %s differs from what was written", k)
+		}
+	}
+	return loadSkillCopy(content, func(dir string) error { return verifySkillFile(dir, want.Name, want.MCPs) })
 }
 
 // verifySkillFile re-loads a written SKILL.md with the real skill parser and
@@ -1437,7 +1678,7 @@ func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
 		if s.Name != wantName {
 			return fmt.Errorf("parsed name %q != written %q (frontmatter did not parse; the name fell back to the directory)", s.Name, wantName)
 		}
-		if len(wantMCPs) > 0 && len(s.MCPs) != len(wantMCPs) {
+		if !slices.Equal(s.MCPs, wantMCPs) {
 			return fmt.Errorf("parsed mcps %v != written %v", s.MCPs, wantMCPs)
 		}
 		return nil
@@ -1445,19 +1686,102 @@ func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
 	return fmt.Errorf("no skill loaded from %s", filepath.Base(skillPath))
 }
 
-// warnBrokenSkills logs skills whose parsed name does not match their directory
-// name: the signature of frontmatter that failed to parse and silently fell back
+// skillFrontmatterHead cuts the YAML head the way the skill loader does.
+func skillFrontmatterHead(content []byte) (string, error) {
+	rest, ok := strings.CutPrefix(string(content), "---")
+	if !ok {
+		return "", errors.New("SKILL.md has no YAML frontmatter")
+	}
+	head, _, ok := strings.Cut(strings.TrimLeft(rest, "\r\n"), "\n---")
+	if !ok {
+		return "", errors.New("SKILL.md frontmatter is not closed")
+	}
+	return head, nil
+}
+
+func skillFrontmatter(content []byte) (map[string]any, error) {
+	head, err := skillFrontmatterHead(content)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]any{}
+	if err := yaml.Unmarshal([]byte(head), &m); err != nil {
+		return nil, fmt.Errorf("SKILL.md frontmatter is not valid YAML: %w", err)
+	}
+	return m, nil
+}
+
+// skillProblem says why agents would load this SKILL.md without its header or
+// description; nil when it is fine.
+func skillProblem(content []byte) error {
+	head, err := skillFrontmatterHead(content)
+	if err != nil {
+		return err
+	}
+	// The same types as the loader: a value it cannot decode empties every field.
+	var h struct {
+		Name          string `yaml:"name"`
+		Description   string `yaml:"description"`
+		License       string `yaml:"license"`
+		Compatibility string `yaml:"compatibility"`
+		WhenToUse     string `yaml:"whenToUse"`
+		WhenToUseUS   string `yaml:"when_to_use"`
+	}
+	if err := yaml.Unmarshal([]byte(head), &h); err != nil {
+		return fmt.Errorf("SKILL.md frontmatter is not valid YAML: %w", err)
+	}
+	// Skills written before the spec describe themselves with whenToUse.
+	if strings.TrimSpace(h.Description+h.WhenToUse+h.WhenToUseUS) == "" {
+		return errors.New("SKILL.md has no description")
+	}
+	return nil
+}
+
+// checkSkillWrite refuses new SKILL.md content that agents could not read. Other
+// files of a skill are not checked.
+func checkSkillWrite(file string, content []byte) error {
+	if !strings.EqualFold(file, "SKILL.md") {
+		return nil
+	}
+	if err := skillProblem(content); err != nil {
+		return fmt.Errorf("nothing was written: %w", err)
+	}
+	return nil
+}
+
+// brokenSkill is skillProblem for the installed skill in dirName; "" when fine.
+func brokenSkill(skillDir, dirName string) string {
+	exists, cp, err := resolveSkillFile(skillDir, dirName, "SKILL.md")
+	if err != nil || !exists {
+		return "SKILL.md cannot be read"
+	}
+	if !cp.exists {
+		return "SKILL.md is missing"
+	}
+	content, err := os.ReadFile(cp.realPath)
+	if err != nil {
+		return "SKILL.md cannot be read"
+	}
+	if err := skillProblem(content); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// warnBrokenSkills logs the skills whose header or description cannot be read
 // (fields empty, mcps gate lost). Best-effort, startup only.
 func warnBrokenSkills(dir string) {
-	reg, err := loadSkillsConfined(dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	for _, s := range reg.List() {
-		if s.Dir == "" || s.Name == filepath.Base(s.Dir) {
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		slog.Warn("[skill] frontmatter did not parse (loaded under directory name; fix YAML in SKILL.md)", "skill", s.Name, "path", filepath.Join(s.Dir, "SKILL.md"))
+		if problem := brokenSkill(dir, e.Name()); problem != "" {
+			slog.Warn("[skill] broken skill (fix SKILL.md)", "skill", e.Name(), "problem", problem)
+		}
 	}
 }
 
@@ -1471,7 +1795,7 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	}
 	fmEnd := -1
 	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
+		if strings.HasPrefix(lines[i], "---") {
 			fmEnd = i
 			break
 		}
@@ -1479,67 +1803,122 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	if fmEnd < 0 {
 		return nil, fmt.Errorf("SKILL.md frontmatter is not closed")
 	}
-	// Collect existing key → value from frontmatter (preserve unknown keys)
-	type kv struct{ k, v string }
-	var pairs []kv
+	// One entry per top-level key, with its indented and list lines: whatever is
+	// not being changed is written back as it was.
+	type entry struct {
+		key   string
+		lines []string
+	}
+	var entries []entry
 	for _, l := range lines[1:fmEnd] {
-		if before, after, ok := strings.Cut(l, ":"); ok {
-			pairs = append(pairs, kv{strings.TrimSpace(before), strings.TrimSpace(after)})
-		} else if strings.TrimSpace(l) != "" {
-			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
+		key := ""
+		if before, _, ok := strings.Cut(l, ":"); ok && l != "" && !strings.ContainsRune(" \t#-", rune(l[0])) {
+			key = strings.Trim(before, " \t\"'")
 		}
+		nested := strings.TrimSpace(l) == "" || strings.ContainsRune(" \t", rune(l[0])) ||
+			strings.HasPrefix(l, "- ") || strings.TrimRight(l, " \t\r") == "-"
+		if key == "" && nested && len(entries) > 0 {
+			entries[len(entries)-1].lines = append(entries[len(entries)-1].lines, l)
+			continue
+		}
+		entries = append(entries, entry{key, []string{l}})
 	}
 	// Apply updates (nil pointer = no change)
+	changed := map[string]string{} // key → value it must read back as
 	applyStr := func(key string, val *string) {
 		if val == nil {
 			return
 		}
-		for i, p := range pairs {
-			if p.k == key {
-				pairs[i].v = yamlScalar(strings.TrimSpace(*val))
+		changed[key] = strings.TrimSpace(singleLine(*val))
+		line := key + ": " + yamlScalar(changed[key])
+		for i, e := range entries {
+			if e.key == key {
+				entries[i].lines = []string{line}
 				return
 			}
 		}
-		pairs = append(pairs, kv{key, yamlScalar(strings.TrimSpace(*val))})
+		entries = append(entries, entry{key, []string{line}})
 	}
 	applyStr("description", description)
 	applyStr("license", license)
 	applyStr("compatibility", compatibility)
+	var wantMCPs []string
 	if mcps != nil {
-		cleaned := cleanStrs(*mcps)
-		// Remove existing mcps line
-		filtered := pairs[:0]
-		for _, p := range pairs {
-			if p.k != "mcps" {
-				filtered = append(filtered, p)
-			}
-		}
-		pairs = filtered
-		if len(cleaned) > 0 {
-			quoted := make([]string, len(cleaned))
-			for i, m := range cleaned {
-				quoted[i] = yamlScalar(m)
-			}
-			pairs = append(pairs, kv{"mcps", strings.Join(quoted, ", ")})
+		wantMCPs = skillHeader{MCPs: *mcps}.clean().MCPs
+		// Replace the mcps lines, and the "mcp" spelling the loader also reads.
+		entries = slices.DeleteFunc(entries, func(e entry) bool { return e.key == "mcps" || e.key == "mcp" })
+		if len(wantMCPs) > 0 {
+			entries = append(entries, entry{"mcps", []string{"mcps: " + mcpsValue(wantMCPs)}})
 		}
 	}
 	// Reconstruct
 	var sb strings.Builder
 	sb.WriteString("---\n")
-	for _, p := range pairs {
-		if p.k == "" {
-			sb.WriteString(p.v)
-		} else {
-			fmt.Fprintf(&sb, "%s: %s", p.k, p.v)
+	for _, e := range entries {
+		for _, l := range e.lines {
+			sb.WriteString(l)
+			sb.WriteByte('\n')
 		}
-		sb.WriteByte('\n')
 	}
 	sb.WriteString("---\n")
 	// Body (lines after closing ---)
 	if fmEnd+1 < len(lines) {
 		sb.WriteString(strings.Join(lines[fmEnd+1:], "\n"))
 	}
-	return []byte(sb.String()), nil
+	updated := []byte(sb.String())
+	if err := checkSkillRewrite(content, updated, changed, mcps != nil, wantMCPs); err != nil {
+		return nil, fmt.Errorf("nothing was written: %w", err)
+	}
+	return updated, nil
+}
+
+// checkSkillRewrite refuses a new header that agents could not read, or that
+// differs from the old one in anything but the fields being changed.
+func checkSkillRewrite(old, updated []byte, changed map[string]string, mcpsChanged bool, wantMCPs []string) error {
+	if err := skillProblem(updated); err != nil {
+		return err
+	}
+	now, err := skillFrontmatter(updated)
+	if err != nil {
+		return err
+	}
+	for k, v := range changed {
+		if now[k] != any(v) {
+			return fmt.Errorf("%s would not read back as sent: edit SKILL.md by hand", k)
+		}
+	}
+	if mcpsChanged {
+		err := loadSkillCopy(updated, func(dir string) error {
+			reg, err := loadSkillsConfined(dir)
+			if err != nil || len(reg.List()) != 1 || !slices.Equal(reg.List()[0].MCPs, wantMCPs) {
+				return errors.New("mcps would not read back as sent: edit SKILL.md by hand")
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// A header that could not be read before is being repaired: nothing to compare.
+	before, err := skillFrontmatter(old)
+	if err != nil {
+		return nil
+	}
+	mine := func(k string) bool {
+		_, ok := changed[k]
+		return ok || mcpsChanged && (k == "mcps" || k == "mcp")
+	}
+	for k, v := range before {
+		if got, ok := now[k]; !mine(k) && (!ok || !reflect.DeepEqual(got, v)) {
+			return fmt.Errorf("the change would alter %q: edit SKILL.md by hand", k)
+		}
+	}
+	for k := range now {
+		if _, ok := before[k]; !mine(k) && !ok {
+			return fmt.Errorf("the change would add %q: edit SKILL.md by hand", k)
+		}
+	}
+	return nil
 }
 
 // zip-upload safety caps (defeat zip bombs / runaway archives).
@@ -1649,22 +2028,21 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
 	overwrite := r.URL.Query().Get("overwrite") == "true"
 	if dirCP.exists && !overwrite {
 		writeErr(w, 409, "skill already exists: "+name+" (retry after confirming if you want to overwrite)")
 		return
 	}
 
-	// extract into a temp dir first, then atomically swap in — a bad entry aborts
-	// the whole upload without leaving a half-written skill.
+	// extract into a staging dir first, then swap it in — a bad entry aborts the
+	// whole upload without leaving a half-written skill.
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	tmp, err := os.MkdirTemp(s.skillDir, ".upload-*")
+	tmp, done, err := newSkillStage(s.skillDir, "upload-")
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
-	defer os.RemoveAll(tmp) // no-op after a successful rename
+	defer func() { _ = done() }() // tmp is gone after a successful install
 
 	var total int64
 	entries := 0
@@ -1725,14 +2103,28 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if overwrite {
-		_ = os.RemoveAll(skillPath)
-	}
-	if err := os.Rename(tmp, skillPath); err != nil {
-		writeErr(w, 500, "installation failed: "+err.Error())
+	change, err := s.checkSkillReplacement(name, tmp)
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
+	warning, err := installSkill(s.skillDir, name, tmp, overwrite)
+	switch {
+	case errors.Is(err, errSkillExists):
+		writeErr(w, 409, "skill already exists: "+name+" (retry after confirming if you want to overwrite)")
+		return
+	case err != nil:
+		writeErr(w, 500, "installation failed: "+safeFSErr(err))
+		return
+	}
+	res := map[string]any{"name": name, "files": entries}
+	if !slices.Equal(change.before, change.after) {
+		res["mcps_before"], res["mcps_after"] = append([]string{}, change.before...), append([]string{}, change.after...)
+	}
+	if warning != "" {
+		res["warning"] = warning
+	}
+	writeJSON(w, 201, res)
 }
 
 // readZipEntry reads a single entry's bytes (capped). Takes the *zip.File rather than
@@ -1756,8 +2148,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	dirCP, err := resolveSkillDir(s.skillDir, name)
-	if err != nil {
+	if _, err := resolveSkillDir(s.skillDir, name); err != nil {
 		writeErr(w, 400, "invalid path")
 		return
 	}
@@ -1765,11 +2156,9 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if dirCP.exists {
-		if err := os.RemoveAll(dirCP.entryPath); err != nil {
-			writeErr(w, 500, safeFSErr(err))
-			return
-		}
+	if err := deleteSkillTree(s.skillDir, name); err != nil {
+		writeSkillErr(w, err)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
@@ -1941,31 +2330,22 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Content string `json:"content"`
+		Create  bool   `json:"create"` // only a new file: 409 if it exists
 	}
 	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	skillExists, cp, err := resolveSkillFile(s.skillDir, name, file)
-	if err != nil {
-		writeErr(w, 400, "invalid path")
-		return
+	// An empty file created by "new file" is filled in next; anything else that
+	// replaces SKILL.md must be readable.
+	if !body.Create || body.Content != "" {
+		if err := checkSkillWrite(file, []byte(body.Content)); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
-	if !skillExists {
-		writeErr(w, 404, "skill not found")
-		return
-	}
-	if cp.realPath == cp.realRoot {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(cp.realPath), 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	if err := os.WriteFile(cp.realPath, []byte(body.Content), 0o644); err != nil {
-		writeErr(w, 500, safeFSErr(err))
+	if err := writeSkillFile(s.skillDir, name, file, []byte(body.Content), body.Create); err != nil {
+		writeSkillErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1989,21 +2369,8 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	skillExists, cp, err := resolveSkillFile(s.skillDir, name, dir)
-	if err != nil {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	if !skillExists {
-		writeErr(w, 404, "skill not found")
-		return
-	}
-	if cp.realPath == cp.realRoot {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	if err := os.MkdirAll(cp.realPath, 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
+	if err := createSkillSubdir(s.skillDir, name, dir); err != nil {
+		writeSkillErr(w, err)
 		return
 	}
 	writeJSON(w, 201, map[string]any{"dir": dir})
@@ -2020,21 +2387,12 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	skillExists, cp, err := resolveSkillFile(s.skillDir, name, file)
-	if err != nil {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	if !skillExists || !cp.exists {
+	switch err := deleteSkillEntry(s.skillDir, name, file); {
+	case errors.Is(err, errSkillNotFound):
 		writeErr(w, 404, "not found")
 		return
-	}
-	if cp.realPath == cp.realRoot {
-		writeErr(w, 400, "invalid path")
-		return
-	}
-	if err := os.RemoveAll(cp.entryPath); err != nil {
-		writeErr(w, 500, safeFSErr(err))
+	case err != nil:
+		writeSkillErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": file})

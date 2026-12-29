@@ -130,7 +130,7 @@ func TestRunIntentSweepLoopEmitsGateConstantFactAndOperatorHandoff(t *testing.T)
 	if err != nil || node == nil {
 		t.Fatal(err)
 	}
-	if node.State != "paused" {
+	if node.State != "paused" || node.BlockedReason != db.IntentPausedOperatorHandoff {
 		t.Fatalf("expected intent paused after sweep loop, got %q", node.State)
 	}
 

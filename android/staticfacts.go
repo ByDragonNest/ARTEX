@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -497,16 +496,6 @@ func metaDataRelevant(name string) bool {
 // form of a plain one ("@string/name", "@android:string/name").
 var resourceRefRe = regexp.MustCompile(`^@(0x[0-9a-fA-F]{1,8}|\+?([A-Za-z0-9_.]+:)?[a-z]+/[A-Za-z0-9_.]+)$`)
 
-// urlHasUserinfo reports whether a value is a URL that carries a user name or
-// a password before its host.
-func urlHasUserinfo(value string) bool {
-	if !strings.Contains(value, "://") || !strings.Contains(value, "@") {
-		return false
-	}
-	u, err := url.Parse(value)
-	return err == nil && u.User != nil
-}
-
 // metaDataSecret reports whether a literal meta-data value must be redacted:
 // it is a URL with credentials, the name says it is a credential, or the value
 // matches a credential pattern. Resource references, booleans, numbers and
@@ -516,7 +505,8 @@ func metaDataSecret(name, value string) bool {
 	if resourceRefRe.MatchString(value) {
 		return false
 	}
-	if urlHasUserinfo(value) {
+	// A password only possible is masked in the value, not the whole of it.
+	if urlCredentialsIn(value).certain {
 		return true
 	}
 	if len(value) < 8 {
@@ -582,7 +572,7 @@ func collectMetaData(node *xmlNode, limit int, budget *metaDataBudget) ([]MetaDa
 				md.Redacted = true
 				md.ValueSHA256 = hex.EncodeToString(sum[:])
 			} else {
-				md.Value = factString(value)
+				md.Value = factString(maskURLsIn(value))
 			}
 		}
 		out = append(out, md)

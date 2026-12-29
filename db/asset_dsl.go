@@ -631,6 +631,48 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 	return s.queryTaskAssets(taskID, q, args...)
 }
 
+// GetVisibleByIDs is GetByIDs restricted to the assets taskID may read (see
+// assetVisibleSQL, over the task and its direct sources): the form for anything
+// that puts an asset's content before a model. taskID<=0 reads all.
+func (s *AssetStore) GetVisibleByIDs(taskID int64, ids []int64) ([]*Asset, error) {
+	if taskID <= 0 {
+		return s.GetByIDs(ids)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	q := `WITH ` + directTaskContextCTE + ` ` + assetSelectCols +
+		` WHERE id IN (SELECT a.id FROM assets a WHERE a.id = ANY($2::bigint[]) AND ` + visibleInContextSQL + `)` +
+		` ORDER BY last_seen DESC, id DESC`
+	return s.queryTaskAssets(taskID, q, taskID, ids)
+}
+
+// AssetIdentities returns id, type and label of the assets among ids that the
+// task only identifies (see assetFoundSQL); those it may read are not listed.
+func (s *AssetStore) AssetIdentities(taskID int64, ids []int64) ([]CoverageAsset, error) {
+	if taskID <= 0 || len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
+SELECT a.id, a.type, COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '')
+FROM assets a
+WHERE a.id = ANY($2::bigint[]) AND NOT `+visibleInContextSQL+` AND `+foundInContextSQL+`
+ORDER BY a.id`, taskID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CoverageAsset
+	for rows.Next() {
+		var a CoverageAsset
+		if err := rows.Scan(&a.ID, &a.Type, &a.Label); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // GetByIDsInScope is GetByIDs restricted to ids that BELONG to taskID's (and its
 // direct source tasks') declared scope, so an agent cannot reach out-of-scope
 // assets by id. taskID<=0 (non-task contexts) falls back to the global GetByIDs.

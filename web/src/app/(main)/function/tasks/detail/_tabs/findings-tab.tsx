@@ -9,6 +9,7 @@ import { toast } from "sonner";
 
 import { FindingEvidenceView } from "@/components/finding-evidence-view";
 import { FindingSummary } from "@/components/finding-summary";
+import { RetestProposalBadge } from "@/components/retest-proposal";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -81,6 +82,7 @@ function Row({
               <span className={cn("max-w-full font-medium", open ? "wrap-anywhere" : "truncate")}>
                 {findingLabel(f)}
               </span>
+              {f.retest_proposal && !f.inherited && <RetestProposalBadge />}
               {f.inherited && f.source_task_id && (
                 <Badge variant="outline" className="wrap-anywhere h-auto max-w-full whitespace-normal">
                   {t("Source #{id} · read-only", { id: f.source_task_id })}

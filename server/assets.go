@@ -129,6 +129,8 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		Name  string             `json:"name"`
 		Logo  string             `json:"logo"`
 		Scope companyScopeInputs `json:"scope"`
+		// Confirm repeats the broad scope values the operator approves.
+		Confirm string `json:"confirm"`
 	}
 	if !decodeCompanyMutationRequest(w, r, &req) {
 		return
@@ -143,18 +145,13 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Operator API: the rules are an operator decision and may grant egress.
-	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api", true)
+	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api", true, req.Confirm)
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
 			writeErr(w, http.StatusConflict, "Company name already exists")
 			return
 		}
-		var validationErr *db.CompanyScopeValidationError
-		if errors.As(err, &validationErr) {
-			writeErr(w, http.StatusBadRequest, validationErr.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeCompanyScopeError(w, err)
 		return
 	}
 	out := map[string]any{
@@ -199,7 +196,7 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"company": c, "scope": scope})
+	writeJSON(w, 200, map[string]any{"company": c, "scope": scope, "scope_version": db.ScopeVersion(scope)})
 }
 
 // =====================================================================
@@ -221,6 +218,7 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 		Scope  companyScopeInputs `json:"scope"`
 		Reason string             `json:"reason"`
 		Reset  bool               `json:"reset"` // if true, replace existing scope
+		companyScopeReview
 	}
 	if !decodeCompanyMutationRequest(w, r, &req) {
 		return
@@ -229,32 +227,26 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var added, skipped, invalid int
-	var errs []string
-	var mutationErr error
 	// Operator API: the rules are an operator decision and may grant egress.
 	if req.Reset {
-		added, invalid, errs, mutationErr = cs.UpdateScopeInputsChecked(id, req.Scope, req.Reason, true)
-	} else {
-		added, skipped, invalid, errs, mutationErr = cs.AddScopeInputsChecked(id, req.Scope, req.Reason, true)
+		s.replaceCompanyScope(w, cs, id, req.Scope, req.Reason, req.companyScopeReview, s.operatorName(r))
+		return
 	}
+	// An append takes no review fields: refuse them rather than ignore them.
+	if len(req.ApproveIDs)+len(req.DiscardIDs)+len(req.RemoveTaskIDs) > 0 {
+		writeErr(w, http.StatusBadRequest, "approve_ids, discard_ids and remove_task_ids require reset")
+		return
+	}
+	added, skipped, invalid, approved, errs, mutationErr := cs.AppendOperatorScope(id, req.Scope, req.Reason, req.Confirm)
 	if mutationErr != nil {
-		if errors.Is(mutationErr, db.ErrCompanyNotFound) {
-			writeErr(w, http.StatusNotFound, "company not found")
-			return
-		}
-		var validationErr *db.CompanyScopeValidationError
-		if errors.As(mutationErr, &validationErr) {
-			writeErr(w, http.StatusBadRequest, validationErr.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, mutationErr.Error())
+		writeCompanyScopeError(w, mutationErr)
 		return
 	}
 	out := map[string]any{
-		"added":   added,
-		"skipped": skipped,
-		"invalid": invalid,
+		"added":    added,
+		"skipped":  skipped,
+		"invalid":  invalid,
+		"approved": approved,
 	}
 	if len(errs) > 0 {
 		out["errors"] = errs
@@ -307,7 +299,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	assetsDeleted, err := s.m.DeleteCompanyWithAssets(id, req.DeleteAssets)
+	assetsDeleted, tasks, err := s.m.DeleteCompanyWithAssets(id, req.DeleteAssets)
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNotFound) {
 			writeErr(w, http.StatusNotFound, "company not found")
@@ -316,7 +308,15 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": 1, "assets_deleted": assetsDeleted})
+	var rev *revocation
+	if len(tasks) > 0 {
+		ids := make([]string, len(tasks))
+		for i, tid := range tasks {
+			ids[i] = strconv.FormatInt(tid, 10)
+		}
+		rev = s.revokeEgress(s.operatorName(r), "company deleted", ids...)
+	}
+	writeJSON(w, 200, withRevocation(map[string]any{"deleted": 1, "assets_deleted": assetsDeleted}, rev))
 }
 
 // =====================================================================
@@ -329,8 +329,16 @@ func (s *Server) reattribute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
-	if err := cs.RecomputeAttribution(); err != nil {
-		writeErr(w, 500, err.Error())
+	var req struct {
+		Confirm string `json:"confirm"`
+	}
+	// The body is optional.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if err := cs.RecomputeAttributionConfirmed(req.Confirm); err != nil {
+		writeCompanyScopeError(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

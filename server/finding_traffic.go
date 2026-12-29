@@ -151,12 +151,39 @@ func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	out, err := s.m.pg.GetFindingTraffic(r.Context(), id)
+	out, err := s.findingTrafficList(r.Context(), id)
 	if err != nil {
 		evidenceError(w, err)
 		return
 	}
 	writeJSON(w, 200, trafficSummary(out))
+}
+
+// agentTrafficView is a finding's traffic as agents get it: of an exchange that
+// is someone else's, or can no longer be checked, only that it is bound and why.
+func agentTrafficView(in *db.FindingTraffic) *db.FindingTraffic {
+	out := trafficSummary(in)
+	for i := range out.Bindings {
+		b := &out.Bindings[i]
+		if !b.Hidden() {
+			continue
+		}
+		b.Withhold()
+		if b.Unchecked != "" {
+			b.Unchecked += "; its content is not given to agents: the operator can assign the exchange to the task, if the capture still holds it"
+		}
+	}
+	return out
+}
+
+// findingTrafficList reads a finding's bindings and marks those that are not
+// proof of it.
+func (s *Server) findingTrafficList(ctx context.Context, id int64) (*db.FindingTraffic, error) {
+	out, err := s.m.pg.GetFindingTraffic(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return out, s.evidenceStore().MarkInvalid(ctx, out)
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
@@ -384,18 +411,27 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(a.BindingID) == 0 {
-				list, err := s.m.pg.GetFindingTraffic(ctx, id)
+				list, err := s.findingTrafficList(ctx, id)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				return jsonResult(trafficSummary(list))
+				return jsonResult(agentTrafficView(list))
 			}
 			if a.Side == "" {
 				a.Side = "response"
 			}
+			list, err := s.findingTrafficList(ctx, id)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			for _, b := range list.Bindings {
+				if b.ID == bid && b.Hidden() {
+					return actool.Errorf(fmt.Sprintf("binding %d: %s: its content is not given to agents; the operator can assign an unattributed exchange to the task", bid, b.Invalid+b.Unchecked)), nil
+				}
+			}
 			store := s.evidenceStore()
 			var result any
-			err := store.WithBinding(ctx, id, bid, func(b db.FindingTrafficBinding) error {
+			err = store.WithBinding(ctx, id, bid, func(b db.FindingTrafficBinding) error {
 				preview, err := readEvidencePreview(store, b.Snapshot, a.Side, a.Offset, a.Length)
 				if err != nil {
 					return err

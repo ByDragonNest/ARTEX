@@ -16,12 +16,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -35,6 +38,21 @@ const legacySSEProtocolVersion = "2024-11-05"
 // mcpMaxRPCBytes is the largest JSON-RPC response (JSON body or SSE data
 // payload) the client will buffer. A remote MCP server is untrusted.
 const mcpMaxRPCBytes = 8 << 20
+
+// Bounds on one tool list, over all its pages; mcpMaxRPCBytes still bounds each
+// response. A server can page without end.
+const (
+	mcpMaxToolPages = 20
+	mcpMaxTools     = 1000
+	mcpMaxListBytes = 16 << 20
+)
+
+// ErrToolListIncomplete marks a list that Tools could not read to its end. The
+// tools returned with it can be used, but they are not the server's whole list
+// and must not replace a saved one.
+var ErrToolListIncomplete = errors.New("mcp: the tool list is incomplete")
+
+var reToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -67,6 +85,8 @@ type Client struct {
 	url     string
 	headers map[string]string
 	http    *http.Client
+
+	skipped atomic.Int32 // tools the last Tools call left out
 
 	mu        sync.Mutex
 	nextID    int
@@ -347,8 +367,18 @@ func readSSEEndpoint(r *bufio.Reader, base *url.URL) (string, error) {
 
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
+	var data sseData
 	for {
 		line, err := readLimitedLine(r, mcpMaxRPCBytes)
+		if err == nil {
+			line = strings.TrimRight(line, "\r\n")
+			if line != "" {
+				err = data.add(line)
+				if err == nil {
+					continue
+				}
+			}
+		}
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
@@ -358,12 +388,8 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 			}
 			return
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
 		var response rpcResponse
-		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &response); err != nil || response.ID == 0 {
+		if err := json.Unmarshal([]byte(data.take()), &response); err != nil || response.ID == 0 {
 			continue
 		}
 		c.pendingMu.Lock()
@@ -374,6 +400,39 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 			ch <- &response
 		}
 	}
+}
+
+// sseData gathers the data lines of one SSE event.
+type sseData struct {
+	b     strings.Builder
+	lines int
+}
+
+// add takes one line of an event: data lines are joined with a newline, after
+// removing the single space that may follow the colon. Other lines are ignored.
+// The limit is on the whole event.
+func (d *sseData) add(line string) error {
+	v, ok := strings.CutPrefix(line, "data:")
+	if !ok {
+		return nil
+	}
+	v = strings.TrimPrefix(v, " ")
+	if d.b.Len()+len(v) >= mcpMaxRPCBytes {
+		return fmt.Errorf("mcp: sse payload exceeds %d bytes", mcpMaxRPCBytes)
+	}
+	if d.lines++; d.lines > 1 {
+		d.b.WriteByte('\n')
+	}
+	d.b.WriteString(v)
+	return nil
+}
+
+// take returns the event gathered so far and starts the next one.
+func (d *sseData) take() string {
+	s := d.b.String()
+	d.b.Reset()
+	d.lines = 0
+	return s
 }
 
 func (c *Client) initialize(ctx context.Context) error {
@@ -420,23 +479,79 @@ func isUnsupportedVersion(err error) bool {
 		strings.Contains(msg, "unsupported_protocol_version")
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
+// SkippedTools is how many tools the last Tools call left out, for a repeated or
+// invalid name.
+func (c *Client) SkippedTools() int { return int(c.skipped.Load()) }
+
+// Tools lists the server's tools, following every page, and adapts them to
+// CoreTools. With ErrToolListIncomplete it also returns the tools read so far.
 func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
-	raw, err := c.call(ctx, "tools/list", map[string]any{})
-	if err != nil {
-		return nil, err
+	// The configured timeout bounds each request; this bounds all the pages.
+	limit := c.http.Timeout
+	if limit <= 0 {
+		limit = 120 * time.Second
 	}
-	var res struct {
-		Tools []remoteTool `json:"tools"`
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+
+	out := []actool.CoreTool{}
+	names, cursors := map[string]bool{}, map[string]bool{}
+	params := map[string]any{}
+	size, dropped := 0, 0
+	incomplete := func(why string) ([]actool.CoreTool, error) {
+		return out, fmt.Errorf("%w: %s", ErrToolListIncomplete, why)
 	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
+	defer func() {
+		c.skipped.Store(int32(dropped))
+		if dropped > 0 {
+			log.Printf("[mcp] %q: %d tools skipped, with a repeated or invalid name", c.server, dropped)
+		}
+	}()
+	for page := 1; ; page++ {
+		raw, err := c.call(ctx, "tools/list", params)
+		var res struct {
+			Tools      []remoteTool    `json:"tools"`
+			NextCursor json.RawMessage `json:"nextCursor"`
+		}
+		if err == nil {
+			err = json.Unmarshal(raw, &res)
+		}
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			return incomplete(fmt.Sprintf("page %d: %v", page, err))
+		}
+		if size += len(raw); size > mcpMaxListBytes {
+			return incomplete(fmt.Sprintf("more than %d bytes", mcpMaxListBytes))
+		}
+		for _, rt := range res.Tools {
+			if !reToolName.MatchString(rt.Name) || names[rt.Name] {
+				dropped++ // the first of a repeated name is kept
+				continue
+			}
+			if len(out) == mcpMaxTools {
+				return incomplete(fmt.Sprintf("more than %d tools", mcpMaxTools))
+			}
+			names[rt.Name] = true
+			out = append(out, c.wrap(rt))
+		}
+		// An absent, null or empty cursor ends the list; some servers send "".
+		if next := string(res.NextCursor); next == "" || next == "null" || next == `""` {
+			return out, nil
+		}
+		var cursor string
+		switch err := json.Unmarshal(res.NextCursor, &cursor); {
+		case err != nil:
+			return incomplete("irregular next-page cursor")
+		case cursors[cursor]:
+			return incomplete("the next-page cursor repeats")
+		case page == mcpMaxToolPages:
+			return incomplete(fmt.Sprintf("more than %d pages", mcpMaxToolPages))
+		}
+		cursors[cursor] = true
+		params = map[string]any{"cursor": cursor}
 	}
-	out := make([]actool.CoreTool, 0, len(res.Tools))
-	for _, rt := range res.Tools {
-		out = append(out, c.wrap(rt))
-	}
-	return out, nil
 }
 
 type remoteTool struct {
@@ -478,13 +593,21 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
 			var b strings.Builder
+			hidden := map[string]int{}
 			for _, blk := range res.Content {
-				b.WriteString(blk.Text)
-				if b.Len() > mcpMaxRPCBytes {
-					break
+				switch blk.Type {
+				case "text", "":
+				case "image", "audio", "resource", "resource_link":
+					hidden[blk.Type]++
+				default:
+					hidden["unknown"]++ // the server's own word is not repeated
+				}
+				if b.Len() <= mcpMaxRPCBytes {
+					b.WriteString(blk.Text)
 				}
 			}
-			text := b.String()
+			// First, so that truncating a long output does not remove it.
+			text := hiddenContentNote(hidden) + b.String()
 			// Consistent with built-in/custom tools: oversized output goes through Capture —
 			// truncated at the session's MaxOutputChars (default 30000), and when
 			// ToolOutputDir is configured the full output spills to disk leaving only the
@@ -492,6 +615,18 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
 		},
 	})
+}
+
+// hiddenContentNote says, in ARTEX's words, which content blocks of a result
+// are not shown to the agent.
+func hiddenContentNote(hidden map[string]int) string {
+	var b strings.Builder
+	for _, kind := range []string{"image", "audio", "resource", "resource_link", "unknown"} {
+		if n := hidden[kind]; n > 0 {
+			fmt.Fprintf(&b, "[ARTEX: %d content block(s) of type %s not shown]\n", n, kind)
+		}
+	}
+	return b.String()
 }
 
 // Call invokes one tool and returns the concatenated text of its content blocks
@@ -746,13 +881,12 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	var dataBuf strings.Builder
+	var data sseData
 	flush := func() (*rpcResponse, bool) {
-		if dataBuf.Len() == 0 {
+		payload := data.take()
+		if payload == "" {
 			return nil, false
 		}
-		payload := dataBuf.String()
-		dataBuf.Reset()
 		var out rpcResponse
 		if err := json.Unmarshal([]byte(payload), &out); err != nil {
 			return nil, false
@@ -770,11 +904,8 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
-			if dataBuf.Len() > mcpMaxRPCBytes {
-				return nil, fmt.Errorf("mcp: sse payload exceeds %d bytes", mcpMaxRPCBytes)
-			}
+		if err := data.add(line); err != nil {
+			return nil, err
 		}
 	}
 	if resp, ok := flush(); ok {

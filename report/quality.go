@@ -126,7 +126,7 @@ func qualityBullets(q Quality, showCount bool) string {
 	if q.RecordID > 0 {
 		fmt.Fprintf(&b, "- **Finding record**: #%d\n", q.RecordID)
 	}
-	fmt.Fprintf(&b, "- **Verification**: %s\n", verificationLabel(q.Verification))
+	fmt.Fprintf(&b, "- **Verification**: %s\n", inline(verificationLabel(q.Verification)))
 	fmt.Fprintf(&b, "- **PoE level**: %d\n", q.PoE)
 	if showCount {
 		if q.TrafficCount > 0 {
@@ -135,7 +135,7 @@ func qualityBullets(q Quality, showCount bool) string {
 			b.WriteString("- **Proof**: no bound traffic evidence\n")
 		}
 	}
-	if note := oneLine(q.VerificationNote); note != "" {
+	if note := inline(q.VerificationNote); note != "" {
 		fmt.Fprintf(&b, "- **Verification note**: %s\n", note)
 	}
 	b.WriteString("\n")
@@ -151,10 +151,10 @@ func qualityNarrative(q Quality) string {
 	}
 	var b strings.Builder
 	if strings.TrimSpace(q.ConfidenceRationale) != "" {
-		fmt.Fprintf(&b, "**Confidence rationale**:\n\n%s\n\n", q.ConfidenceRationale)
+		fmt.Fprintf(&b, "**Confidence rationale**:\n\n%s\n\n", inertBlock(q.ConfidenceRationale, true, false))
 	}
 	if strings.TrimSpace(q.Counterevidence) != "" {
-		fmt.Fprintf(&b, "**Counterevidence**:\n\n%s\n\n", q.Counterevidence)
+		fmt.Fprintf(&b, "**Counterevidence**:\n\n%s\n\n", inertBlock(q.Counterevidence, true, false))
 	}
 	return b.String()
 }
@@ -170,8 +170,8 @@ func staleReportNotice(stale bool) string {
 	return "> **Outdated report** — The evidence has changed; the detailed report needs updating.\n\n"
 }
 
-// Only fold a redundant opening title. A different heading, internal headings,
-// code samples, and the rest of the author's Markdown pass through unchanged.
+// Only fold a redundant opening title. It is compared on the original text; what
+// is printed goes through inertBlock afterwards.
 func reportBody(body, name, severity string) string {
 	first, rest, _ := strings.Cut(strings.TrimLeft(body, "\r\n"), "\n")
 	title := strings.TrimSuffix(first, "\r")
@@ -205,63 +205,19 @@ func detailedReportLimit(body, heading string, limit int) string {
 	if strings.TrimSpace(body) == "" {
 		return ""
 	}
-	s := strings.Trim(body, "\r\n")
+	// Neutralize first, then cut, then neutralize what is left: the second pass
+	// closes the fence a cut leaves open, and escapes a code span cut in half.
+	s := inertBlock(strings.Trim(body, "\r\n"), false, false)
 	if limit > 0 && len(s) > limit {
 		cut := s[:limit]
 		for len(cut) > 0 && !utf8.ValidString(cut) {
 			cut = cut[:len(cut)-1] // never split a rune
 		}
-		cut = strings.TrimRight(cut, " \t\r\n")
-		// Rune safety is not enough: a cut inside an open ``` fence would swallow the
-		// truncation note — and every section after it, other findings included — into
-		// the stale code block. Close the fence before the note so the rest of the
-		// document still parses as the document.
-		if fence := unclosedFence(cut); fence != "" {
-			cut += "\n" + fence
-		}
+		cut = inertBlock(strings.TrimRight(cut, " \t\r\n"), false, false)
 		return heading + "\n\n" + cut +
 			fmt.Sprintf("\n\n_Detailed report truncated at %d KiB; read the full text from the finding record._\n\n", limit>>10)
 	}
 	return heading + "\n\n" + s + "\n\n"
-}
-
-// unclosedFence returns the delimiter of a code fence still open at the cut.
-// Shorter runs, the other fence character, and closing runs followed by text
-// are code content, not closing fences (CommonMark §4.5).
-func unclosedFence(s string) string {
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	fence := ""
-	for line := range strings.SplitSeq(s, "\n") {
-		indent := 0
-		for indent < len(line) && indent < 4 && line[indent] == ' ' {
-			indent++
-		}
-		if indent > 3 {
-			continue
-		}
-		line = line[indent:]
-		if len(line) < 3 || (line[0] != '`' && line[0] != '~') {
-			continue
-		}
-		n := 1
-		for n < len(line) && line[n] == line[0] {
-			n++
-		}
-		if n < 3 {
-			continue
-		}
-		tail := line[n:]
-		if fence == "" {
-			// A backtick in the info string makes this an ordinary text line.
-			if line[0] == '`' && strings.ContainsRune(tail, '`') {
-				continue
-			}
-			fence = line[:n]
-		} else if line[0] == fence[0] && n >= len(fence) && strings.Trim(tail, " \t") == "" {
-			fence = ""
-		}
-	}
-	return fence
 }
 
 // verificationLabel renders a verification state for a human-readable document.
@@ -282,9 +238,4 @@ func verificationLabel(s string) string {
 		return "False positive"
 	}
 	return s
-}
-
-// oneLine collapses a note onto a single line so it can sit inside a bullet.
-func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

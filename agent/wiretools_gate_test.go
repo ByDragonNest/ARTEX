@@ -46,6 +46,8 @@ func TestWirePolicyDialHonorsTargetApprovalGate(t *testing.T) {
 	})
 	ctx = sandbox.WithResolver(ctx, offlineResolver(map[string]string{"localhost": addr.String()}))
 
+	refusals := newHookRefusalTracker()
+	ctx = withHookRefusalTracker(ctx, refusals)
 	dial := wirePolicyDial(ctx, "RawHTTP")
 	conn, err := dial(ctx, "tcp", net.JoinHostPort("localhost", port))
 	if conn != nil {
@@ -53,6 +55,14 @@ func TestWirePolicyDialHonorsTargetApprovalGate(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), intercept.TargetApprovalPending) {
 		t.Fatalf("wire dial to unapproved hostname: err=%v, want %s", err, intercept.TargetApprovalPending)
+	}
+	// The block is on record as the platform's, once, and reads as a wait.
+	refusal, ok := refusals.consumePlatformRefusal("RawHTTP", err.Error())
+	if !ok || !awaitsTargetApproval(refusal) {
+		t.Fatalf("recorded refusal = %q, %v", refusal, ok)
+	}
+	if _, again := refusals.consumePlatformRefusal("RawHTTP", err.Error()); again {
+		t.Fatal("the refusal stays on record after being consumed")
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("server reached %d times", hits.Load())

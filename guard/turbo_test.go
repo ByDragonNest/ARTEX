@@ -78,23 +78,18 @@ func TestTurboDenyRuleStillDenies(t *testing.T) {
 		t.Fatalf("pins=%+v lookups=%d, want none", g.pins(), g.res.lookups())
 	}
 
-	// Control: an ask and an unpinned target, one row, accepted by Turbo.
+	// Control: an ask and an unpinned target, one row. It names a target, so
+	// Turbo leaves it to an operator and the call is refused when it gives up.
+	ctx = g.turboCtx(300 * time.Millisecond)
 	ch := call(guard, ctx, "Bash", `{"command":"curl https://app.example.com/ # `+m+`-ask"}`)
-	if r := g.result(ch); r.block {
-		t.Fatalf("ask under turbo blocked: %s", r.msg)
+	if r := g.result(ch); !r.block {
+		t.Fatal("a call naming a new target ran under Turbo")
 	}
-	// The rows after the deny: the merged request, allowed by turbo, and the
-	// system's record of the first use of the new pin.
 	rows = g.rows()[1:]
-	if len(rows) == 0 || rows[0].status != "allowed" || rows[0].decidedBy != db.DecidedByTurbo || rows[0].targetKey != "app.example.com:443" || len(g.pending()) != 0 {
-		t.Fatalf("rows = %+v, want one merged row allowed by turbo", rows)
+	if len(rows) != 1 || rows[0].decidedBy == db.DecidedByTurbo || rows[0].status == "allowed" || rows[0].targetKey != "app.example.com:443" {
+		t.Fatalf("rows = %+v, want one merged row Turbo did not decide", rows)
 	}
-	for _, r := range rows[1:] {
-		if r.decidedBy != "system" || r.targetKey != "" {
-			t.Fatalf("rows = %+v, want only system records after the merged row", rows)
-		}
-	}
-	if p := g.pins(); len(p) != 1 || p[0].DecidedBy != db.DecidedByTurbo {
-		t.Fatalf("pins = %+v, want one pin decided by turbo", p)
+	if p := g.pins(); len(p) != 0 {
+		t.Fatalf("pins = %+v, want none", p)
 	}
 }

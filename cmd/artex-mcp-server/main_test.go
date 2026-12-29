@@ -79,7 +79,7 @@ func TestMCPStdioServeFullProtocolAndTools(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("bad create body: %v", err)
 			}
-			if body["task_mode"] != "coverage" || body["coverage_profile"] != "web_api" {
+			if body["task_mode"] != "coverage" || body["coverage_profile"] != "web_api" || body["turbo"] != false {
 				t.Errorf("unexpected create payload: %#v", body)
 			}
 			_, _ = w.Write([]byte(`{"id":"13","status":"queued","task_mode":"coverage"}`))

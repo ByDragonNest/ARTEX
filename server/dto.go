@@ -33,12 +33,16 @@ func rawString(raw json.RawMessage) string {
 
 // ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
-	ID                  string             `json:"id"`
-	ExplorationID       int64              `json:"exploration_id"`
-	Name                string             `json:"name"` // optional task name; empty = unnamed
-	CategoryID          *int64             `json:"category_id,omitempty"`
-	CategoryName        string             `json:"category_name,omitempty"`
-	Pinned              bool               `json:"pinned"`
+	ID            string `json:"id"`
+	ExplorationID int64  `json:"exploration_id"`
+	Name          string `json:"name"` // optional task name; empty = unnamed
+	CategoryID    *int64 `json:"category_id,omitempty"`
+	CategoryName  string `json:"category_name,omitempty"`
+	Pinned        bool   `json:"pinned"`
+	// EgressState is set on the task detail only. The list carries EgressPolicy
+	// only while a revocation is unresolved.
+	EgressState         *egressState       `json:"egress_state,omitempty"`
+	EgressPolicy        *egressPolicyState `json:"egress_policy,omitempty"`
 	PinnedAt            string             `json:"pinned_at,omitempty"`
 	Description         string             `json:"description"`
 	Goal                string             `json:"goal"`
@@ -49,6 +53,9 @@ type TaskDTO struct {
 	CompletedUnix       int64              `json:"completed_unix"`     // completed_at as unix seconds (0 if unfinished)
 	LastActivity        int64              `json:"last_activity_unix"` // unix seconds of the last activity (0 if none)
 	Paused              bool               `json:"paused"`
+	PauseOwner          string             `json:"pause_owner,omitempty"` // while paused: operator | agent | system | safety
+	Stopping            bool               `json:"stopping"`              // paused, but the processes are not yet confirmed stopped
+	StopError           string             `json:"stop_error,omitempty"`  // why they could not be stopped
 	Queued              bool               `json:"queued"`
 	Tokens              TokenTotalDTO      `json:"tokens"` // whole-task token consumption
 	GoalsTotal          int                `json:"goals_total"`
@@ -62,6 +69,7 @@ type TaskDTO struct {
 	LLMFailoverState    string             `json:"llm_failover_state"`
 	LLMFailoverReason   string             `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs       []string           `json:"source_task_ids"`
+	Sources             []TaskSourceDTO    `json:"sources"`
 	ArchiveBlockedBy    string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs          []int64            `json:"company_ids"`
 	CoverageEnabled     bool               `json:"coverage_enabled"` // asset coverage feature switch (fixed at creation)
@@ -143,6 +151,15 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
+	pause := t.lifecycleSnapshot()
+	stopError := pause.StopError
+	if pause.Unsaved && stopError == "" {
+		stopError = "the pause could not be saved yet"
+	}
+	pauseOwner := ""
+	if status == "paused" {
+		pauseOwner = pauseOwnerName(pause.PauseOwner)
+	}
 	lifecycle := t.lifecycleSnapshot()
 	llmState := t.llmStateSnapshot()
 	sourceIDs := make([]string, 0, len(lifecycle.SourceTaskIDs))
@@ -151,6 +168,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
 	return TaskDTO{
+		PauseOwner: pauseOwner, Stopping: pause.incomplete(), StopError: stopError,
 		ID:                  t.ID,
 		ExplorationID:       t.ExpID,
 		Name:                lifecycle.Name,
@@ -240,6 +258,7 @@ type TaskNodeDTO struct {
 	TS           string `json:"ts"`
 	SourceTaskID string `json:"source_task_id,omitempty"`
 	Inherited    bool   `json:"inherited,omitempty"`
+	CutByBudget  bool   `json:"cut_by_budget,omitempty"` // exhausted because the run budget cut the worker short
 	DeleteReason string `json:"delete_reason,omitempty"` // deletion reason when the intent is soft-deleted (state='deleted')
 }
 
@@ -248,6 +267,7 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 		ID:           i64s(n.ID),
 		Type:         n.Kind,
 		Payload:      rawString(n.Payload),
+		CutByBudget:  n.CutByBudget(),
 		DeleteReason: n.DeleteReason,
 		Priority:     n.Priority,
 		State:        n.State,
@@ -276,19 +296,29 @@ type GoalDTO struct {
 	WaiverReason     string `json:"waiver_reason,omitempty"`
 	WaivedBy         string `json:"waived_by,omitempty"`
 	WaivedAt         string `json:"waived_at,omitempty"`
+	// Proof of a met goal. kind "legacy": closed before proofs were recorded.
+	Proof *db.GoalProof `json:"proof,omitempty"`
 }
 
 func goalDTO(n *db.Node) GoalDTO {
 	var p struct {
-		Text             string `json:"text"`
-		VulnClass        string `json:"vulnclass"`
-		WaivedByOperator bool   `json:"waived_by_operator"`
-		WaiverReason     string `json:"waiver_reason"`
-		WaivedBy         string `json:"waived_by"`
-		WaivedAt         string `json:"waived_at"`
+		Proof            *db.GoalProof `json:"proof"`
+		Text             string        `json:"text"`
+		VulnClass        string        `json:"vulnclass"`
+		WaivedByOperator bool          `json:"waived_by_operator"`
+		WaiverReason     string        `json:"waiver_reason"`
+		WaivedBy         string        `json:"waived_by"`
+		WaivedAt         string        `json:"waived_at"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
+	switch {
+	case n.State != "met":
+		p.Proof = nil
+	case p.Proof == nil:
+		p.Proof = &db.GoalProof{Kind: "legacy"}
+	}
 	return GoalDTO{
+		Proof:            p.Proof,
 		ID:               i64s(n.ID),
 		Text:             p.Text,
 		VulnClass:        p.VulnClass,
@@ -371,16 +401,18 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 // ---- Finding (frontend "Finding") ----
 
 type FindingDTO struct {
-	TrafficCount          int                        `json:"traffic_count"`
-	EvidenceVersion       int64                      `json:"evidence_version"`
-	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
-	ReportStale           bool                       `json:"report_stale"`
-	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
-	PoELevel              int                        `json:"poe_level"`
-	VerificationStatus    string                     `json:"verification_status"`
-	VerificationNote      string                     `json:"verification_note"`
-	Counterevidence       string                     `json:"counterevidence,omitempty"`      // what was tested and did not work; optional
-	ConfidenceRationale   string                     `json:"confidence_rationale,omitempty"` // why the conclusion holds; optional
+	TrafficCount          int   `json:"traffic_count"`
+	EvidenceVersion       int64 `json:"evidence_version"`
+	ReportEvidenceVersion int64 `json:"report_evidence_version"`
+	ReportStale           bool  `json:"report_stale"`
+	// RetestProposal is a "fixed" retest waiting for the operator's decision.
+	RetestProposal      *db.RetestProposal         `json:"retest_proposal,omitempty"`
+	TrafficBindings     []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	PoELevel            int                        `json:"poe_level"`
+	VerificationStatus  string                     `json:"verification_status"`
+	VerificationNote    string                     `json:"verification_note"`
+	Counterevidence     string                     `json:"counterevidence,omitempty"`      // what was tested and did not work; optional
+	ConfidenceRationale string                     `json:"confidence_rationale,omitempty"` // why the conclusion holds; optional
 
 	ID          string `json:"id"`
 	FindingID   string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates

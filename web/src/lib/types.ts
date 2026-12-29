@@ -6,7 +6,42 @@ export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 export type TaskMode = "goal" | "coverage";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
 
+// The route targets are reached by (GET /api/settings and GET /api/tasks/{id}).
+export interface EgressState {
+  mode: "direct" | "proxy" | "blocked_proxy" | "blocked_runner" | "partial";
+  notes?: string[] | null;
+  exact_domains?: boolean; // the runner enforces exact domains as exact
+}
+
+// What happened to the last network policy of a task.
+export interface EgressPolicyStatus {
+  revision?: number;
+  applied_at?: string | null;
+  status: "applied" | "closed" | "pending" | "failed" | "stopped" | "none";
+  detail?: string;
+  maybe_open?: boolean; // something still running may use the old network
+  closed_by?: string; // an invalid rule closed everything
+}
+
+export type RevocationStatus = "applied" | "recorded" | "closed" | "pending" | "stopped" | "failed";
+
+// Added by the server to every change that restricts the network.
+export interface Revocation {
+  tasks: { task_id: string; name?: string; status: RevocationStatus; maybe_open?: boolean; detail?: string }[];
+  pending: number;
+}
+
+// A linked source task. trusted false: it shares nothing beyond the same company until the operator confirms it.
+export interface TaskSource {
+  id: string;
+  name: string;
+  trusted: boolean;
+}
+
 export interface Task {
+  sources?: TaskSource[];
+  egress_state?: EgressState;
+  egress_policy?: EgressPolicyStatus;
   id: string;
   name?: string; // optional task name; empty/absent = untitled, display falls back to the description
   category_id?: number;
@@ -23,6 +58,11 @@ export interface Task {
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
   queued?: boolean;
+  /** While paused: who holds the pause. */
+  pause_owner?: "operator" | "agent" | "system" | "safety";
+  /** Paused, but the processes are not yet confirmed stopped. */
+  stopping?: boolean;
+  stop_error?: string;
   active?: boolean;
   in_flight?: number;
   findings?: { critical: number; high: number; medium: number; low: number }; // registered vulnerability counts (bucketed by severity)
@@ -47,7 +87,7 @@ export interface Task {
   coverage_risk_classes?: string[]; // normalized risk classes tracked in coverage mode
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
   target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
-  turbo?: boolean; // Turbo mode (on by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
+  turbo?: boolean; // Turbo mode (off by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
 }
 
 // TaskPlanning is the planner_progress row of GET /tasks/{id}.
@@ -90,6 +130,7 @@ export interface DeleteTaskResult {
   assets_deleted: number;
   assets_detached: number;
   traffic_deleted: number;
+  traffic_unassigned?: number;
   files_deleted: boolean;
   findings_deleted: number;
   llm_records_deleted: number;
@@ -155,6 +196,8 @@ export interface TaskArchivePage {
   total: number;
   page: number;
   size: number;
+  /** Damaged archive files that need the operator. */
+  warnings?: string[];
 }
 
 export interface ArchiveBatchItem {
@@ -426,11 +469,53 @@ export interface TaskScopeRow {
   reason?: string;
   approved_by_operator: boolean;
   expanded?: boolean; // omitted when false (json omitempty)
+  // What the row does to the sandbox network on the next command, computed by
+  // the server. Absent on a network row while the sandbox is off.
+  egress_state?: "open" | "pending" | "coverage" | "closed";
+  egress_reason?: string;
+  egress_except_blocks?: boolean;
+  egress_via?: EgressVia[];
+  egress_warning?: string;
+  display?: string; // punycode form of a domain stored in another one
+  // Commands do not reach the value, the panel's own HTTP tools do.
+  egress_panel_tools?: boolean;
+  frozen?: CompanyNetworkEntry[]; // company rows
+  not_frozen?: CompanyNetworkEntry[];
+  stale?: TaskEgressGrant[];
+}
+
+// What opens a value: a scope row, a company grant or a task allow rule.
+// One network entry of a company row; via and panel_tools say what opens it
+// when the row does not.
+export type CompanyNetworkEntry = TaskEgressGrant & { open: boolean; via?: EgressVia[]; panel_tools?: boolean };
+
+export interface EgressVia {
+  type: "scope" | "company" | "allow";
+  value: string;
+  name?: string;
+}
+
+// "Remove and close the network" for one asset.
+export interface TaskAssetNetworkClose {
+  host: string; // empty when the asset names no host
+  revoked: string[];
+  still_open: EgressVia[];
+  panel_tools?: boolean;
+  unchecked?: boolean;
+  sandbox_mode: string;
+}
+
+export interface TaskAssetScopePreview {
+  network: { kind: "domain" | "ip" | "cidr"; value: string; warning?: string }[];
+  coverage: { kind: "icp" | "keyword"; value: string }[];
+  sandbox_mode: string;
 }
 
 // One operator-approved egress entry of a task: an approved unexpanded task_scope
 // row or an entry frozen from an approved company grant (task_scope_egress).
 export interface TaskEgressGrant {
+  // PublicSuffixWarning of a company domain.
+  warning?: string;
   kind: "domain" | "cidr";
   value: string;
 }
@@ -451,6 +536,42 @@ export interface CompanyScopeMutation {
   invalid: number;
   errors?: string[];
   warnings?: string[];
+  approved?: number; // pending proposals this write approved
+}
+
+// A removed company rule that a task still holds in its frozen egress.
+export interface FrozenScopeEntry {
+  task_id: number;
+  task_name: string;
+  status: string;
+  finished: boolean;
+  kind: "domain" | "cidr";
+  value: string;
+  also_in?: string[];
+  // After a removal: what reaches the value on the task's next command.
+  still_open?: EgressVia[];
+  panel_tools?: boolean;
+  unchecked?: boolean;
+}
+
+// Body of a scope replacement: the approved rules as edited, plus the review of proposals.
+export interface CompanyScopeReplacement {
+  scope: CompanyScopeRule[];
+  reason: string;
+  base_version: string;
+  approve_ids: number[];
+  discard_ids: number[];
+  remove_task_ids?: number[];
+  confirm?: string;
+}
+
+export interface CompanyScopeReplaceResult extends CompanyScopeMutation {
+  discarded: number;
+  removed: ScopeRow[];
+  still_proposed: ScopeRow[];
+  removed_from_tasks: FrozenScopeEntry[];
+  kept_in_tasks: FrozenScopeEntry[];
+  scope_version: string;
 }
 
 // One row of a company's asset scope rules (the single source of truth for ownership).
@@ -461,8 +582,9 @@ export interface ScopeRow {
   domain?: string; // present when kind=domain
   net?: string; // present when kind=ip|cidr
   value?: string; // may be returned directly by the backend when kind=icp|keyword
-  raw: string; // raw user input, for display and backfill
+  raw: string; // raw input of whoever wrote the rule: a detail, never the headline
   reason?: string;
+  approved?: boolean; // absent means proposal
 }
 
 // Company: the type=company asset node + logo + asset counts + asset scope rules.
@@ -472,6 +594,7 @@ export interface Company {
   logo?: string; // remote logo URL; when empty the frontend uses the first letter of the name
   asset_count: number;
   scope?: ScopeRow[];
+  scope_version?: string; // sent back as base_version when replacing the scope
 }
 
 // ---- Exploration graph (per task) ----
@@ -492,6 +615,7 @@ export interface TaskNode {
   ts: string;
   source_task_id?: string;
   inherited?: boolean;
+  cut_by_budget?: boolean; // exhausted because the run budget cut the worker short
   delete_reason?: string; // deletion reason when the intent is soft-deleted (state='deleted')
 }
 
@@ -530,6 +654,40 @@ export interface TaskGoal {
   waiver_reason?: string;
   waived_by?: string;
   waived_at?: string;
+  // What proves a met goal. kind "legacy": closed before proofs were recorded.
+  proof?: { evidence_id?: string; kind: "finding" | "fact" | "legacy"; note?: string };
+}
+
+// A retest that found the vulnerability fixed, waiting for the operator's decision.
+export interface RetestProposal {
+  retest_id: number;
+  summary: string;
+  evidence: string;
+  finished_at: string | null;
+  missing_negative_control?: boolean;
+}
+
+export interface PassthroughException {
+  id: number;
+  task_id: number;
+  host: string;
+  reason: string;
+  created_by: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_by: string;
+  revoked_at: string | null;
+}
+
+// A stretch of time in which connections to a host were not recorded.
+export interface PassthroughWindow {
+  id: number;
+  host: string;
+  task_id: string;
+  started_at: number; // unix seconds
+  ends_at?: number; // 0 or absent while the tunnel is still open
+  error_class: string;
+  connections: number;
 }
 
 // Operation constraints for the constraint management card (allow=permit / deny=forbid).
@@ -572,6 +730,7 @@ export interface FindingAsset {
 }
 
 export interface Finding {
+  retest_proposal?: RetestProposal;
   traffic_count?: number;
   evidence_version?: number;
   report_evidence_version?: number;
@@ -647,6 +806,8 @@ export interface FindingStats {
   high: number;
   medium: number;
   low: number;
+  unrecognized?: number;
+  info?: number;
   vulnclasses: string[];
   tasks: FindingTaskOption[];
 }
@@ -723,7 +884,8 @@ export type ActivityKind =
   | "native_http_response_id" // archived native HTTP observation
   | "llm_switch" // automatic/manual task-level LLM switch
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
-  | "intercept_request"; // user-approval request from the intercept layer
+  | "intercept_request" // user-approval request from the intercept layer
+  | "turbo_changed"; // Turbo switched in a chat (server audit row)
 
 // ChatAttachment is an uploaded file: path is relative to the session/task working directory (the agent's CWD).
 export interface ChatAttachment {
@@ -829,6 +991,10 @@ export interface FindingRetest {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  // The operator's answer to a "fixed" verdict.
+  decision?: "confirmed" | "rejected" | "";
+  decided_by?: string;
+  decided_at?: string;
 }
 
 export interface Conversation {
@@ -841,6 +1007,7 @@ export interface Conversation {
   pinned_at?: string | null;
   target_gate?: boolean;
   turbo?: boolean;
+  traffic_wide?: boolean; // the agents of this chat may search every task's traffic
   created_at: string;
   updated_at: string;
 }
@@ -937,6 +1104,12 @@ export interface UsageStats {
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the
 // always-on llm_usage metering ledger. calls = number of LLM calls on this model.
+/** Tokens a task spent outside its budget, from GET /api/llm/records/by-model. */
+export interface SideTokens {
+  btw: number;
+  reporter: number;
+}
+
 export interface ModelTokenStat {
   model: string;
   calls: number;
@@ -984,6 +1157,7 @@ export interface TrafficExchange {
   content_type: string;
   resp_len: number;
   rewritten?: boolean;
+  task_id?: string; // a task id or "retest-<conversation>"; absent when unassigned
 }
 
 export interface TrafficRewriteStats {
@@ -1101,6 +1275,14 @@ export interface TrafficHost {
   count: number;
 }
 
+// What deleting a set of exact hosts would take away.
+export type TrafficHostsImpact = {
+  hosts: TrafficHost[];
+  exchanges: number;
+  tasks: number;
+  retest_exchanges: number; // recorded by retests, whose tasks are not in `tasks`
+};
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
@@ -1122,6 +1304,12 @@ export interface Settings {
   // Global egress proxy (http/https/socks5, may carry user:pass) that all target traffic goes
   // through. Acts as the MITM upstream when traffic capture is on; injected directly into the agent's bash/WebFetch when capture is off. Empty = direct.
   global_proxy?: string;
+  // Private networks reached without the global proxy, one CIDR per line.
+  global_proxy_exceptions?: string;
+  egress_state?: EgressState; // read-only
+  // Operator's IP echo service, masked when set; "" = none.
+  proxy_check_url?: string;
+  proxy_check_url_set?: boolean; // read-only
   python_interpreter?: string; // python interpreter path for custom script tools (empty = detect at runtime)
   workers?: number; // concurrent worker agent count (default 3); applies to tasks started afterwards
   // Traffic retention: delete recorded exchanges older than this many days.
@@ -1197,6 +1385,8 @@ export interface NotificationChannel {
   // secret_keys come from the backend per channel kind; the frontend renders password fields
   // and "leave empty to keep" hints from them, hardcoding no channel knowledge.
   secret_keys: string[];
+  // Set when the stored configuration cannot be read: the channel sends nothing.
+  config_error?: string;
 }
 
 // NotificationKind is the channel kind metadata returned by /api/notify/meta.
@@ -1450,6 +1640,7 @@ export interface SkillItem {
   license?: string; // optional: SPDX identifier or free text
   compatibility?: string; // optional: environment requirements
   mcps?: string[]; // MCP server names this skill unlocks on load
+  broken?: string; // why the header or description of SKILL.md cannot be read
   files: string[]; // files in the skill directory
   // Call stats (the skill_usage ledger). A skill never called: calls=0, last_used absent.
   calls: number;
@@ -1543,6 +1734,8 @@ export type AssetInterceptAction = "block" | "allow";
 
 // Input row for task-level asset interception/allow rules (used when creating a task and editing task details).
 export interface AssetInterceptRuleInput {
+  // Approves a broad allow rule: the normalized values confirmed by the operator.
+  confirm?: string;
   action: AssetInterceptAction;
   kind: AssetInterceptKind;
   pattern: string;
@@ -1687,11 +1880,13 @@ export interface ConvTokenSummary {
 export interface CommandRecord {
   id: number;
   exploration_id: number;
+  task_id?: number; // absent for an exploration that belongs to no task
   worker: string;
   tool: string;
   command: string; // raw tool input (JSON)
   output: string;
   is_error: boolean;
+  output_ambiguous?: boolean; // a result exists but cannot be told to be this call's
   created_at: string;
 }
 
@@ -1838,6 +2033,8 @@ export interface FindingTrafficBinding {
   position: number;
   created_at: string;
   snapshot: TrafficEvidenceSnapshot;
+  invalid?: string; // why the binding does not count as proof
+  unchecked?: string; // where the exchange came from can no longer be told
 }
 export interface FindingTraffic {
   finding_id: string;

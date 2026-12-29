@@ -107,7 +107,7 @@ var captureEnvNames = []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_B
 
 type taskContainers struct {
 	mcps     map[string]*mcpContainer // protected by cleanupMu
-	mcpEpoch uint64                   // protected by mu; invalidates calls arriving before pause/delete
+	mcpEpoch uint64                   // protected by mu; invalidates exec and MCP calls arriving before pause/delete
 	taskID   string
 	workerID string
 	// workerLandlock is the policy mode the worker container was created with,
@@ -121,6 +121,8 @@ type taskContainers struct {
 	proxyAddr       string
 	netName         string
 	scopeHash       string
+	// applied is the policy the running proxy was built for, nil when unknown.
+	applied         *taskPolicy
 	proxyExtraHosts string
 	// capture is the traffic capture state the last exec request asked for,
 	// when the runner has a capture upstream, and captureToken the capture
@@ -164,6 +166,9 @@ type DockerBackend struct {
 	// cfg.HostKeysRoot: tasks are set up concurrently and each setup may
 	// record a host root discovered from the runner's own mounts.
 	hostRootMu sync.Mutex
+	revisions  revisionBook
+	// unrecovered is set while the containers of an earlier run may be untracked.
+	unrecovered atomic.Bool
 	// engineKnown/podman record which engine answered /_ping.
 	engineKnown atomic.Bool
 	podman      atomic.Bool
@@ -382,9 +387,15 @@ func (b *DockerBackend) TaskIDs() []string {
 	return ids
 }
 
-// Recover discovers existing runner-created containers by label on startup.
+// Boot identifies this run of the runner to its clients.
+func (b *DockerBackend) Boot() string { return b.revisions.bootID() }
+
+// Recover discovers existing runner-created containers by label on startup and
+// removes their egress proxies. It may be called again after a failure.
 // It strictly filters by artex.managed_by=artex-runner so it never adopts foreign containers.
-func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
+func (b *DockerBackend) Recover(ctx context.Context) (n int, err error) {
+	b.unrecovered.Store(true)
+	defer func() { b.unrecovered.Store(err != nil) }()
 	filters, _ := json.Marshal(map[string][]string{
 		"label": {LabelManagedBy + "=" + ManagedByRunner},
 	})
@@ -397,15 +408,18 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return 0, fmt.Errorf("%w: list containers HTTP %d: %s", ErrDockerUnavailable, resp.StatusCode, string(raw))
 	}
-	var list []struct {
-		ID     string            `json:"Id"`
-		Labels map[string]string `json:"Labels"`
-		State  string            `json:"State"`
-	}
+	var list []listedContainer
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return 0, err
 	}
-	var proxies []string
+	type oldProxy struct {
+		tc *taskContainers
+		id string
+	}
+	var proxies []oldProxy
+	// Tasks already tracked, by an earlier attempt or a Kill, were read from
+	// the same labels: only their proxy is left to remove.
+	adopted := map[*taskContainers]bool{}
 	b.mu.Lock()
 	for _, c := range list {
 		if c.Labels[LabelManagedBy] != ManagedByRunner {
@@ -419,38 +433,167 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		if tc == nil {
 			tc = &taskContainers{taskID: tid, netName: b.cfg.TaskNetPrefix + tid}
 			b.tasks[tid] = tc
+			adopted[tc] = true
 		}
-		switch c.Labels[LabelComponent] {
-		case ComponentWorker:
-			tc.workerID = c.ID
-			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
-			tc.workerRecovered = true
-			tc.workerLandlock = c.Labels[LabelLandlock]
-			tc.workerModeKnown = true
-		case ComponentProxy:
-			// Its scope and never-list are not known here, and a runner update
-			// may have changed them: remove it. ensureTask starts a new one at
-			// the task's next command. It stays tracked in case removal fails.
-			tc.proxyID = c.ID
-			proxies = append(proxies, c.ID)
-		case componentMCP:
-			name := c.Labels[labelMCPName]
-			if mcpNameRE.MatchString(name) {
-				if tc.mcps == nil {
-					tc.mcps = make(map[string]*mcpContainer)
-				}
-				tc.mcps[name] = &mcpContainer{id: c.ID, fingerprint: c.Labels[labelMCPConfig]}
-			}
+		if adopted[tc] {
+			adoptContainer(tc, c)
+		}
+		if c.Labels[LabelComponent] == ComponentProxy {
+			proxies = append(proxies, oldProxy{tc, c.ID})
 		}
 	}
-	n := len(b.tasks)
+	n = len(b.tasks)
 	b.mu.Unlock()
-	for _, id := range proxies {
-		if err := b.removeContainer(ctx, id); err != nil {
-			log.Printf("[runner] recover: %v", err)
+	var errs []error
+	var blocked []string
+	for _, p := range proxies {
+		p.tc.cleanupMu.Lock()
+		if err := b.removeContainer(ctx, p.id); err != nil {
+			errs = append(errs, err)
+			blocked = append(blocked, ProxyName(p.tc.taskID))
+		} else if p.tc.proxyID == p.id {
+			p.tc.proxyID = ""
 		}
+		p.tc.cleanupMu.Unlock()
+	}
+	if len(errs) > 0 {
+		slices.Sort(blocked)
+		return n, &recoveryBlockedError{what: "cannot remove " + strings.Join(blocked, ", "), err: errors.Join(errs...)}
 	}
 	return n, nil
+}
+
+// listedContainer is one entry of the Docker container list.
+type listedContainer struct {
+	ID     string            `json:"Id"`
+	Labels map[string]string `json:"Labels"`
+}
+
+// adoptContainer records a container of an earlier runner process in tc. The
+// caller holds b.mu.
+func adoptContainer(tc *taskContainers, c listedContainer) {
+	switch c.Labels[LabelComponent] {
+	case ComponentWorker:
+		tc.workerID = c.ID
+		tc.workerCapture = c.Labels[labelCaptureCA] == "1"
+		tc.workerRecovered = true
+		tc.workerLandlock = c.Labels[LabelLandlock]
+		tc.workerModeKnown = true
+	case ComponentProxy:
+		// Its scope and never-list are not known here, and a runner update may
+		// have changed them: it is removed and started again at the task's next
+		// command. It stays tracked in case removal fails.
+		tc.proxyID = c.ID
+	case componentMCP:
+		name := c.Labels[labelMCPName]
+		if mcpNameRE.MatchString(name) {
+			if tc.mcps == nil {
+				tc.mcps = make(map[string]*mcpContainer)
+			}
+			tc.mcps[name] = &mcpContainer{id: c.ID, fingerprint: c.Labels[labelMCPConfig]}
+		}
+	}
+}
+
+// lookup returns the task's tracked state, or nil.
+func (b *DockerBackend) lookup(taskID string) *taskContainers {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tasks[taskID]
+}
+
+// findTask returns the tracked task, else one rebuilt from the containers
+// labelled for it (a failed Recover must not hide them). nil with no error
+// means Docker has none.
+func (b *DockerBackend) findTask(ctx context.Context, taskID string) (*taskContainers, error) {
+	if tc := b.lookup(taskID); tc != nil {
+		return tc, nil
+	}
+	filters, _ := json.Marshal(map[string][]string{
+		"label": {LabelManagedBy + "=" + ManagedByRunner, LabelTask + "=" + taskID},
+	})
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/json?all=true&filters="+url.QueryEscape(string(filters)), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: list containers of task %s: HTTP %d", ErrDockerUnavailable, taskID, resp.StatusCode)
+	}
+	var list []listedContainer
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, fmt.Errorf("%w: list containers of task %s: %v", ErrDockerUnavailable, taskID, err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if tc := b.tasks[taskID]; tc != nil {
+		return tc, nil
+	}
+	tc := &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
+	found := false
+	for _, c := range list {
+		if c.Labels[LabelManagedBy] == ManagedByRunner && c.Labels[LabelTask] == taskID {
+			adoptContainer(tc, c)
+			found = true
+		}
+	}
+	if !found {
+		return nil, nil
+	}
+	b.tasks[taskID] = tc
+	return tc, nil
+}
+
+// errForeignContainer: a container the runner did not create holds one of its
+// names.
+var errForeignContainer = errors.New("a container without the runner's labels has this name")
+
+// removeOwnContainer removes the container called name when it carries the
+// runner's labels for this task and component, for one whose ID was lost.
+// found is true when such a container existed. One with other labels is left
+// alone and reported as errForeignContainer; when the inspect shows none, or nothing readable, the name is removed,
+// which Docker answers with success only once nothing holds it.
+func (b *DockerBackend) removeOwnContainer(ctx context.Context, name, taskID, component string) (found bool, err error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil)
+	if err != nil {
+		return false, fmt.Errorf("inspect container %s: %w", name, err)
+	}
+	defer resp.Body.Close()
+	var info struct {
+		ID     string                             `json:"Id"`
+		Config struct{ Labels map[string]string } `json:"Config"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&info) != nil {
+		return false, b.removeContainer(ctx, name)
+	}
+	l := info.Config.Labels
+	if info.ID == "" {
+		return false, nil
+	}
+	if l[LabelManagedBy] != ManagedByRunner || l[LabelTask] != taskID || l[LabelComponent] != component {
+		return false, fmt.Errorf("%w: %s", errForeignContainer, name)
+	}
+	return true, b.removeContainer(ctx, info.ID)
+}
+
+// removeProxy leaves the task without an egress proxy. The tracked ID is
+// forgotten only once Docker confirmed the container gone; removed says there
+// was one. The caller holds tc.cleanupMu.
+func (b *DockerBackend) removeProxy(ctx context.Context, tc *taskContainers) (removed bool, err error) {
+	// Whatever happens next, the old policy is not reused.
+	tc.applied, tc.scopeHash = nil, ""
+	if tc.proxyID != "" {
+		if err := b.removeContainer(ctx, tc.proxyID); err != nil {
+			return false, fmt.Errorf("remove egress proxy of task %s: %w", tc.taskID, err)
+		}
+		tc.proxyID, removed = "", true
+	}
+	found, err := b.removeOwnContainer(ctx, ProxyName(tc.taskID), tc.taskID, ComponentProxy)
+	if err != nil {
+		return false, fmt.Errorf("remove egress proxy of task %s: %w", tc.taskID, err)
+	}
+	tc.proxyAddr, tc.proxyExtraHosts = "", ""
+	return removed || found, nil
 }
 
 const (
@@ -469,7 +612,7 @@ func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal 
 		return fmt.Errorf("network %s: %w", name, ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("inspect network %s: HTTP %d", name, resp.StatusCode)
+		return fmt.Errorf("%w: inspect network %s: HTTP %d", ErrDockerUnavailable, name, resp.StatusCode)
 	}
 	var existing struct {
 		Driver               string
@@ -534,15 +677,19 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 // is on the capture network, so no scope may open either. chained says the
 // proxy joins the capture network: its subnet must then be found. Networks
 // created later are not on the list, nor are the host's other addresses.
-func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string, chained bool) (string, error) {
+//
+// own is neverCIDRs and the subnets of ARTEX's networks: where the global proxy
+// must not be. Gateways are not on it, since a proxy on the Docker host is
+// reached through one.
+func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string, chained bool) (neverList, own string, err error) {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/networks", nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("list networks: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", "", fmt.Errorf("list networks: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var nets []struct {
 		Name, Driver string
@@ -551,7 +698,7 @@ func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string, chai
 		}
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&nets); err != nil {
-		return "", fmt.Errorf("list networks: %w", err)
+		return "", "", fmt.Errorf("list networks: %w", err)
 	}
 	never := mustParsePrefixes(neverCIDRs)
 	add := func(p netip.Prefix) {
@@ -560,12 +707,19 @@ func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string, chai
 		}
 	}
 	egress, capture := false, false
+	ownNets := mustParsePrefixes(neverCIDRs)
 	for _, n := range nets {
+		artex := n.Name == b.cfg.EgressNet || n.Name == b.cfg.CaptureNet || strings.HasPrefix(n.Name, b.cfg.TaskNetPrefix)
 		for _, c := range n.IPAM.Config {
+			if artex && c.Subnet != "" {
+				if p, err := netip.ParsePrefix(c.Subnet); err == nil {
+					ownNets = append(ownNets, p.Masked())
+				}
+			}
 			if (n.Name == b.cfg.EgressNet || n.Name == b.cfg.CaptureNet || n.Name == taskNet) && c.Subnet != "" {
 				p, err := netip.ParsePrefix(c.Subnet)
 				if err != nil {
-					return "", fmt.Errorf("network %s: subnet %q: %w", n.Name, c.Subnet, err)
+					return "", "", fmt.Errorf("network %s: subnet %q: %w", n.Name, c.Subnet, err)
 				}
 				add(p.Masked())
 				egress = egress || n.Name == b.cfg.EgressNet
@@ -574,20 +728,20 @@ func (b *DockerBackend) proxyNeverList(ctx context.Context, taskNet string, chai
 			if n.Driver == "bridge" && c.Gateway != "" {
 				a, err := netip.ParseAddr(c.Gateway)
 				if err != nil {
-					return "", fmt.Errorf("network %s: gateway %q: %w", n.Name, c.Gateway, err)
+					return "", "", fmt.Errorf("network %s: gateway %q: %w", n.Name, c.Gateway, err)
 				}
 				add(netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
 			}
 		}
 	}
 	if !egress {
-		return "", fmt.Errorf("network %s: no subnet found", b.cfg.EgressNet)
+		return "", "", fmt.Errorf("network %s: no subnet found", b.cfg.EgressNet)
 	}
 	if chained && !capture {
-		return "", fmt.Errorf("network %s: no subnet found", b.cfg.CaptureNet)
+		return "", "", fmt.Errorf("network %s: no subnet found", b.cfg.CaptureNet)
 	}
 	never, _ = withNAT64Never(never, nil)
-	return joinPrefixes(never), nil
+	return joinPrefixes(never), joinPrefixes(ownNets), nil
 }
 
 func (b *DockerBackend) connectNetwork(ctx context.Context, netName, containerID string) error {
@@ -1284,26 +1438,111 @@ func scopeFingerprint(domains, cidrs []string, deny []DenyRule) string {
 	return b.String()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*taskContainers, error) {
-	return b.ensureTaskCapture(ctx, taskID, scopeDomains, scopeCIDRs, denyRules, nil)
-}
-
-// ensureTaskCapture is ensureTask that also sets the task's capture state;
-// nil keeps the state of the last request that set it.
-func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, error) {
+// taskForSetup returns the task's state and its lifecycle epoch: a request that
+// waits across a pause or delete must not run. While recovery has not succeeded
+// an untracked task is looked up by label first, so containers it already has
+// stay visible to Kill and Delete.
+func (b *DockerBackend) taskForSetup(ctx context.Context, taskID string) (*taskContainers, uint64, error) {
+	if b.unrecovered.Load() {
+		if _, err := b.findTask(ctx, taskID); err != nil {
+			return nil, 0, err
+		}
+	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	tc := b.tasks[taskID]
 	if tc == nil {
 		tc = &taskContainers{taskID: taskID, netName: b.cfg.TaskNetPrefix + taskID}
 		b.tasks[taskID] = tc
 	}
-	b.mu.Unlock()
-	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, nil, capture)
+	return tc, tc.mcpEpoch, nil
 }
 
-// MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
-func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64) (*taskContainers, error) {
-	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, nil)
+// Features lists what this backend supports beyond the original contract.
+func (b *DockerBackend) Features() []string {
+	return []string{FeatureEgressSpec, FeatureEgressProxy, FeatureEgressUpdate}
+}
+
+// egressUpdateTimeout bounds an egress update, which outlives its caller.
+const egressUpdateTimeout = 2 * time.Minute
+
+// UpdateEgress applies a policy to the task's egress proxy. It never creates a
+// worker. The old proxy goes before the new one starts, so open connections are
+// cut and the network is closed in between.
+func (b *DockerBackend) UpdateEgress(ctx context.Context, taskID string, spec *EgressSpec) (EgressUpdateResponse, error) {
+	if spec == nil {
+		return EgressUpdateResponse{}, fmt.Errorf("%w: egress is required", ErrBadRequest)
+	}
+	pol, err := requestPolicy(spec, nil, nil, nil)
+	if err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	// Once accepted it runs to the end: a caller that gave up must not leave
+	// the old proxy behind.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), egressUpdateTimeout)
+	defer cancel()
+	done := func(outcome, detail string) (EgressUpdateResponse, error) {
+		return EgressUpdateResponse{Outcome: outcome, Revision: pol.revision, Detail: detail}, nil
+	}
+	tc, err := b.findTask(ctx, taskID)
+	if err != nil {
+		return EgressUpdateResponse{}, fmt.Errorf("%w: %w", ErrEgressOpen, err)
+	}
+	if tc == nil {
+		return done(EgressRecorded, "")
+	}
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	if b.lookup(taskID) != tc {
+		return done(EgressRecorded, "") // deleted while waiting
+	}
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return EgressUpdateResponse{}, err // a newer one arrived while waiting
+	}
+	if tc.proxyID != "" && tc.applied != nil {
+		if tc.applied.fingerprint() == pol.fingerprint() {
+			return done(EgressUnchanged, "")
+		}
+		if pol.widens(tc.applied) {
+			return done(EgressWidened, "")
+		}
+	}
+	removed, err := b.removeProxy(ctx, tc)
+	if err != nil {
+		return EgressUpdateResponse{}, fmt.Errorf("%w: %w", ErrEgressOpen, err)
+	}
+	if !removed {
+		return done(EgressRecorded, "")
+	}
+	tc.netName = b.cfg.TaskNetPrefix + taskID
+	err = b.ensureNetwork(ctx, tc.netName, true, taskID)
+	if err == nil {
+		err = b.ensureNetwork(ctx, b.cfg.EgressNet, false, "")
+	}
+	if err == nil {
+		err = b.createProxy(ctx, tc, pol)
+	}
+	if err != nil {
+		log.Printf("[runner] task %s: egress closed, proxy not rebuilt: %v", taskID, err)
+		return done(EgressClosed, err.Error())
+	}
+	return done(EgressReplaced, "")
+}
+
+// proxyHash identifies the proxy the task needs for pol: the policy and the
+// capture chain.
+func (b *DockerBackend) proxyHash(tc *taskContainers, pol *taskPolicy) string {
+	// Capture off keeps the fingerprint of before, so the proxy of a task
+	// that never turns capture on is not recreated. A new capture token (the
+	// panel restarted) recreates a chained proxy, which holds the old one.
+	sh := pol.fingerprint()
+	if tc.capture {
+		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
+	}
+	return sh
 }
 
 func canonicalExtraHost(mapping string) string {
@@ -1355,7 +1594,8 @@ func workerKVMSpec(gid int) (devices []map[string]string, groups []string) {
 	return devices, groups
 }
 
-func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
+// ensureTaskPolicy brings the task's proxy to pol and makes sure its worker runs.
+func (b *DockerBackend) ensureTaskPolicy(ctx context.Context, tc *taskContainers, pol *taskPolicy, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	// Delete may have completed while this request waited for the lifecycle lock.
@@ -1364,6 +1604,10 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	b.mu.Unlock()
 	if !current {
 		return nil, fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, tc.taskID)
+	}
+	// A newer policy may have arrived while this request waited.
+	if err := b.revisions.accept(tc.taskID, pol); err != nil {
+		return nil, err
 	}
 
 	taskID := tc.taskID
@@ -1375,14 +1619,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.capture = capture.on && b.cfg.CaptureUpstream != ""
 		tc.captureToken = capture.token
 	}
-	// Capture off keeps the fingerprint of before, so the proxy of a task
-	// that never turns capture on is not recreated. A new capture token (the
-	// panel restarted) recreates a chained proxy, which holds the old one.
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules)
 	extraHostsHash := extraHostsFingerprint(b.cfg.TaskExtraHosts)
-	if tc.capture {
-		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
-	}
+	sh := b.proxyHash(tc, pol)
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
 	if tc.capture && tc.workerID != "" && !tc.workerCapture {
@@ -1419,18 +1657,24 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				tc.proxyAddr = b.containerAddr(ctx, tc.proxyID, netName)
 			}
 		}
-		if !proxyOK && tc.proxyID != "" {
-			b.removeContainer(ctx, tc.proxyID)
-			tc.proxyID, tc.proxyAddr = "", ""
-			tc.proxyExtraHosts = ""
-		}
-		if proxyOK {
+		if !proxyOK {
+			tc.scopeHash = "" // replace it below
+		} else {
 			if err := b.ensureWorkerStarted(ctx, tc); err != nil {
 				return nil, err
 			}
 			if tc.workerID != "" {
 				return tc, nil
 			}
+		}
+	}
+
+	// Recreate the proxy if it is missing or its scope/mappings changed. The old
+	// one goes first: it must not outlive a failed replacement.
+	stale := tc.proxyID == "" || tc.scopeHash != sh || tc.proxyExtraHosts != extraHostsHash
+	if stale {
+		if _, err := b.removeProxy(ctx, tc); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1457,110 +1701,10 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		return nil, err
 	}
 
-	// Recreate the proxy if it is missing or its scope/mappings changed.
-	if tc.proxyID == "" || tc.scopeHash != sh || tc.proxyExtraHosts != extraHostsHash {
-		// The old proxy goes first: it must not outlive a failed replacement.
-		b.removeContainer(ctx, proxyName)
-		tc.proxyID, tc.proxyAddr = "", ""
-		tc.proxyExtraHosts = ""
-		if tc.capture {
-			if err := b.ensureNetwork(ctx, b.cfg.CaptureNet, true, ""); err != nil {
-				return nil, err
-			}
-		}
-		never, err := b.proxyNeverList(ctx, netName, tc.capture)
-		if err != nil {
+	if stale {
+		if err := b.createProxy(ctx, tc, pol); err != nil {
 			return nil, err
 		}
-		denyJSON := "[]"
-		if len(denyRules) > 0 {
-			raw, err := json.Marshal(denyRules)
-			if err != nil {
-				return nil, fmt.Errorf("marshal deny rules: %w", err)
-			}
-			denyJSON = string(raw)
-		}
-		proxyEnv := []string{
-			"ARTEX_TASK_ID=" + taskID,
-			"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
-			"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
-			"ARTEX_DENY_RULES=" + denyJSON,
-			fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
-			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
-			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
-			"ARTEX_NEVER_CIDRS=" + never,
-			EnvADBAllowEndpoints + "=" + FormatADBAllowEndpoints(b.cfg.ADBAllowEndpoints),
-		}
-		if b.cfg.ADBSerial != "" {
-			proxyEnv = append(proxyEnv, EnvADBSerial+"="+b.cfg.ADBSerial)
-		}
-		if tc.capture {
-			proxyEnv = append(proxyEnv,
-				EnvCaptureUpstream+"="+b.cfg.CaptureUpstream,
-				EnvCaptureToken+"="+tc.captureToken,
-				fmt.Sprintf("ARTEX_CAPTURE_DIRECT_PORT=%d", DefaultCaptureDirectPort))
-		}
-		proxySpec := map[string]any{
-			"Image": b.cfg.ProxyImage,
-			"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
-			"Env":   proxyEnv,
-			"Labels": map[string]string{
-				LabelTask:      taskID,
-				LabelComponent: ComponentProxy,
-				LabelManagedBy: ManagedByRunner,
-			},
-			"HostConfig": map[string]any{
-				"ReadonlyRootfs": true,
-				"CapDrop":        []string{"ALL"},
-				"SecurityOpt":    []string{"no-new-privileges:true"},
-				"PidsLimit":      int64(128),
-				"Memory":         int64(256 << 20),
-				"NanoCpus":       int64(500_000_000),
-				"NetworkMode":    netName,
-				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
-			},
-		}
-		b.applyTaskExtraHosts(proxySpec["HostConfig"].(map[string]any))
-		// Omit "Dns" when unset so the serialized spec stays byte-identical
-		// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
-		if len(b.cfg.TaskDNS) > 0 {
-			hostCfg := proxySpec["HostConfig"].(map[string]any)
-			hostCfg["Dns"] = b.cfg.TaskDNS
-			// On standard Docker (runc), HostConfig.Dns already configures the
-			// upstream servers behind Docker's embedded resolver (127.0.0.11),
-			// which must stay active so capture-net container names (artex:8788)
-			// resolve. Only under gVisor (runsc) does 127.0.0.11 fail to answer,
-			// so only gVisor gets the direct /etc/resolv.conf bind mount.
-			if b.usesGVisorRuntime(ctx) {
-				if err := b.writeTaskResolverFile(); err != nil {
-					return nil, fmt.Errorf("write task resolver file: %w", err)
-				}
-				hostCfg["Binds"] = append(hostCfg["Binds"].([]string), filepath.Join(b.resolveHostAuditRoot(ctx), resolverDirName, resolverFileName)+":/etc/resolv.conf:ro")
-			}
-		}
-		pid, err := b.createContainer(ctx, proxyName, proxySpec)
-		if err != nil {
-			return nil, err
-		}
-		if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
-			b.removeContainer(ctx, pid)
-			return nil, err
-		}
-		if tc.capture {
-			// The recording proxy is on the capture network only.
-			if err := b.connectNetwork(ctx, b.cfg.CaptureNet, pid); err != nil {
-				b.removeContainer(ctx, pid)
-				return nil, err
-			}
-		}
-		if err := b.startContainer(ctx, pid); err != nil {
-			b.removeContainer(ctx, pid)
-			return nil, err
-		}
-		tc.proxyID = pid
-		tc.proxyAddr = b.containerAddr(ctx, pid, netName)
-		tc.scopeHash = sh
-		tc.proxyExtraHosts = extraHostsHash
 	}
 
 	// Recover does not know the proxy's scope. After reconciling the proxy,
@@ -1675,6 +1819,139 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	return tc, nil
 }
 
+// createProxy starts the task's egress proxy for pol. The task's network and
+// the egress network exist and the old proxy is gone. The caller holds
+// tc.cleanupMu.
+func (b *DockerBackend) createProxy(ctx context.Context, tc *taskContainers, pol *taskPolicy) (err error) {
+	// Docker's messages reach the panel and the log: keep the global proxy out.
+	defer func() {
+		if err != nil && pol.proxied() {
+			err = &scrubbedError{msg: pol.scrub(err.Error()), err: err}
+		}
+	}()
+	taskID := tc.taskID
+	netName := b.cfg.TaskNetPrefix + taskID
+	proxyName := ProxyName(taskID)
+	if tc.capture {
+		if err := b.ensureNetwork(ctx, b.cfg.CaptureNet, true, ""); err != nil {
+			return err
+		}
+	}
+	never, own, err := b.proxyNeverList(ctx, netName, tc.capture)
+	if err != nil {
+		return err
+	}
+	denyJSON := "[]"
+	if len(pol.deny) > 0 {
+		raw, err := json.Marshal(pol.deny)
+		if err != nil {
+			return fmt.Errorf("marshal deny rules: %w", err)
+		}
+		denyJSON = string(raw)
+	}
+	proxyEnv := []string{
+		"ARTEX_TASK_ID=" + taskID,
+		"ARTEX_DENY_RULES=" + denyJSON,
+		fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
+		fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
+		"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+		"ARTEX_NEVER_CIDRS=" + never,
+		EnvADBAllowEndpoints + "=" + FormatADBAllowEndpoints(b.cfg.ADBAllowEndpoints),
+	}
+	for _, kv := range pol.scopeEnv() {
+		proxyEnv = append(proxyEnv, kv[0]+"="+kv[1])
+	}
+	if pol.proxied() {
+		proxyEnv = append(proxyEnv, EnvEgressProxyForbidden+"="+own)
+	}
+	if b.cfg.ADBSerial != "" {
+		proxyEnv = append(proxyEnv, EnvADBSerial+"="+b.cfg.ADBSerial)
+	}
+	if tc.capture {
+		proxyEnv = append(proxyEnv,
+			EnvCaptureUpstream+"="+b.cfg.CaptureUpstream,
+			EnvCaptureToken+"="+tc.captureToken,
+			fmt.Sprintf("ARTEX_CAPTURE_DIRECT_PORT=%d", DefaultCaptureDirectPort))
+	}
+	proxySpec := map[string]any{
+		"Image": b.cfg.ProxyImage,
+		"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"Env":   proxyEnv,
+		"Labels": map[string]string{
+			LabelTask:      taskID,
+			LabelComponent: ComponentProxy,
+			LabelManagedBy: ManagedByRunner,
+		},
+		"HostConfig": map[string]any{
+			"ReadonlyRootfs": true,
+			"CapDrop":        []string{"ALL"},
+			"SecurityOpt":    []string{"no-new-privileges:true"},
+			"PidsLimit":      int64(128),
+			"Memory":         int64(256 << 20),
+			"NanoCpus":       int64(500_000_000),
+			"NetworkMode":    netName,
+			"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
+		},
+	}
+	b.applyTaskExtraHosts(proxySpec["HostConfig"].(map[string]any))
+	// A proxy on the Docker host: only the egress proxy gets its name, never
+	// the worker.
+	if host, _, _ := net.SplitHostPort(pol.route.ProxyHostPort()); strings.EqualFold(host, hostGatewayName) &&
+		!slices.ContainsFunc(b.cfg.TaskExtraHosts, func(h string) bool {
+			return strings.HasPrefix(canonicalExtraHost(h), hostGatewayName+":")
+		}) {
+		proxySpec["HostConfig"].(map[string]any)["ExtraHosts"] = append(slices.Clone(b.cfg.TaskExtraHosts), hostGatewayName+":host-gateway")
+	}
+	// Omit "Dns" when unset so the serialized spec stays byte-identical
+	// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
+	if len(b.cfg.TaskDNS) > 0 {
+		hostCfg := proxySpec["HostConfig"].(map[string]any)
+		hostCfg["Dns"] = b.cfg.TaskDNS
+		// On standard Docker (runc), HostConfig.Dns already configures the
+		// upstream servers behind Docker's embedded resolver (127.0.0.11),
+		// which must stay active so capture-net container names (artex:8788)
+		// resolve. Only under gVisor (runsc) does 127.0.0.11 fail to answer,
+		// so only gVisor gets the direct /etc/resolv.conf bind mount.
+		if b.usesGVisorRuntime(ctx) {
+			if err := b.writeTaskResolverFile(); err != nil {
+				return fmt.Errorf("write task resolver file: %w", err)
+			}
+			hostCfg["Binds"] = append(hostCfg["Binds"].([]string), filepath.Join(b.resolveHostAuditRoot(ctx), resolverDirName, resolverFileName)+":/etc/resolv.conf:ro")
+		}
+	}
+	pid, err := b.createContainer(ctx, proxyName, proxySpec)
+	if err != nil {
+		return err
+	}
+	// Tracked from here: a failed removal below must not lose the ID.
+	tc.proxyID = pid
+	discard := func(cause error) error {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if _, err := b.removeProxy(cctx, tc); err != nil {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
+	if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
+		return discard(err)
+	}
+	if tc.capture {
+		// The recording proxy is on the capture network only.
+		if err := b.connectNetwork(ctx, b.cfg.CaptureNet, pid); err != nil {
+			return discard(err)
+		}
+	}
+	if err := b.startContainer(ctx, pid); err != nil {
+		return discard(err)
+	}
+	tc.proxyAddr = b.containerAddr(ctx, pid, netName)
+	tc.scopeHash = b.proxyHash(tc, pol)
+	tc.proxyExtraHosts = extraHostsFingerprint(b.cfg.TaskExtraHosts)
+	tc.applied = pol
+	return nil
+}
+
 func (b *DockerBackend) inspectContainerExtraHosts(ctx context.Context, id string) ([]string, error) {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
 	if err != nil {
@@ -1737,6 +2014,23 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
+	pol, err := requestPolicy(req.Egress, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return ExecResponse{}, err
+	}
+	// Taken before any wait: a Kill from here on stops this command too.
+	tc, epoch, err := b.taskForSetup(ctx, taskID)
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	stopped := func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return tc.mcpEpoch != epoch
+	}
 	capture := req.Capture != nil
 	chained := capture && b.cfg.CaptureUpstream != ""
 	if chained {
@@ -1748,8 +2042,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if capture {
 		state.token = req.Capture.Token
 	}
-	tc, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state)
-	if err != nil {
+	if _, err := b.ensureTaskPolicy(ctx, tc, pol, &epoch, state); err != nil {
 		return ExecResponse{}, err
 	}
 	tc.cleanupMu.Lock()
@@ -1767,8 +2060,9 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 
 	// The worker always asks for a policy; MCP containers below pass "" instead,
 	// which keeps the argv an administrator's older MCP image was built for.
-	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) }, b.LandlockMode())
+	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) }, b.LandlockMode(), stopped)
 	resp.ProxyHosts = proxyHosts
+	resp.EgressRevision = pol.revision
 	return resp, err
 }
 
@@ -1797,7 +2091,9 @@ func (b *DockerBackend) containerAddr(ctx context.Context, id, netName string) s
 // policy mode for this call; the empty string omits the flag entirely, which is
 // what an MCP container gets: those images are administrator-supplied, may
 // contain a wrapper that predates the flag, and are outside the worker policy.
-func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error, landlockMode string) (ExecResponse, error) {
+// stopped, when set, reports that the task was stopped after this command was
+// accepted: it then must not run.
+func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error, landlockMode string, stopped func() bool) (ExecResponse, error) {
 	start := time.Now()
 	wrappedArgv := wrappedExecArgv(req, landlockMode)
 
@@ -1850,6 +2146,10 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 		return res, nil
 	}
 
+	errStopped := fmt.Errorf("%w: the task was stopped before the command could run", ErrNotFound)
+	if stopped != nil && stopped() {
+		return ExecResponse{}, errStopped
+	}
 	execStart := time.Now()
 	startResp, err := b.dockerExecStart(execCtx, created.ID)
 	if err != nil {
@@ -1858,6 +2158,12 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	if startResp.StatusCode != http.StatusOK && startResp.StatusCode != http.StatusSwitchingProtocols {
 		_ = startResp.Body.Close()
 		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), cleanup(ctx))
+	}
+
+	// A Kill during the start may have scanned before the process existed.
+	if stopped != nil && stopped() {
+		_ = startResp.Body.Close()
+		return ExecResponse{}, errors.Join(errStopped, cleanup(ctx))
 	}
 
 	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, MaxOutputBytes)
@@ -1967,20 +2273,42 @@ func (b *DockerBackend) removeExecWorker(ctx context.Context, tc *taskContainers
 // The worker ID is cleared only once the container is proven stopped or absent;
 // a cleanup that cannot be proven returns an error so the caller can retry.
 func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
-	b.mu.Lock()
-	tc := b.tasks[taskID]
-	b.mu.Unlock()
+	// "Not found" is answered only once Docker has nothing labelled for the task.
+	tc, err := b.findTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
 	if tc == nil {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
 
+	// Before waiting for the lock: commands queued ahead of this Kill stop too.
+	b.bumpEpoch(tc)
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
-	b.mu.Lock()
-	tc.mcpEpoch++
-	b.mu.Unlock()
+	// Again with the lock: one that arrived since may have had it first and be
+	// about to start. And at the end, for those that arrived while this ran.
+	b.bumpEpoch(tc)
+	defer b.bumpEpoch(tc)
 	mcpErr := b.removeMCPs(ctx, tc)
+	if tc.workerID == "" {
+		// A worker whose ID was lost is removed outright.
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		_, err := b.removeOwnContainer(cctx, "artex-worker-"+taskID, taskID, ComponentWorker)
+		if errors.Is(err, errForeignContainer) {
+			err = nil // not a worker of ours
+		}
+		return errors.Join(mcpErr, err)
+	}
 	return errors.Join(mcpErr, b.killCaptured(ctx, tc))
+}
+
+// bumpEpoch stops the commands and MCP calls of tc that took an earlier epoch.
+func (b *DockerBackend) bumpEpoch(tc *taskContainers) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tc.mcpEpoch++
 }
 
 // killCaptured runs the kill sequence for the worker recorded in tc. It must be
@@ -2106,18 +2434,18 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 // absent: a failed cleanup must remain visible and retryable instead of leaving
 // a worker or proxy running while the control plane forgets its identifiers.
 func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
-	b.mu.Lock()
-	tc := b.tasks[taskID]
-	b.mu.Unlock()
+	tc, err := b.findTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
 	if tc == nil {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return b.deleteOrphanNetwork(ctx, taskID)
 	}
 
+	b.bumpEpoch(tc)
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
-	b.mu.Lock()
-	tc.mcpEpoch++
-	b.mu.Unlock()
+	defer b.bumpEpoch(tc) // as in Kill
 
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
@@ -2133,12 +2461,14 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 		return fmt.Errorf("delete task %s worker: %w", taskID, err)
 	}
 	b.clearWorkerID(tc, workerID)
+	// By name too: an ID can be lost while its container lives.
+	if _, err := b.removeOwnContainer(cctx, "artex-worker-"+taskID, taskID, ComponentWorker); err != nil && !errors.Is(err, errForeignContainer) {
+		return fmt.Errorf("delete task %s worker: %w", taskID, err)
+	}
 
 	var errs []error
-	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
+	if _, err := b.removeProxy(cctx, tc); err != nil && !errors.Is(err, errForeignContainer) {
 		errs = append(errs, err)
-	} else {
-		tc.proxyID = ""
 	}
 	if err := b.removeNetwork(cctx, tc.netName); err != nil {
 		errs = append(errs, err)
@@ -2158,6 +2488,21 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+// deleteOrphanNetwork removes the network of a task that has no container left.
+func (b *DockerBackend) deleteOrphanNetwork(ctx context.Context, taskID string) error {
+	name := b.cfg.TaskNetPrefix + taskID
+	// Only a network with this task's labels is removed.
+	if err := b.checkNetwork(ctx, name, false, taskID); err != nil {
+		if errors.Is(err, ErrDockerUnavailable) {
+			return err
+		}
+		return fmt.Errorf("%w: task %s: %v", ErrNotFound, taskID, err)
+	}
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	return b.removeNetwork(cctx, name)
 }
 
 // demuxDockerStream parses Docker's 8-byte multiplexed stdout/stderr framing

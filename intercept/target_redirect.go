@@ -70,7 +70,7 @@ func checkRedirectHop(ctx context.Context, scope TargetScope, toolName, hop, fro
 		origin = o.String()
 	}
 	ctx = WithCall(ctx, toolName, input)
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: []string{hop}, redirectFrom: origin}
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: []string{hop}, redirectFrom: origin, panel: true}
 	unpinned, res := c.run([]Target{t})
 	if res.Code == "" && len(unpinned) > 0 {
 		// Wait bound 0: the request is found or created, and the call does not wait.

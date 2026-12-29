@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -15,7 +16,7 @@ import (
 
 const maxBatchControlIDs = 100
 
-var errLocalPauseIncomplete = errors.New("local pause is incomplete; retry pause before resuming")
+var errLocalPauseIncomplete = errors.New("the pause is not complete: processes of the task are still being stopped; wait or retry pause before resuming")
 
 type taskControlResult struct {
 	ID     string `json:"id"`
@@ -89,6 +90,9 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 	return "resume"
 }
 
+// errPauseTerminal: a finished task has no pause.
+var errPauseTerminal = errors.New("cannot pause a task in a terminal state")
+
 // applyTaskControl is shared by the single and batch endpoints. Task resume is
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
@@ -101,6 +105,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
 	out := taskControlResult{ID: t.ID}
+	if err := s.engine.heldError(t.ID); err != nil {
+		return out, err
+	}
 	switch action {
 	case "pause":
 		s.concMu.Lock()
@@ -115,42 +122,47 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("cannot pause a task in a terminal state")
+			return out, errPauseTerminal
 		}
-		if lifecycle.Paused && !t.localPauseIncomplete {
-			return out, fmt.Errorf("task is already paused")
-		}
-		wasQueued := lifecycle.Queued
-		wasEnginePaused := s.engine.IsPaused(t.ID)
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
-		cleanupErr := s.engine.pause(t.ID, pauseCause)
-		if cleanupErr != nil {
-			t.localPauseIncomplete = true
+		owner := pauseOwnerOf(pauseCause)
+		if lifecycle.Paused || lifecycle.incomplete() {
+			owner = strictestOwner(lifecycle.PauseOwner, owner)
 		}
+		// A settled pause is only repeated to take it over.
+		if lifecycle.Paused && !lifecycle.incomplete() && owner == lifecycle.PauseOwner {
+			return out, fmt.Errorf("task is already paused")
+		}
+		keep := errors.Is(pauseCause, agent.AbortSandboxUnavailable)
+		// Cancel the runs and the independent chat turn before looking for what
+		// they left running, so that nothing starts behind the confirmation.
+		s.engine.halt(t.ID, pauseCause)
+		var chatCause error = agent.AbortChatPausedWithTask
+		if keep {
+			chatCause = pauseCause
+		}
+		s.cancelTaskChat(t.ID, chatCause)
+		t.cancelRetests.Store(true)
+		_ = s.cancelTaskRetests(t) // a failure is retried by stopLocked
+		// Saved before the kill, which may wait for the runner: a restart
+		// meanwhile must not start the task again.
 		var persistErr error
-		if !lifecycle.Paused {
-			persistErr = s.m.ApplyTaskPause(t.ID)
+		if !lifecycle.Paused || owner != lifecycle.PauseOwner {
+			owner, persistErr = s.persistPause(t, owner)
 		}
+		cleanupErr := s.beginStop(t, owner)
 		if persistErr != nil {
-			// A failed local cleanup keeps the pause in place until a retry
-			// succeeds. A sandbox safety pause also keeps its engine barrier.
-			if !t.localPauseIncomplete && !wasEnginePaused && !wasQueued && !errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
-				s.engine.Resume(t)
-			}
-			if t.localPauseIncomplete || errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
-				s.cancelTaskChat(t.ID, pauseCause)
-			}
+			// A failed or uncertain write never lets the task go on: it stays
+			// stopping until the write is confirmed.
+			s.keepUnsaved(t, owner)
 			return out, errors.Join(persistErr, cleanupErr)
 		}
-		// The pause is persisted. Cancel the independent chat turn as well.
-		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
 		if cleanupErr != nil {
-			return out, fmt.Errorf("task paused; retry pause to finish local process cleanup: %w", cleanupErr)
+			return out, fmt.Errorf("task paused, but its processes are not confirmed stopped: %w", cleanupErr)
 		}
-		t.localPauseIncomplete = false
 		go s.reconcileConcurrency()
 	case "resume":
 		// Admission lifts the pause through Engine.Resume, or keeps it as the
@@ -186,7 +198,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if isTerminalStatus(lifecycle.Status) {
 			return out, fmt.Errorf("a terminal task cannot resume planning")
 		}
-		if t.localPauseIncomplete {
+		if lifecycle.incomplete() {
 			return out, errLocalPauseIncomplete
 		}
 		if lifecycle.Paused {
@@ -312,6 +324,9 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TaskIDs []string `json:"task_ids"`
 		Action  string   `json:"action"`
+		// ConfirmDirectEgress confirms a resume while the sandbox is off and a
+		// global proxy is set.
+		ConfirmDirectEgress bool `json:"confirm_direct_egress"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -321,10 +336,17 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "action must be pause|resume")
 		return
 	}
+	if req.Action == "resume" && s.directEgressRefused(req.ConfirmDirectEgress) {
+		writeDirectEgress(w)
+		return
+	}
 	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
 	if len(taskIDs) == 0 || len(taskIDs) > maxBatchControlIDs {
 		writeErr(w, 400, fmt.Sprintf("task_ids count must be 1-%d", maxBatchControlIDs))
 		return
+	}
+	if req.Action == "pause" {
+		s.haltTasks(taskIDs)
 	}
 	items := make([]batchControlItem, 0, len(taskIDs))
 	for _, parsed := range taskIDs {
@@ -349,4 +371,37 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		items = append(items, item)
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+// haltTasks stops and saves the pause of every task of a batch before the
+// per-task kills, which are sequential and may each wait for the runner. The
+// task stays "stopping" until its turn; should that never come, the delayed
+// retry stops it.
+func (s *Server) haltTasks(ids []parsedTaskID) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	owner := pauseOwnerOf(agent.AbortPausedByUser)
+	for _, parsed := range ids {
+		t, ok := s.m.Task(parsed.id)
+		if !parsed.valid || !ok || s.engine.IsDeleting(t.ID) {
+			continue
+		}
+		state := t.lifecycleSnapshot()
+		if state.Paused || isTerminalStatus(state.Status) {
+			continue
+		}
+		s.engine.halt(t.ID, agent.AbortPausedByUser)
+		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+		t.cancelRetests.Store(true)
+		_ = s.cancelTaskRetests(t)
+		saved, err := s.persistPause(t, owner)
+		seq := markStopping(t, saved)
+		s.holdTriggers()
+		if err != nil {
+			log.Printf("[pause] task %s: %v", t.ID, err)
+			s.keepUnsaved(t, saved)
+			continue
+		}
+		go s.retryStop(t, seq, stopRetryMax, false)
+	}
 }

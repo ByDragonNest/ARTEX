@@ -291,8 +291,10 @@ worker remains confined to the intent it claimed.
   headers and stored body) from the traffic detail; replay stays disabled while only the body
   preview is loaded.
 - **Vulnerability retest loop**: a dedicated `retester` agent re-runs a finding with optional fixed
-  version/conditions, records `Still reproducible / Fixed / Cannot confirm`, and can move the
-  finding to `Fixed` automatically. Original evidence and reports are preserved.
+  version/conditions and records `Still reproducible / Fixed / Cannot confirm`. A `Fixed` verdict is
+  only a proposal: the operator confirms or rejects it. Original evidence and reports are preserved.
+  Proof is only traffic captured by the finding's task or its retests; that origin is saved with the
+  binding, so cleaning the capture does not take a proof away.
 - **Reports and exports**: findings, evidence and task archives, with traffic snapshots kept
   encrypted at rest.
 
@@ -304,25 +306,98 @@ worker remains confined to the intent it claimed.
   the pattern exactly. Pipes, lists, redirections, prefix assignments, subshells, background jobs,
   wrapper programs and command/parameter substitutions do not match; flags are ignored by
   construction (`["git","push"]` covers `git push --force`, but `git -C /repo push` matches
-  nothing). Each approval records who decided: `human`, `rule`, `model`, `system` or `turbo`.
+  nothing). The panel enables **Allow** only once the request has loaded in full, shows
+  invisible and text-reordering characters as `⟨U+XXXX⟩`, and asks for confirmation
+  before an *Always allow* rule (it applies to every task) or *Approve all* scope
+  entries. The chat bot offers **Allow** only when text excerpts are on and its message holds the
+  whole request unaltered; otherwise it offers only **Block** and the panel link. That is the case
+  with excerpts off, and for a request that is too long, holds a masked secret, a code block or
+  hidden characters, or a target without resolved addresses. For a target, the message lists the
+  addresses **Allow** pins until revoked. **Allow** buttons sent before this rule no longer work;
+  their **Block** still does. Each approval records
+  who decided: `human`, `rule`, `model`, `system` or `turbo`.
 - **Scope and target gate**: scope rows define the coverage denominator; assets outside the
   declared scope are not explored. The target gate (on by default for a task with a linked company
   or asset rules, off otherwise; set at creation or from the task overview) can refuse declared
   targets that were not approved. It governs the targets a tool call declares, not a sandboxed
   worker's sockets, which the sandbox egress list decides. Each flip is recorded in the task's
   activity history with the operator, the client address, and the previous and new setting.
-- **Turbo mode**: a per-task switch, off by default, set at creation or from the task overview.
-  While it is on, the approval requests of that task (target approvals and interception approvals)
-  are accepted automatically instead of waiting for an operator. Each one goes through the decision
-  an operator's click takes and is recorded with `decided_by: turbo`; a target approval pins the
-  addresses for the task, as a click does, and creates no rule and no exemption. Turbo is not the
-  target gate switch: the gate stays on, a target or a call that a block or deny rule refuses stays
-  refused, and sandbox egress, platform exemptions and every other network control are unchanged.
-  Two kinds of request still wait for an operator: the approval of a command that a deny rule
+- **Turbo mode**: a switch of each task and chat, off by default, set at creation, from the task
+  overview or from the chat header. A task created by an agent has it only if the calling task has
+  it (never from a chat); a triggered chat only if every task behind its events has it, and not at
+  all for scheduled triggers; a retest follows the finding's task, and without a live one Turbo is
+  off and the target gate on. Such a triggered or retest chat loses it when its run ends, and at
+  once when the task is switched off, deleted or archived, unless you switched it in that chat.
+  A task restored from the archive comes back with Turbo off. The chat page counts the chats that
+  have it on and can switch them all off.
+  While it is on, ordinary command and tool approval requests of that task or chat are accepted
+  automatically instead of waiting for an operator, and recorded with `decided_by: turbo`. Turbo
+  never widens the network: a request for a new target or address waits for an operator, with the
+  sandbox on or off, and Turbo approves no scope entry, copies no company domain or network and
+  pins no address. Turbo is not the target gate switch: the gate stays on, a target or a call that
+  a block or deny rule refuses stays refused, and sandbox egress, platform exemptions and every
+  other network control are unchanged. With the sandbox off the network is not isolated at all, and
+  with the gate also off nothing checks the destination.
+  Two more kinds of request still wait for an operator: the approval of a command that a deny rule
   matches or may match (the ask stands for the deny rule, or outranks it), and the built-in
   approvals of persistent changes (custom tools, MCP servers, skills).
   Switching Turbo off stops further automatic decisions; the recorded ones and their pins stay
-  until revoked. Each switch is recorded in the task's activity history like a gate flip.
+  until revoked. Each switch is recorded in the task's or chat's activity history. Scope rows and
+  pins that an earlier version of Turbo, or an agent, approved on its own stay in place: the task
+  overview lists them under "Network opened by Turbo", to remove or approve as your own, and
+  resuming such a task warns about them.
+- **Broad scope values**: domains are normalized (IDNA to punycode) before they are checked. A bare
+  public suffix such as `com` or `co.uk` is refused. A private suffix, or a network wider than IPv4
+  /16 or IPv6 /32, is refused to agents and needs an explicit confirmation of the normalized value
+  from an operator. Company scope follows the same rule for private suffixes: an agent or ScopeSentry
+  entry on one is skipped and reported. Rows already saved are not rewritten.
+- **What each scope row opens**: the task overview shows, for every row, what the next command can
+  reach (open, waiting for approval, coverage only, or not open with the reason), computed from the
+  policy the sandbox runner receives. A value another entry reaches says which one. The panel's own
+  HTTP tools (WebFetch, RawHTTP, RaceHTTP, custom HTTP tools) do not have the runner's limits: a
+  row closed to commands that they still reach says so. They never reach loopback, cloud metadata,
+  link-local, multicast, the management ranges (`100.64.0.0/10`, which includes Tailscale
+  addresses, and `fd7a:115c:a1e0::/48`) or the panel's own addresses, whatever is approved
+  (`host.docker.internal` can still be approved). Those tools ignore the `HTTP_PROXY` environment
+  variables. A custom tool's own proxy can be set only by an operator, not by an agent; so can
+  an MCP server's proxy settings that are recognised (`*proxy*` environment variables and `--*proxy*`
+  options; an MCP command can reach a proxy in other ways). With a global proxy set, the panel's traffic to targets goes through it or
+  stops; the `global_proxy_exceptions` setting names the private networks reached directly. Approving a company sends
+  the version of the list shown, and is refused if the company rules changed since. An open domain also opens its subdomains; only an
+  exact-domain allow rule opens one name. Rules saved before become narrower from the next command:
+  use a domain-suffix rule where the subdomains are needed. An older runner cannot enforce an exact
+  rule, so commands of such a task are refused until it is updated. A `root_domain` typed as `app.example.com` asks first, because it opens
+  `example.com`. "Add test assets" previews what will open the network. "Remove from task" can also
+  revoke the host's scope, and says what still reaches it. Adding a company again replaces its frozen
+  network and lists what enters and leaves.
+- **Revocation reaches running commands**: removing scope or an allow rule, adding a block rule,
+  deleting a company, retargeting a task or changing the global proxy or its exceptions replaces the
+  egress proxy of the running tasks and retests; the answer and the task's activity say the outcome
+  per task. If that cannot be done the commands are stopped. A runner that is away is waited for
+  about 20 seconds; then a task that may still be running is paused for safety (a retest is
+  cancelled), because the host may still be reachable. Tasks with nothing running are only sent the
+  policy later. An old runner's "not found" never confirms that commands stopped. Limits: there is a
+  short window between saving and applying; panel tool calls already running may finish within their
+  timeout; URL and fuzzy-IP rules are applied to tool calls only; without the sandbox the task's
+  commands are cancelled and nothing is filtered while they run.
+- **Global proxy and the sandbox**: commands in the sandbox leave through the global proxy, or not at
+  all while it is invalid or the runner cannot use it (an old runner, Kubernetes); active tasks are
+  then paused with the reason. Networks in `global_proxy_exceptions` are reached directly. DNS is
+  still resolved by this machine, and ADB stays direct. The proxy's password can be read with
+  `docker inspect` on the task's egress proxy by whoever controls Docker. A proxy on this machine
+  must be written `host.docker.internal`, not `127.0.0.1`. With `ARTEX_SANDBOX=off`, Bash, nmap and
+  ping ignore the global proxy, and starting or resuming work asks to confirm it.
+- **Upgrading an existing installation**: nothing approved earlier is removed, so check by hand.
+  Look for approved scope rows and allow rules on a public suffix (`co.uk`, `github.io`); for
+  `manual` rows of tasks restored from an archive, which an earlier Turbo may have written; and for
+  the company domains and networks that migration 0024 froze into existing tasks. Migration 0025
+  marked every company rule that existed then as approved, and those freeze into a task at the next
+  approval of the company, so check the companies' rules too. Turbo pins still active in a chat are
+  listed at the top of that chat, with a button to revoke them. API clients recognize the 409 that
+  asks for a confirmation by its `confirm_value` field: repeat the request with it as `confirm`.
+  A client that approves a company through `POST /api/tasks/{id}/scope` must first send
+  `"preview": true` and repeat the returned `version`; without it the request gets 428. If the
+  company rules changed meanwhile it gets a 409 with the new list in `company_preview`.
 - **Budgets**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a whole task (planner and
   workers); `ARTEX_INTENT_BUDGET_TOKENS` / `ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Near the
   limit the task enters a forced wrap-up; a worker is not started when the remaining budget cannot
@@ -346,6 +421,16 @@ worker remains confined to the intent it claimed.
   or untested, with linked intents, facts and findings per node.
 - **Company-scoped asset graph**: shared across tasks, deduplicated by the program, with
   domain → subdomain → service → endpoint containment.
+- **Raw requests**: `RawHTTP` and `RaceHTTP` follow the interception rules (a saved list of
+  intercepted tools gets them once, on upgrade), the task's noise profile, and are offered only
+  with traffic recording and a sandbox policy; a request sent without a response is recorded as
+  incomplete. A second request line written in the body to a host that is neither approved nor the
+  declared one waits for an operator, refused after 10 minutes; Turbo does not answer it. Of the
+  chat agents only the finding retester gets `RawHTTP`, never `RaceHTTP`.
+- **Bare host names**: a name without a scheme (`curl example.com`, `nmap example.com`) is a target
+  where a known network program reads a host, so scope, block rules and approvals see it. Names in
+  variables, files, standard input or unlisted programs (`dig`, `whois`) are not read: the sandbox
+  egress list is the barrier.
 - **ScopeSentry sync**: pull asset data from a
   [ScopeSentry](https://github.com/Autumn-27/ScopeSentry) instance by project or task, merged by
   company scope into the asset graph for agents to explore.
@@ -357,6 +442,11 @@ worker remains confined to the intent it claimed.
   - Choose the targets and asset types by **project** or **task** (domains / subdomains / IPs /
     ports / sites / endpoints…);
   - Import: rows are merged by company asset scope and become part of the asset graph.
+  - An agent that creates a scan or a project through the MCP server (under any server name) waits
+    for an operator, with Turbo on or the target gate off too, and only the panel can allow it: the
+    scan leaves from ScopeSentry's nodes, outside ARTEX's scope, egress rules and budget. A tool of the platform with another name is
+    not recognized.
+  - Changing the address of the data source asks for the API key again.
 
   </details>
 - **Task categories, templates, relations and archives** for repeatable engagements.
@@ -539,6 +629,14 @@ docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./keys/. a
 docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./data/. artex:/app/data
 ```
 
+If `./data/egress-audit` already held task logs, hand them back to the egress proxy's user. Copied
+files belong to root, the proxy (uid 10001) could not append to them, and those tasks would lose
+their audit log without an error:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.desktop.yml run --rm --no-deps --entrypoint sh artex -c 'chown -R 10001:10001 /app/data/egress-audit/[0-9]*'
+```
+
 Then start the stack:
 
 ```bash
@@ -568,6 +666,31 @@ already passes the self-test and keeps `./data`, `./keys` and `./skills` on the 
 Engine inside WSL2 with the repository under `/mnt/c` hits the same `0777` bind-mount limitation as
 Docker Desktop — either use this overlay or move the repository onto WSL2's native Linux ext4
 filesystem.)
+
+With this overlay the task files and egress audit logs live in the `data` volume too. The runner
+mounts only its `tasks/` and `egress-audit/` sub paths, never the whole volume or `keys`, and gives
+the engine their path inside the Docker VM (`/var/lib/docker/volumes/<project>_data/_data/...`).
+Volume sub paths need Docker Engine 26 or later (the task networks already need 28). Keep in mind:
+
+- **Remove the old task containers once** when you first adopt these mounts, and again whenever you
+  change the Compose project name (directory name, `-p` or `COMPOSE_PROJECT_NAME`). Existing
+  containers keep their old mounts. Stop the stack, remove them, start it again:
+
+  ```bash
+  docker compose -f docker-compose.yml -f docker-compose.desktop.yml down
+  docker rm -f $(docker ps -aq --filter label=artex.managed_by=artex-runner)
+  docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d
+  ```
+
+- **A new project name also means new, empty volumes**, keys included.
+- **Run one ARTEX stack per Docker engine.** Task containers have engine-wide names, so two stacks
+  could adopt each other's workers and data.
+- **Always pass the same `-f` pair**, also after an update: `update.sh` does not add this overlay, so
+  run the `up -d` above yourself afterwards.
+- **`down -v` deletes the volumes**: database, task files and keys.
+- `ARTEX_TASK_EXTRA_HOSTS` is not set by this overlay. Task containers get no `host.docker.internal`
+  entry unless you add it in `.env` (source builds only: `docker-compose.ghcr.yml` does not forward
+  it); scope and approval rules still apply.
 
 For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over
@@ -794,24 +917,56 @@ main agent and chat agents receive a code-owned prompt block with the profile's 
 exact rate/delay flags for the installed scanners. It tells them to test one host at a time, back
 off on 429/503 and never raise the rate to meet a deadline.
 
+**Outside the budget**: `/btw` side questions and the reporter (when a chat was started by one
+task's trigger) are shown apart in that task's token card and never count against its budget or
+stop on it.
+
+**Wrap-up tools**: when a run is wrapping up, tools outside a short list are refused, not only
+hidden. A worker keeps the write-back tools and the local reads they cite. The final planner round
+(budget or task timeout) may only judge goals, record findings and read the graph, in at most 4
+turns; an ordinary planner round that runs out of turns may still `add_intent` and `TodoWrite`.
+
 **Run budgets (off by default)**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a
 task's total spend (planner rounds and workers); `ARTEX_INTENT_BUDGET_TOKENS` /
-`ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Unset or `0` means unlimited. A worker is not
+`ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Unset or `0` means unlimited. Any other value must
+be a whole number without separators (`3000000`, not `3.000.000`, `3_000_000` or `3M`): ARTEX
+refuses to start on a value it cannot read, so an installation with such a value starts again only
+once it is corrected. A worker is not
 started when the remaining task budget cannot cover its estimated cost (the average of finished
-workers, else 50,000 tokens and 10 turns). Near the wrap-up reserve (the larger of 5% and 20,000
-tokens, and 2 turns) the task enters a forced wrap-up: the planner writes a summary and final goal
-judgment, and workers may only write back. The task then ends `done` if its goals are met, else
+workers, else 50,000 tokens and 10 turns). The wrap-up margin is the larger of 5% and 20,000
+tokens (and of 5% and 2 turns). A call is counted only when it returns, so while agents run, workers
+and normal planner rounds stop earlier: at the margin plus two of the largest calls seen for each
+running agent (a turn-capped task counts a call as one turn), at most 25% of the budget and never
+below the margin. A new worker must fit in that reserve too. The margin alone still sets the
+wrap-up round's quota and the hard ceiling (budget plus margin). Near the reserve the task enters a
+forced wrap-up: the planner writes a summary and final goal judgment, and workers may only write
+back. The task then ends `done` if its goals are met, else
 `timeout`. A normal planner round is only started when the remaining budget covers the planner
 estimate and the next worker's; once spend exceeds the task budget plus the reserve, the final
-planner round is skipped and the task settles without a final goal judgment (`timeout`).
+planner round is skipped and the task settles without a final goal judgment (`timeout`). If a
+recorded finding with verified proof could close an open goal, the activity says so: raise the
+budget and restart the task. No worker call is sent past that ceiling either: calls already in
+flight are the only overshoot. A worker whose model ignores the wrap-up is cut before the ceiling,
+after 3 turns in a row of refused tools, or 3 calls more than its wrap-up turns in all; its intent
+ends `exhausted`, is not rerun by itself, and loses what it had not written back. With no goal
+open the task then ends `timeout`, not `done`, until that intent is re-run from the overview. An operator message to a worker is refused past the
+ceiling. A task whose goals are all closed but whose queued intent the budget
+cannot run also ends `timeout`, without a planner round.
 Practical floor: below 50,000 tokens no worker starts; 50,000-70,000 typically gives one
 worker then wrap-up; pick well above 70,000 for real exploration. Planner, worker, judge, and
 compactor rows in `llm_usage` are counted back into the cap when a ledger is created, including
 after a restart and after a revived run drops its ledger. A restored task already inside the
-wrap-up reserve does not get another worker: only that reserve remains, and the run wraps up.
+wrap-up margin does not get another worker: only that reserve remains, and the run wraps up.
 Automatic revival from agent tools (`set_goals`, `add_intent`) refuses timed-out, settling and
 budget-exhausted tasks; an operator resume from the console or the chat still works while no run
 budget is exhausted.
+
+**Planner quiet mode and findings**: with quiet mode on, events that arrive while workers are busy
+and the goals are unchanged do not start a planner round. A finding does when a goal is open and
+its bound traffic verifies it (the check `prove_goal` runs): at most one such round every 5
+minutes (findings arriving in between are held, not lost) and 3 in a row without a goal closing.
+An OOB callback always starts a round. Traffic bound after the finding was reported does not wake
+the planner by itself.
 Chat, goal decomposition, and side questions are stored on the same task and are not counted.
 The per-worker average is not restored (usage rows have no run boundary), so the estimate starts
 from the defaults until a worker finishes in this process.
@@ -1142,7 +1297,8 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 - Backend: `go run ./cmd/artex` (without `-tags embedui`, the frontend is not embedded)
 - Frontend: `cd web && npm run dev` (`/api` is reverse-proxied to the backend, with hot reload)
-- Tests: `go test ./...`
+- Tests: `go test ./...`. Tests take their database only from `ARTEX_PG_DSN` (never from `ARTEX_PG_HOST` or `config.json`) and delete data in it: point it at a dedicated PostgreSQL server. Without it the database tests skip
+- Build and test in throwaway Docker containers, with no local Go, Node or PostgreSQL: `powershell -ExecutionPolicy Bypass -File scripts\test-docker.ps1 all` (Windows) or `bash scripts/test-docker.sh all`; the header of `test-docker.ps1` lists the commands
 - Reproduce the fast CI checks locally: `./scripts/verify.sh` (add `--full` for `-race` and the static web build; add `--security` for `govulncheck`)
 - Security scan: install `govulncheck` and run `./scripts/verify.sh --security` (CI runs this on every push and pull request)
 - Mock preview (no backend): `cd web && NEXT_PUBLIC_MOCK=1 npm run dev`

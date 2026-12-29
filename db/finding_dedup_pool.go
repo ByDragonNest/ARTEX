@@ -1,7 +1,10 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -22,7 +25,9 @@ const prefixedNodeCols = `n.id, n.kind, n.payload, n.priority, n.state, ` +
 // offered them. Assets are the join that catches them.
 //
 // Returned nodes carry Inherited=true and SourceTaskID so callers can mark them as
-// belonging to another task (read-only for extension).
+// belonging to another task (read-only for extension). Only tasks that
+// excludeTask sees (VisibleTaskIDs) are searched: a finding of another customer
+// is never shown to the agent, and the new one gets registered.
 func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask int64, limit int) ([]*Node, error) {
 	if len(assetIDs) == 0 {
 		return nil, nil
@@ -36,8 +41,12 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 	}
 	// One containment per asset, OR-joined: asset_ids is a jsonb array and the GIN
 	// index (jsonb_path_ops) serves @>, not a list-membership operator.
+	visible, err := s.db.VisibleTaskIDs(context.Background(), excludeTask)
+	if err != nil {
+		return nil, err
+	}
 	ors := make([]string, 0, len(assetIDs))
-	args := []any{excludeTask}
+	args := []any{excludeTask, visible}
 	for _, id := range assetIDs {
 		args = append(args, "["+itoa(id)+"]")
 		ors = append(ors, "f.asset_ids @> $"+itoa(int64(len(args)))+"::jsonb")
@@ -46,7 +55,7 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 	q := `SELECT ` + prefixedNodeCols + `, f.id, f.task_id
 	      FROM findings f
 	      JOIN exploration_nodes n ON n.id = f.node_id
-	      WHERE f.task_id <> $1 AND (` + strings.Join(ors, " OR ") + `)
+	      WHERE f.task_id <> $1 AND f.task_id = ANY($2::bigint[]) AND (` + strings.Join(ors, " OR ") + `)
 	      ORDER BY f.id DESC LIMIT $` + itoa(int64(len(args)))
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -69,6 +78,20 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 		out = append(out, &n)
 	}
 	return out, rows.Err()
+}
+
+// DropUnseenFindings removes from a duplicate-check pool the inherited findings
+// of tasks that taskID does not see. When that cannot be decided, every
+// inherited finding is dropped.
+func (s *ExplorationStore) DropUnseenFindings(taskID int64, nodes []*Node) []*Node {
+	visible, err := s.db.VisibleTaskIDs(context.Background(), taskID)
+	if err != nil {
+		slog.Warn("[dedup] task visibility unreadable; findings of other tasks are left out", "task", taskID, "err", err)
+		visible = nil
+	}
+	return slices.DeleteFunc(nodes, func(n *Node) bool {
+		return n != nil && n.Inherited && !slices.Contains(visible, n.SourceTaskID)
+	})
 }
 
 // FindingDedupMeta carries the finding metadata needed by deterministic

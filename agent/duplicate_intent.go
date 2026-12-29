@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -77,6 +81,64 @@ func sharesAny(a, b []int64) bool {
 	return false
 }
 
+var (
+	portWordRe  = regexp.MustCompile(`(?i)\bports?\b\s*[:=#]?\s*(\d+(?:\s*(?:,|/|&|-|\band\b)\s*\d+)*)`)
+	portProtoRe = regexp.MustCompile(`(?i)(?:^|[^\w.])(\d+)/(?:tcp|udp)\b`)
+	portColonRe = regexp.MustCompile(`:(\d+)`)
+	digitsRe    = regexp.MustCompile(`\d+`)
+	// Before a colon, these make the number a time or a version, not a port.
+	notAHostRe = regexp.MustCompile(`(?i)^(?:v?\d+(?:\.\d+)*|.*\dt\d\d)$`)
+	ipv4Re     = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`)
+)
+
+// explicitPorts returns the ports a direction names: "host:8080", ":8080",
+// "port 8080", "8080/tcp". Times, versions and IPv6 groups are not ports.
+func explicitPorts(s string) map[int]bool {
+	ports := map[int]bool{}
+	add := func(digits string) {
+		if n, err := strconv.Atoi(digits); err == nil && n > 0 && n <= 65535 {
+			ports[n] = true
+		}
+	}
+	for _, m := range portWordRe.FindAllStringSubmatch(s, -1) {
+		for _, d := range digitsRe.FindAllString(m[1], -1) {
+			add(d)
+		}
+	}
+	for _, m := range portProtoRe.FindAllStringSubmatch(s, -1) {
+		add(m[1])
+	}
+	for _, m := range portColonRe.FindAllStringSubmatchIndex(s, -1) {
+		if rest := s[m[1]:]; rest != "" && (isHostByte(rest[0]) && rest[0] != '.' && rest[0] != '-' || rest[0] == ':' ||
+			len(rest) > 1 && rest[0] == '.' && rest[1] >= '0' && rest[1] <= '9') {
+			continue // "12:30:00", "2001:db8", "8080.5"
+		}
+		start := m[0]
+		for start > 0 && (isHostByte(s[start-1]) || strings.IndexByte("[]:", s[start-1]) >= 0) {
+			start--
+		}
+		host := s[start:m[0]]
+		bracketed := strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]")
+		if host != "" && !bracketed && !ipv4Re.MatchString(host) &&
+			(strings.ContainsAny(host, ":[]") || notAHostRe.MatchString(host)) {
+			continue
+		}
+		add(s[m[2]:m[3]])
+	}
+	return ports
+}
+
+func isHostByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_'
+}
+
+// differentPorts reports whether both directions name ports and not the same
+// ones: the fingerprint collapses digits, so they would otherwise look alike.
+func differentPorts(a, b string) bool {
+	pa, pb := explicitPorts(a), explicitPorts(b)
+	return len(pa) > 0 && len(pb) > 0 && !maps.Equal(pa, pb)
+}
+
 // findDuplicateIntent returns the in-flight intent duplicating a new
 // direction, or nil. A duplicate is an in-flight intent whose normalized
 // summary fingerprint matches the new one AND which shares the target
@@ -97,7 +159,7 @@ func findDuplicateIntent(summary string, assets, parents []int64, existing []*db
 			continue
 		}
 		other := intentPayloadSummary(n)
-		if other == "" || normalizeDirection(other) != fp {
+		if other == "" || normalizeDirection(other) != fp || differentPorts(summary, other) {
 			continue
 		}
 		otherAssets := intentPayloadAssets(n)

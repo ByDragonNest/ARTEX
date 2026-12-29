@@ -32,6 +32,43 @@ func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
 	return value, true, nil
 }
 
+// GetSettings reads several settings with one statement, so the values are the
+// ones stored together: a concurrent SetSettingsAtomic is seen whole or not at
+// all. A key never written is absent from the map. Any failure returns an error
+// and no values.
+func (d *DB) GetSettings(keys ...string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	marks := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		marks[i], args[i] = "$"+strconv.Itoa(i+1), key
+	}
+	rows, err := d.Query(`SELECT key, value FROM settings WHERE key IN (`+strings.Join(marks, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		if c, secret := secretSetting(key); secret {
+			if value, err = openSecret(c, value); err != nil {
+				return nil, err
+			}
+		}
+		out[key] = value
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // sealSetting encrypts the value of a secret setting; other values pass as is.
 func sealSetting(key, value string) (string, error) {
 	if c, secret := secretSetting(key); secret {

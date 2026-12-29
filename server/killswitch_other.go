@@ -4,4 +4,4 @@ package server
 
 func enableLocalKillSubreaper() {}
 
-func KillLocalTaskProcesses(_ string, _ ExecPrivilege) error { return nil }
+func KillLocalTaskProcesses(_ string, _ ExecPrivilege) error { return errLocalStopUnsupported }

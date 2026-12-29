@@ -100,11 +100,28 @@ func WithAdvisor(ctx context.Context, a Advisor) context.Context {
 	return context.WithValue(ctx, advisorKey{}, a)
 }
 
-func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	intercept.TouchStatefulHeartbeat(ctx)
+func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) (res hook.Result) {
 	cmd := toolAuditCommand(ev)
+	intercept.TouchStatefulHeartbeat(ctx)
 	var decided bool
-	res := g.applyIntercept(ctx, ev, cmd, &decided)
+	// What an approval card showed counts only for a call that passes every
+	// check below: one still waiting, refused or blocked approves nothing.
+	var carded []intercept.Decision
+	defer func() {
+		if res.Decision != "block" {
+			for _, dec := range carded {
+				g.interceptor.GrantApproval(dec)
+			}
+		}
+	}()
+	// A panic in any check below blocks the call.
+	defer func() {
+		if v := recover(); v != nil {
+			intercept.LogRecoveredPanic("pre-tool hook", ev.ToolName, v)
+			res = g.block(ev.ToolName, systemBlockMessage("a platform safety check failed, the call was not executed"), cmd)
+		}
+	}()
+	res = g.applyIntercept(ctx, ev, cmd, &decided, &carded)
 	if res.Decision != "block" {
 		var err error
 		if ev.ToolName == "RawHTTP" || ev.ToolName == "RaceHTTP" {
@@ -201,12 +218,16 @@ func (g *Guard) gateScope(ctx context.Context) (intercept.TargetScope, bool) {
 //
 // decided is set when the call that passes was decided by a rule, the judge or
 // a person (an allow, an answered ask, an approved target request).
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, decided *bool) hook.Result {
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, decided *bool, carded *[]intercept.Decision) hook.Result {
 	if g.targetOnly && g.interceptor != nil {
 		// The planner and the main agent run Bash too (#124, F11): the built-in
 		// deny rules apply to them, before the target gate. User rules and the
 		// judge stay with the full guard.
-		if dec, ok := g.interceptor.MatchBuiltin(ev.ToolName, ev.Input); ok {
+		dec, ok := g.interceptor.MatchBuiltin(ev.ToolName, ev.Input)
+		if inner, input, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input); wrapped && !ok {
+			dec, ok = g.interceptor.MatchBuiltin(inner, input)
+		}
+		if ok {
 			ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
 			return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
@@ -229,7 +250,24 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	innerPersist := g.interceptor != nil && wrapped && intercept.IsPersistenceTool(innerTool)
 	findingStatus := g.interceptor != nil && intercept.IsFindingStatusTool(ev.ToolName)
 	innerFindingStatus := g.interceptor != nil && wrapped && intercept.IsFindingStatusTool(innerTool)
-	if !rules && !innerRules && !gated && !persist && !innerPersist && !findingStatus && !innerFindingStatus {
+	// Creating a scan on an external platform: the same non-bypassable approval.
+	external := g.interceptor != nil && intercept.IsExternalScanTool(ev.ToolName)
+	innerExternal := g.interceptor != nil && wrapped && intercept.IsExternalScanTool(innerTool)
+	// Deleting assets of the shared library: the same non-bypassable approval.
+	deletion := g.interceptor != nil && intercept.IsAssetDeletionTool(ev.ToolName)
+	innerDeletion := g.interceptor != nil && wrapped && intercept.IsAssetDeletionTool(innerTool)
+	// A second request written in the body of a raw HTTP call is decided whatever
+	// the enabled-tools list, the gate and the guard's kind.
+	wireTool, wireInput := ev.ToolName, []byte(ev.Input)
+	if wrapped {
+		wireTool, wireInput = innerTool, innerInput
+	}
+	var embedded intercept.Decision
+	var hasEmbedded bool
+	if g.interceptor != nil {
+		embedded, hasEmbedded = g.interceptor.MatchEmbeddedRequests(ctx, wireTool, wireInput, gated)
+	}
+	if !rules && !innerRules && !gated && !persist && !innerPersist && !findingStatus && !innerFindingStatus && !external && !innerExternal && !deletion && !innerDeletion && !hasEmbedded {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
@@ -239,10 +277,22 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	var d ruleDecision
 	if innerPersist {
 		dec, ok := g.interceptor.MatchPersistence(innerTool, innerInput)
+		*carded = append(*carded, dec)
 		d.consider(dec, innerTool, innerInput, ok)
 	}
 	if innerFindingStatus {
 		dec, ok := g.interceptor.MatchFindingStatusApproval(innerTool, innerInput)
+		*carded = append(*carded, dec)
+		d.consider(dec, innerTool, innerInput, ok)
+	}
+	if innerExternal {
+		dec, ok := g.interceptor.MatchExternalScan(innerTool, innerInput)
+		*carded = append(*carded, dec)
+		d.consider(dec, innerTool, innerInput, ok)
+	}
+	if innerDeletion {
+		dec, ok := g.interceptor.MatchAssetDeletion(innerTool, innerInput)
+		*carded = append(*carded, dec)
 		d.consider(dec, innerTool, innerInput, ok)
 	}
 	if innerRules {
@@ -251,10 +301,22 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 	}
 	if persist {
 		dec, ok := g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
+		*carded = append(*carded, dec)
 		d.consider(dec, ev.ToolName, ev.Input, ok)
 	}
 	if findingStatus {
 		dec, ok := g.interceptor.MatchFindingStatusApproval(ev.ToolName, ev.Input)
+		*carded = append(*carded, dec)
+		d.consider(dec, ev.ToolName, ev.Input, ok)
+	}
+	if external {
+		dec, ok := g.interceptor.MatchExternalScan(ev.ToolName, ev.Input)
+		*carded = append(*carded, dec)
+		d.consider(dec, ev.ToolName, ev.Input, ok)
+	}
+	if deletion {
+		dec, ok := g.interceptor.MatchAssetDeletion(ev.ToolName, ev.Input)
+		*carded = append(*carded, dec)
 		d.consider(dec, ev.ToolName, ev.Input, ok)
 	}
 	if rules {
@@ -265,6 +327,15 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, d
 			// or unwired, keep current behavior and allow.
 			dec, _ := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
 			d.consider(dec, ev.ToolName, ev.Input, true)
+		}
+	}
+	if hasEmbedded {
+		// After the judge, so that a confirmation never silences it. When another
+		// decision stands as the ask, its card still has to name the hosts.
+		stands := d.ok && actionRank(d.dec.Action) >= actionRank(embedded.Action)
+		d.consider(embedded, wireTool, wireInput, true)
+		if stands && d.dec.Action == "ask" && embedded.Action == "ask" {
+			d.dec.Message += "\n" + embedded.Message
 		}
 	}
 	dec := d.dec
@@ -338,18 +409,29 @@ type ruleDecision struct {
 
 // consider keeps the stricter decision; on a tie the first one stands. An ask
 // only an operator decides (HumanOnly) stays one whichever ask stands, so a
-// plain ask on the same call never hands it to Turbo.
+// plain ask on the same call never hands it to Turbo. A human-only ask that
+// times out to deny (a deny rule's, see Match) keeps that policy too, so the
+// timeout of the other ask cannot run the call.
 func (d *ruleDecision) consider(dec intercept.Decision, tool string, input []byte, ok bool) {
 	if !ok {
 		return
 	}
 	humanOnly := dec.Action == "ask" && dec.HumanOnly || d.ok && d.dec.Action == "ask" && d.dec.HumanOnly
+	timeoutDeny := refusesOnTimeout(dec) || d.ok && refusesOnTimeout(d.dec)
 	if !d.ok || actionRank(dec.Action) > actionRank(d.dec.Action) {
 		d.dec, d.tool, d.input, d.ok = dec, tool, input, true
 	}
 	if d.dec.Action == "ask" && humanOnly {
 		d.dec.HumanOnly = true
 	}
+	if d.dec.Action == "ask" && timeoutDeny {
+		d.dec.TimeoutAction = "deny"
+	}
+}
+
+// refusesOnTimeout reports a human-only ask whose timeout refuses the call.
+func refusesOnTimeout(d intercept.Decision) bool {
+	return d.Action == "ask" && d.HumanOnly && d.TimeoutAction == "deny"
 }
 
 // requestTargets asks for the approval of the targets no pin covers, waits for

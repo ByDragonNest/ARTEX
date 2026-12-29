@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -134,7 +133,13 @@ func sweepLoopThreshold() int {
 // GateTrafficLookup optionally queries the proxy capture store for exact
 // HTTP status, response length, and body sha256 hash when capture is on.
 type GateTrafficLookup interface {
-	LatestProbeResponse(host, path string, sinceTS int64) (status int, length int64, bodyHash string, ok bool, err error)
+	// ProbeMark is the position of the store before a command runs.
+	ProbeMark() (int64, error)
+	// ProbeResponse is the one response given to the requests of taskID for
+	// rawURL (host, path and query) recorded after mark, with one fingerprint per
+	// request: equal requests share it. inputs is nil unless there are exactly
+	// that many requests, all answered alike, so an answer is never guessed.
+	ProbeResponse(taskID int64, rawURL string, requests int, mark int64) (status int, length int64, bodyHash string, inputs []string, err error)
 }
 
 // GateConstantRecord summarizes a detected constant-response gate on (Host, Path).
@@ -151,7 +156,10 @@ type GateConstantRecord struct {
 // GateConstantHooks links the session probe detector with the traffic store
 // and blackboard exploration store.
 type GateConstantHooks struct {
+	// Traffic is nil while capture is off: responses are then read from the
+	// tool output. TaskID is the task whose exchanges it may match.
 	Traffic            GateTrafficLookup
+	TaskID             int64
 	RecordGateConstant func(GateConstantRecord) (int64, error)
 	// DisableSweepAbort keeps constant-gate facts/shadow warnings active while
 	// preventing autonomous (Turbo) workers from being aborted mid-probing on
@@ -200,6 +208,7 @@ func isGateConstantNode(n *db.Node) (gateConstantPayload, bool) {
 type probeTarget struct {
 	host        string
 	path        string
+	url         string // full URL, query included
 	inputSig    string
 	hasWriteOut bool
 }
@@ -207,9 +216,10 @@ type probeTarget struct {
 type pendingGateProbe struct {
 	host        string
 	path        string
+	url         string
 	inputSig    string
 	hasWriteOut bool
-	startTS     int64
+	mark        int64 // capture store position before the command; -1 unknown
 }
 
 type routeGateState struct {
@@ -217,8 +227,12 @@ type routeGateState struct {
 	length         int64
 	bodyHash       string
 	streak         int
-	distinctInputs map[string]bool
-	inputsTried    []string
+	distinctInputs map[string]bool // by command text
+	// distinctRequests is by what was sent, when capture is on. A command can
+	// change without changing its request and the other way round (a rotated
+	// cookie), so only the smaller of the two counts.
+	distinctRequests map[string]bool
+	inputsTried      []string
 }
 
 type gateConstantDetector struct {
@@ -299,6 +313,17 @@ func parseConcreteURL(raw string) (host, path string, ok bool) {
 	return host, path, true
 }
 
+// quotedProbeURL returns cmd[start:end] extended to the closing quote when the
+// URL is quoted: probeURLRe stops at "&", which only ends an unquoted word.
+func quotedProbeURL(cmd string, start, end int) string {
+	if start > 0 && (cmd[start-1] == '"' || cmd[start-1] == '\'') {
+		if n := strings.IndexByte(cmd[start:], cmd[start-1]); n >= 0 && !strings.ContainsAny(cmd[start:start+n], " \t\r\n") {
+			return cmd[start : start+n]
+		}
+	}
+	return cmd[start:end]
+}
+
 func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 	normInput := strings.Join(strings.Fields(strings.TrimSpace(inputJSON)), " ")
 	var m map[string]any
@@ -308,7 +333,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 	case "WebFetch":
 		if u, _ := m["url"].(string); u != "" {
 			if host, path, ok := parseConcreteURL(u); ok {
-				return []probeTarget{{host: host, path: path, inputSig: normInput}}
+				return []probeTarget{{host: host, path: path, url: u, inputSig: normInput}}
 			}
 		}
 		return nil
@@ -330,13 +355,18 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 			}
 		}
 
-		rawURLs := probeURLRe.FindAllString(cmd, 32)
+		var rawURLs, fullURLs []string
+		for _, loc := range probeURLRe.FindAllStringIndex(cmd, 32) {
+			rawURLs = append(rawURLs, cmd[loc[0]:loc[1]])
+			fullURLs = append(fullURLs, quotedProbeURL(cmd, loc[0], loc[1]))
+		}
 		if len(rawURLs) == 0 {
 			return nil
 		}
 
 		var targets []probeTarget
-		for _, raw := range rawURLs {
+		for i, raw := range rawURLs {
+			full := fullURLs[i]
 			refs := shellVarRefRe.FindAllStringSubmatch(raw, 4)
 			var expandedVar string
 			for _, ref := range refs {
@@ -352,6 +382,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 						targets = append(targets, probeTarget{
 							host:        host,
 							path:        path,
+							url:         substituteShellVar(full, expandedVar, val),
 							inputSig:    fmt.Sprintf("%s => %s", normCmd, expURL),
 							hasWriteOut: hasWO,
 						})
@@ -380,6 +411,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 					targets = append(targets, probeTarget{
 						host:        host,
 						path:        path,
+						url:         substituteShellVar(full, bodyVar, val),
 						inputSig:    fmt.Sprintf("%s [%s=%s]", normCmd, bodyVar, val),
 						hasWriteOut: hasWO,
 					})
@@ -394,6 +426,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 			targets = append(targets, probeTarget{
 				host:        host,
 				path:        path,
+				url:         full,
 				inputSig:    sig,
 				hasWriteOut: hasWO,
 			})
@@ -402,7 +435,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 	default:
 		if u, _ := m["url"].(string); u != "" {
 			if host, path, ok := parseConcreteURL(u); ok {
-				return []probeTarget{{host: host, path: path, inputSig: normInput}}
+				return []probeTarget{{host: host, path: path, url: u, inputSig: normInput}}
 			}
 		}
 		var targets []probeTarget
@@ -412,7 +445,7 @@ func extractProbeTargets(toolName, inputJSON string) []probeTarget {
 				if len(targets) > 0 || strings.Count(inputJSON, "http") > 1 {
 					sig = fmt.Sprintf("%s => %s", normInput, raw)
 				}
-				targets = append(targets, probeTarget{host: host, path: path, inputSig: sig})
+				targets = append(targets, probeTarget{host: host, path: path, url: raw, inputSig: sig})
 			}
 		}
 		return targets
@@ -563,15 +596,21 @@ func (d *gateConstantDetector) onToolUse(toolUseID, toolName, inputJSON string) 
 	if len(targets) == 0 {
 		return
 	}
-	now := time.Now().Unix()
+	mark := int64(-1)
+	if d.hooks.Traffic != nil {
+		if m, err := d.hooks.Traffic.ProbeMark(); err == nil {
+			mark = m
+		}
+	}
 	batch := make([]pendingGateProbe, 0, len(targets))
 	for _, tgt := range targets {
 		batch = append(batch, pendingGateProbe{
 			host:        tgt.host,
 			path:        tgt.path,
+			url:         tgt.url,
 			inputSig:    tgt.inputSig,
 			hasWriteOut: tgt.hasWriteOut,
-			startTS:     now,
+			mark:        mark,
 		})
 	}
 	d.pending[toolUseID] = batch
@@ -623,22 +662,45 @@ func splitOutputPerProbe(output string, probes []pendingGateProbe) []string {
 	return nil
 }
 
-func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputChunk string, hasChunk, isError bool) (recorded *GateConstantRecord, sweepDetected bool) {
+// storedAnswer is what the capture store holds for one URL of a command.
+type storedAnswer struct {
+	status   int
+	length   int64
+	bodyHash string
+	inputs   []string // fingerprints of the requests not yet observed
+}
+
+func (d *gateConstantDetector) storedAnswer(p pendingGateProbe, requests int) *storedAnswer {
+	a := &storedAnswer{}
+	if p.mark >= 0 {
+		var err error
+		a.status, a.length, a.bodyHash, a.inputs, err = d.hooks.Traffic.ProbeResponse(d.hooks.TaskID, p.url, requests, p.mark)
+		if err != nil {
+			a.inputs = nil
+		}
+	}
+	return a
+}
+
+// observeProbeResponse reads the answer of one probe: from stored when capture is
+// on, from the probe's part of the tool output when stored is nil. The output is
+// not trusted with capture on: a bare status code reads alike whatever the body
+// was, and only the store tells whether two requests differed.
+func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputChunk string, hasChunk bool, stored *storedAnswer, isError bool) (recorded *GateConstantRecord, sweepDetected bool) {
 	var status int
 	var length int64
 	var bodyHash string
-	var gotResp bool
+	request := p.inputSig // the request fingerprint when capture is on
 
-	if d.hooks.Traffic != nil {
-		if st, ln, bh, found, err := d.hooks.Traffic.LatestProbeResponse(p.host, p.path, p.startTS); err == nil && found {
-			if isTransientStatusOrError(st) {
-				d.resetRoute(p.host, p.path)
-				return nil, false
-			}
-			status, length, bodyHash, gotResp = st, ln, bh, true
+	if stored != nil {
+		// An unknown answer may differ from the others: it ends the streak.
+		if len(stored.inputs) == 0 || isTransientStatusOrError(stored.status) {
+			d.resetRoute(p.host, p.path)
+			return nil, false
 		}
-	}
-	if !gotResp {
+		status, length, bodyHash = stored.status, stored.length, stored.bodyHash
+		request, stored.inputs = stored.inputs[0], stored.inputs[1:]
+	} else {
 		if !hasChunk {
 			return nil, false
 		}
@@ -654,12 +716,13 @@ func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputCh
 	st := d.routes[routeKey]
 	if st == nil || status != st.status || length != st.length || bodyHash != st.bodyHash {
 		d.routes[routeKey] = &routeGateState{
-			status:         status,
-			length:         length,
-			bodyHash:       bodyHash,
-			streak:         1,
-			distinctInputs: map[string]bool{p.inputSig: true},
-			inputsTried:    []string{truncOutput(p.inputSig, 160)},
+			status:           status,
+			length:           length,
+			bodyHash:         bodyHash,
+			streak:           1,
+			distinctInputs:   map[string]bool{p.inputSig: true},
+			distinctRequests: map[string]bool{request: true},
+			inputsTried:      []string{truncOutput(p.inputSig, 160)},
 		}
 		return nil, false
 	}
@@ -670,9 +733,10 @@ func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputCh
 			st.inputsTried = append(st.inputsTried, truncOutput(p.inputSig, 160))
 		}
 	}
+	st.distinctRequests[request] = true
 	st.streak++
 
-	distinct := len(st.distinctInputs)
+	distinct := min(len(st.distinctInputs), len(st.distinctRequests))
 	if distinct >= d.thresh && st.streak >= d.thresh {
 		sigKey := fmt.Sprintf("%s\x00%s\x00%d\x00%s", p.host, p.path, status, bodyHash)
 		if !d.recordedKeys[sigKey] {
@@ -705,6 +769,11 @@ func (d *gateConstantDetector) onToolResultMulti(toolUseID, output string, isErr
 		return nil, false
 	}
 	chunks := splitOutputPerProbe(output, probes)
+	urlCount := map[string]int{}
+	for _, p := range probes {
+		urlCount[p.url]++
+	}
+	answers := map[string]*storedAnswer{}
 	for i, p := range probes {
 		var chunk string
 		var hasChunk bool
@@ -712,7 +781,14 @@ func (d *gateConstantDetector) onToolResultMulti(toolUseID, output string, isErr
 			chunk = chunks[i]
 			hasChunk = true
 		}
-		rec, sweep := d.observeProbeResponse(p, chunk, hasChunk, isError)
+		var stored *storedAnswer
+		if d.hooks.Traffic != nil {
+			if stored = answers[p.url]; stored == nil {
+				stored = d.storedAnswer(p, urlCount[p.url])
+				answers[p.url] = stored
+			}
+		}
+		rec, sweep := d.observeProbeResponse(p, chunk, hasChunk, stored, isError)
 		if rec != nil {
 			recorded = append(recorded, *rec)
 		}
@@ -822,6 +898,11 @@ func routeMatchesText(text, host, path string) bool {
 	if path == "" || !strings.Contains(lower, path) {
 		return false
 	}
+	// Every URL and most prose contain "/": a gate on the root matches only text
+	// that names the root of its host.
+	if path == "/" {
+		return namesHostRoot(lower, host)
+	}
 	if host == "" {
 		return true
 	}
@@ -839,6 +920,17 @@ func routeMatchesText(text, host, path string) bool {
 		return false
 	}
 	return true
+}
+
+// namesHostRoot reports a URL in text whose host is host and whose path is "/".
+func namesHostRoot(text, host string) bool {
+	for _, raw := range probeURLRe.FindAllString(text, -1) {
+		u, err := url.Parse(strings.TrimRight(raw, ".,;:'\"`)"))
+		if err == nil && u.Path == "/" && strings.TrimSuffix(u.Hostname(), ".") == host {
+			return true
+		}
+	}
+	return false
 }
 
 func isExplicitlyReadOnlyGateIntent(summary string) bool {

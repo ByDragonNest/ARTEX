@@ -151,7 +151,8 @@ func (i *Interceptor) CheckTargets(ctx context.Context, scope TargetScope, toolN
 		return nil, TargetResult{}
 	}
 	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: declared.urls,
-		workerCommand: workerCommandTool(toolName, input)}
+		workerCommand: workerCommandTool(toolName, input),
+		panel:         toolName == "WebFetch" || toolName == "RawHTTP" || toolName == "RaceHTTP"}
 	return c.run(declared.targets)
 }
 
@@ -173,6 +174,9 @@ type targetCheck struct {
 	// no proxy chooses its address, so no cover is name-only and the
 	// connection goes only to the addresses the run compared.
 	direct bool
+	// panel is set for traffic a panel tool sends: a banned address is refused
+	// before any exemption, grant, pin or request.
+	panel bool
 	// workerCommand marks a check of a command the sandbox worker runs when the
 	// task is sandboxed (Bash, shell_open, shell_send, and rendered command and
 	// script handlers): only those may name the task's own egress proxy without
@@ -276,6 +280,16 @@ func (t *checkedTarget) audit(outcome string) db.InterceptTarget {
 		Resolver: t.resolver, ResolvedAt: t.resolvedAt, Outcome: outcome, ExemptVoid: t.exemptVoid}
 }
 
+func bannedTarget(ct *checkedTarget) bool {
+	if ct.Kind == TargetCIDR {
+		return false
+	}
+	return bannedName(ct.Host) || slices.ContainsFunc(ct.ips, func(s string) bool {
+		ip, err := netip.ParseAddr(s)
+		return err == nil && PanelBanned(ip)
+	})
+}
+
 func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	i := c.i
 	var err error
@@ -356,6 +370,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	var uses []func()
 	decide := func(n int, ct *checkedTarget) TargetResult {
 		key := db.TargetKey(ct.Host, ct.Port)
+		if c.panel && bannedTarget(ct) {
+			_, res := c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s: %s", ct.Target, bannedReason))
+			return res
+		}
 		if ex.derived[key] {
 			ct.cover = coverDerived
 			uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })

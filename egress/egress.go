@@ -14,12 +14,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -228,7 +230,7 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if err = sleep(ctx, g.reserve(h)+g.jitter()); err == nil {
+	if err = sleep(ctx, g.reserve(h, 1)+g.jitter()); err == nil {
 		select {
 		case g.global <- struct{}{}:
 		case <-ctx.Done():
@@ -250,12 +252,86 @@ func (g *Governor) acquire(ctx context.Context, key string) (release func(), err
 	}, nil
 }
 
-// reserve takes a token from h and returns how long to wait for it.
-func (g *Governor) reserve(h *hostState) time.Duration {
+// Group waits for a burst of requests that has to leave together (RaceHTTP),
+// one URL per request. It paces the burst as a whole, never the requests inside
+// it: one slot of each host, taken in HostKey order so two bursts cannot block
+// each other, one token of a host's bucket per request to it (a burst larger
+// than the bucket waits longer), and a single global slot, taken last. release
+// frees them all and may be called twice. Off, it returns at once. Nothing is
+// coalesced, cached or retried.
+func (g *Governor) Group(ctx context.Context, urls []*url.URL) (release func(), err error) {
+	if g.off() {
+		return func() {}, nil
+	}
+	count := map[string]int{}
+	for _, u := range urls {
+		count[HostKey(u)]++
+	}
+	keys := slices.Sorted(maps.Keys(count))
+	held := make([]*hostState, 0, len(keys))
+	freeHosts := func() {
+		for _, h := range held {
+			<-h.slots
+		}
+	}
+	for _, key := range keys {
+		h := g.host(key)
+		select {
+		case h.slots <- struct{}{}:
+			held = append(held, h)
+		case <-ctx.Done():
+			freeHosts()
+			return nil, ctx.Err()
+		}
+	}
+	var wait time.Duration
+	for i, h := range held {
+		wait = max(wait, g.reserve(h, count[keys[i]]))
+	}
+	if err = sleep(ctx, wait+g.jitter()); err == nil {
+		select {
+		case g.global <- struct{}{}:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		g.mu.Lock()
+		for i, h := range held {
+			h.tokens += float64(count[keys[i]]) // nothing was sent
+		}
+		g.mu.Unlock()
+		freeHosts()
+		return nil, err
+	}
+	g.mu.Lock()
+	for i, h := range held {
+		n := count[keys[i]]
+		h.sent += n
+		h.inflight += n
+		h.peakInflight = max(h.peakInflight, h.inflight)
+	}
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			for i, h := range held {
+				h.inflight -= count[keys[i]]
+			}
+			g.mu.Unlock()
+			<-g.global
+			freeHosts()
+		})
+	}, nil
+}
+
+// reserve takes n tokens from h and returns how long to wait for them.
+func (g *Governor) reserve(h *hostState, n int) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS) - 1
+	h.tokens = min(float64(g.p.Burst), h.tokens+now.Sub(h.last).Seconds()*g.p.RPS) - float64(n)
 	h.last = now
 	return max(time.Duration(-h.tokens/g.p.RPS*float64(time.Second)), h.notBefore.Sub(now), 0)
 }

@@ -2,9 +2,12 @@
 
 import { PlusIcon, Trash2Icon } from "lucide-react";
 
+import { HostServicesWarning } from "@/components/host-services-warning";
+import { NetworkRuleNote } from "@/components/network-rule-note";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { useExactDomains } from "@/hooks/use-exact-domains";
 import { t } from "@/i18n";
 import type { AssetInterceptKind, AssetInterceptRuleInput } from "@/lib/types";
 
@@ -34,6 +37,7 @@ export function AssetInterceptRulesEditor({
   value: AssetInterceptRuleInput[];
   onChange: (v: AssetInterceptRuleInput[]) => void;
 }) {
+  const exactDomains = useExactDomains();
   function update(i: number, patch: Partial<AssetInterceptRuleInput>) {
     onChange(value.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   }
@@ -49,7 +53,7 @@ export function AssetInterceptRulesEditor({
         const ph = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === r.kind)?.placeholder ?? "";
         return (
           // biome-ignore lint/suspicious/noArrayIndexKey: rows have no stable id, controlling by index is fine
-          <div key={i} className="flex items-center gap-2">
+          <div key={i} className="flex flex-wrap items-center gap-2">
             <NativeSelect
               size="sm"
               className="w-[84px] shrink-0"
@@ -67,7 +71,9 @@ export function AssetInterceptRulesEditor({
             >
               {ASSET_INTERCEPT_KIND_OPTIONS.map((o) => (
                 <NativeSelectOption key={o.value} value={o.value}>
-                  {o.label}
+                  {o.value === "exact_domain" && r.action === "allow" && !exactDomains
+                    ? t("Domain (exact) and its subdomains")
+                    : o.label}
                 </NativeSelectOption>
               ))}
             </NativeSelect>
@@ -92,6 +98,8 @@ export function AssetInterceptRulesEditor({
             >
               <Trash2Icon className="size-4" />
             </Button>
+            <NetworkRuleNote action={r.action} kind={r.kind} />
+            {r.action === "allow" && <HostServicesWarning value={r.pattern} />}
           </div>
         );
       })}

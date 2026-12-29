@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestActivityOutboxKeepsDetail(t *testing.T) {
 	in := Activity{Worker: "worker", Kind: "tool_result", Summary: "done", Detail: "full body", IsError: true}
@@ -66,8 +69,22 @@ func TestFlushActivityOutboxDropsStuckRow(t *testing.T) {
 		SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	const missing = int64(9_000_000_000_001)
-	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM activity_outbox WHERE exploration_id=$1`, missing) })
+	// A row the database refuses for what it holds (a deleted task is dropped at
+	// once, see the concurrent tests).
+	missing, err := d.CreateExploration("outbox", "stuck")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DROP TRIGGER IF EXISTS artex_test_stuck ON activity; DROP FUNCTION IF EXISTS artex_test_stuck()`)
+		_, _ = d.Exec(`DELETE FROM activity_outbox WHERE exploration_id=$1`, missing)
+		_, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, missing)
+	})
+	if _, err := d.Exec(fmt.Sprintf(`CREATE OR REPLACE FUNCTION artex_test_stuck() RETURNS trigger AS $$
+BEGIN IF NEW.exploration_id = %d THEN RAISE EXCEPTION 'refused' USING ERRCODE='23514'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql;
+CREATE TRIGGER artex_test_stuck BEFORE INSERT ON activity FOR EACH ROW EXECUTE FUNCTION artex_test_stuck()`, missing)); err != nil {
+		t.Fatal(err)
+	}
 	es := d.Exploration(missing)
 	if err := es.EnqueueActivity(Activity{Worker: "worker", Kind: "text", Summary: "stuck"}, "no parent"); err != nil {
 		t.Fatal(err)

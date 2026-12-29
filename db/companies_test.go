@@ -420,7 +420,7 @@ func TestRecomputeAttribution(t *testing.T) {
 	}
 
 	// add scope and recompute
-	cs.AddScope(id, []string{"attr-test.com"}, "test", true)
+	addApproved(cs, id, []ScopeInput{{Value: "attr-test.com"}}, "test")
 	if err := cs.RecomputeAttribution(); err != nil {
 		t.Fatal(err)
 	}

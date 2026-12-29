@@ -102,13 +102,15 @@ func TestExplorationDirectSourceReadView(t *testing.T) {
 		t.Fatal(err)
 	}
 	source, err := d.CreateTaskWithOptions("direct source", "source goal", TaskCreateOptions{
-		SourceTaskIDs: []int64{grand.ID},
+		SourceTaskIDs:    []int64{grand.ID},
+		SourcesTrustedBy: "operator",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	current, err := d.CreateTaskWithOptions("current", "current goal", TaskCreateOptions{
-		SourceTaskIDs: []int64{source.ID},
+		SourceTaskIDs:    []int64{source.ID},
+		SourcesTrustedBy: "operator",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -324,11 +326,11 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := d.CreateTaskWithOptions("source assets", "source goal", TaskCreateOptions{SourceTaskIDs: []int64{grand.ID}})
+	source, err := d.CreateTaskWithOptions("source assets", "source goal", TaskCreateOptions{SourceTaskIDs: []int64{grand.ID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := d.CreateTaskWithOptions("current assets", "current goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}})
+	current, err := d.CreateTaskWithOptions("current assets", "current goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +450,7 @@ func TestListTaskScopeWithSourcesReportsApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := d.CreateTaskWithOptions("approval current", "goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}})
+	current, err := d.CreateTaskWithOptions("approval current", "goal", TaskCreateOptions{SourceTaskIDs: []int64{source.ID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,4 +31,11 @@ export const queryKeys = {
   skillUsage: (name: string, limit: number) => ["skillUsage", name, limit] as const,
   readSkillFile: (name: string, file: string) => ["readSkillFile", name, file] as const,
   taskJepa: (taskId: string) => ["taskJepa", taskId] as const,
+  taskNetworks: () => ["taskNetwork"] as const,
+  taskNetwork: (taskId: string) => ["taskNetwork", taskId] as const,
+  passthroughExceptions: (taskId: string) => ["passthroughExceptions", taskId] as const,
+  // "" lists the windows of all tasks.
+  passthroughWindows: (taskId: string) => ["passthroughWindows", taskId] as const,
+  tasks: () => ["tasks"] as const,
+  pendingApprovals: () => ["pendingApprovals"] as const,
 };

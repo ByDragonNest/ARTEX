@@ -573,6 +573,12 @@ func (d *DB) ListAgents() ([]*Agent, error) {
 	}, `SELECT `+agentCols+` FROM agents ORDER BY id`)
 }
 
+// AgentExists reports whether an agent is there.
+func (d *DB) AgentExists(key string) (exists bool, err error) {
+	err = d.QueryRow(`SELECT EXISTS(SELECT 1 FROM agents WHERE key=$1)`, key).Scan(&exists)
+	return exists, err
+}
+
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
 	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
 	if err == sql.ErrNoRows {

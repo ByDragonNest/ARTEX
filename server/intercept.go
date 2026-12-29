@@ -35,6 +35,12 @@ func (s *Server) chatGuard() *guard.Guard {
 // resolves the configured judge profile (0 → active/default), builds a provider,
 // runs a one-shot JSON classification with an explanation for every verdict.
 func (s *Server) wireInterceptReviewer() {
+	s.m.interceptor.SetApprovalNote(func(tool string, input []byte) (string, string) {
+		if intercept.IsAssetDeletionTool(tool) {
+			return s.assetDeletionNote(input)
+		}
+		return s.approvalNote(tool, input)
+	})
 	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
 		prov, profileID, err := s.judgeProvider(profileID)
 		if err != nil {
@@ -257,7 +263,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	for _, p := range pending {
 		out = append(out, pendingDTO(p))
 	}
-	writeJSON(w, 200, map[string]any{"pending": out})
+	writeJSON(w, 200, map[string]any{"pending": out, "stalled_triggers": s.stalledTriggers(pending)})
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
@@ -623,6 +629,11 @@ func (s *Server) revokeTargetPin(w http.ResponseWriter, r *http.Request, scope d
 		writeErr(w, 400, "bad pin id")
 		return
 	}
+	// Revoking again stops nothing. An unread state counts as active.
+	before, listErr := pg.ListTargetPins(scope)
+	wasActive := listErr != nil || slices.ContainsFunc(before, func(p *db.TargetPin) bool {
+		return p.ID == pid && p.Status == db.TargetPinActive
+	})
 	pin, err := pg.RevokeTargetPin(scope, pid)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -632,7 +643,13 @@ func (s *Server) revokeTargetPin(w http.ResponseWriter, r *http.Request, scope d
 		writeErr(w, 404, "pin not found")
 		return
 	}
-	writeJSON(w, 200, pin)
+	// A revocation stops what it can (D-27), and says what still lets the
+	// host pass.
+	var rev *revocation
+	if wasActive && pin.Status == db.TargetPinRevoked {
+		rev = s.stopRevokedAccess(s.approver(r), scope)
+	}
+	writeJSON(w, 200, withRevocation(revokedPin{pin, s.remainingAccess(scope, pin)}, rev))
 }
 
 // --- target-gate exemptions (hosts that need no target approval, global) ---
@@ -658,13 +675,19 @@ func (s *Server) targetGateGetExemptions(w http.ResponseWriter, r *http.Request)
 func (s *Server) targetGateSetExemptions(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Exemptions []db.TargetExemption `json:"exemptions"`
+		// Digest of the list the client read; empty skips the check.
+		Digest string `json:"digest"`
 	}
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	list, digest, err := s.m.interceptor.SetExemptions(req.Exemptions, s.approver(r))
+	before, known, list, digest, err := s.m.interceptor.SetExemptionsIf(req.Exemptions, s.approver(r), req.Digest)
 	if err != nil {
+		if errors.Is(err, db.ErrTargetExemptionsChanged) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, intercept.ErrInvalidExemption) {
 			writeErr(w, 400, err.Error())
 			return
@@ -672,7 +695,13 @@ func (s *Server) targetGateSetExemptions(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"exemptions": list, "digest": digest})
+	var rev *revocation
+	// A removal stops what may still use it (D-27). An unread old list counts
+	// as a removal.
+	if !known || exemptionRemoved(before, list) {
+		rev = s.stopRemovedExemption(s.approver(r))
+	}
+	writeJSON(w, 200, withRevocation(map[string]any{"exemptions": list, "digest": digest}, rev))
 }
 
 // targetGateExemptionHistory returns the most recent changes of the exemption
@@ -700,17 +729,32 @@ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"enabled_tools": tools})
+	writeJSON(w, 200, map[string]any{"enabled_tools": tools, "default_tools": intercept.DefaultEnabledTools()})
 }
 
 // interceptSetToolConfig replaces the list of tool names that should enter
-// the intercept rule system.
+// the intercept rule system. With "add" it only adds those names to the list
+// stored now, and removes none.
 func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EnabledTools []string `json:"enabled_tools"`
+		Add          []string `json:"add"`
 	}
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.Add != nil {
+		if req.EnabledTools != nil {
+			writeErr(w, 400, "send either enabled_tools or add")
+			return
+		}
+		tools, err := s.m.interceptor.AddEnabledTools(req.Add)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "enabled_tools": tools})
 		return
 	}
 	if req.EnabledTools == nil {
@@ -728,7 +772,12 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 // interceptGetJudgeConfig returns the resolved judge configuration. Prompt is the
 // effective prompt (built-in template when unset), so the UI can prefill it.
 func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.m.interceptor.GetJudgeConfig())
+	cfg, err := s.m.interceptor.ReadJudgeConfig()
+	if err != nil {
+		writeErr(w, 500, "the judge configuration cannot be read: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, cfg)
 }
 
 // interceptSetJudgeConfig persists the judge configuration.

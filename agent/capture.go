@@ -136,11 +136,14 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			toolName := toolNames[ev.ToolResult.ToolUseID]
 			var meta json.RawMessage
+			awaitsTarget := false
 			if ev.ToolResult.IsError {
 				if hookRefusals.consume(toolName, out) {
 					meta = json.RawMessage(`{"hook_refused":true}`)
+					awaitsTarget = awaitsTargetApproval(strings.TrimPrefix(out, hookRefusalPrefix+" "))
 				} else if refusal, ok := hookRefusals.consumePlatformRefusal(toolName, out); ok {
 					meta, _ = json.Marshal(map[string]any{"platform_refused": true, "platform_refusal": refusal})
+					awaitsTarget = awaitsTargetApproval(refusal)
 				}
 			}
 			rec(db.Activity{Kind: "tool_result", Tool: toolName, ToolUseID: ev.ToolResult.ToolUseID,
@@ -166,6 +169,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				return finalText, reason, ErrPollLoopDetected
 			}
 			if ferr := failDet.onToolResult(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError); ferr != nil {
+				ferr.AwaitsTarget = awaitsTarget
 				cancelPoll(ferr)
 				return finalText, reason, ferr
 			}

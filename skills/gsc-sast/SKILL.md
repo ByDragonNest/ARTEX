@@ -44,14 +44,22 @@ host daemon access, not isolation.
 ### 1.1 Deploy GSC MCP
 
 GSC's MCP service uses Streamable HTTP (SSE response), default endpoint `/mcp`.
-For same-host deployment (ARTEX + GSC on one machine), bind only to the host
-loopback. The token travels over plain HTTP — never expose it to the network:
+It must be reachable from the ARTEX panel. The panel refuses MCP servers on
+loopback and link-local addresses on purpose (and inside Docker `127.0.0.1` is
+the panel's own container, not the host). Only the operator can change that;
+never work around it.
+
+For same-host deployment (ARTEX + GSC on one machine), put GSC on a private
+Docker network shared with the panel only, and publish no port. The token travels
+over plain HTTP — never expose it beyond that network:
 
 ```bash
+docker network create gsc-net
+docker network connect gsc-net <panel-container>   # lost when that container is recreated: run it again
 IMAGE=ghcr.io/poliakarmai/gsc-scanner@sha256:d56381e83e300dcbca06ad17475d877a648a0f59263f45330da9d7d4c4c3bf05
 docker run --rm \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-  -p 127.0.0.1:8001:8001 \
+  --name gsc --network gsc-net \
   -v /data/targets:/data:ro \
   -v gsc-state:/app/.hermes/state \
   -e GSC_MCP_TOKEN=<random-token> \
@@ -59,14 +67,12 @@ docker run --rm \
   "$IMAGE" mcp --transport http --host 0.0.0.0 --port 8001
 ```
 
-`--host 0.0.0.0` lets the server accept connections arriving via the Docker
-bridge. `-p 127.0.0.1:8001:8001` restricts the host-side bind to loopback — the
-port is NOT exposed to the network.
+`--host 0.0.0.0` lets the server accept connections arriving over that network;
+without `-p` no port is published on the host.
 
-When GSC and ARTEX are on different machines, do not use `--host 0.0.0.0` with
-plain HTTP and a token — use TLS termination or a reverse proxy (nginx/caddy
-with HTTPS terminating to loopback), or an SSH tunnel to bring the remote port
-to the local loopback.
+When GSC and ARTEX are on different machines, do not send the token over plain
+HTTP: put TLS in front of GSC (a reverse proxy such as nginx or caddy) on an
+address the panel can reach.
 
 ### 1.2 Configure ARTEX MCP
 
@@ -74,7 +80,7 @@ In ARTEX: **System → MCP → Add Server**, fill in the form:
 
 - **Transport**: `http (remote)`
 - **Name**: `gsc`
-- **URL**: `http://127.0.0.1:8001/mcp`
+- **URL**: `http://gsc:8001/mcp` (or the HTTPS address of the reverse proxy)
 - **Request headers** (one `KEY=VALUE` per line):
   ```
   Authorization=Bearer <GSC_MCP_TOKEN>

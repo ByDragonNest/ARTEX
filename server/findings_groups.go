@@ -101,7 +101,9 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
-		Description string `json:"description"`
+		// ConfirmDirectEgress: see directEgressRefused.
+		ConfirmDirectEgress bool   `json:"confirm_direct_egress"`
+		Description         string `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -110,6 +112,10 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		} else {
 			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		}
+		return
+	}
+	if s.directEgressRefused(req.ConfirmDirectEgress) {
+		writeDirectEgress(w)
 		return
 	}
 	description := strings.TrimSpace(req.Description)

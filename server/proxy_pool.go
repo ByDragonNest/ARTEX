@@ -138,6 +138,7 @@ func (s *Server) proxyPoolUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	routeBefore := s.m.routeGen.Load()
 	e, applied, err := s.m.UpdateProxyPoolEntry(id, db.ProxyPoolEdit{Label: req.Label, Address: keepIfMasked(req.Address), Enabled: req.Enabled})
 	if err != nil {
 		proxyPoolWriteErr(w, err)
@@ -148,7 +149,7 @@ func (s *Server) proxyPoolUpdate(w http.ResponseWriter, r *http.Request) {
 		applied.Agents = s.rebuildAgentsForProxy()
 		out.Applied = applied
 	}
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, withRevocation(out, s.revokeIfRouteChanged(routeBefore, s.operatorName(r))))
 }
 
 // proxyPoolActivate makes an entry the global proxy. Saving is all or nothing
@@ -165,6 +166,7 @@ func (s *Server) proxyPoolActivate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad proxy pool entry id")
 		return
 	}
+	routeBefore := s.m.routeGen.Load()
 	e, applied, err := s.m.ActivateProxyPoolEntry(id)
 	if err != nil {
 		proxyPoolWriteErr(w, err)
@@ -173,7 +175,24 @@ func (s *Server) proxyPoolActivate(w http.ResponseWriter, r *http.Request) {
 	applied.Agents = s.rebuildAgentsForProxy()
 	out := proxyPoolEntryDTO(e)
 	out.Applied = &applied
-	writeJSON(w, 200, out)
+	writeJSON(w, 200, withRevocation(out, s.revokeIfRouteChanged(routeBefore, s.operatorName(r))))
+}
+
+// revokeIfRouteChanged revokes when any change of route happened since the
+// generation was read, this request's or a concurrent one.
+func (s *Server) revokeIfRouteChanged(before uint64, by string) *revocation {
+	if s.m.routeGen.Load() == before {
+		return nil
+	}
+	return s.revokeAllEgress(by, "the global proxy changed")
+}
+
+// operatorName is who a traced change is attributed to.
+func (s *Server) operatorName(r *http.Request) string {
+	if name := s.approver(r); name != "" {
+		return name
+	}
+	return "the operator"
 }
 
 // rebuildAgentsForProxy rebuilds the agents so capture-off Bash and WebFetch

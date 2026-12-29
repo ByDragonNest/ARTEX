@@ -62,6 +62,10 @@ func TestTaskPassiveTrafficSignalsReturnsEveryLeadPG(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Leads come only from the traffic the task owns.
+	if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET task_id=?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
 	got := s.taskPassiveTrafficSignals(tid)
 	if len(got) != leads {
 		t.Fatalf("taskPassiveTrafficSignals returned %d leads, want all %d: %+v", len(got), leads, got)
@@ -139,6 +143,10 @@ func TestTaskPassiveTrafficSignalsPlannerTextRedactsAllSourcesPG(t *testing.T) {
 		if err := s.m.traffic.RecordExternal(f); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// The planner is shown only what its task recorded (D-21).
+	if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET task_id=?`, task.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	forbidden := []string{errSecret, errRawSnippet, mapQuerySecret, pathSecret, pathKVSecret, resetPathMarker, recordPathMarker}

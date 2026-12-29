@@ -1,4 +1,4 @@
-package traffic
+package egressroute
 
 import (
 	"bufio"
@@ -53,7 +53,7 @@ func TestHTTPProxyDialerConnectsToPinnedAddress(t *testing.T) {
 		return client, nil
 	}
 
-	conn, err := dialHTTPUpstreamProxy(t.Context(), proxyURL, want, connect)
+	conn, err := DialProxy(t.Context(), proxyURL, want, connect)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestHTTPSProxyDialerCancellationRace(t *testing.T) {
 			case <-ctx.Done():
 			}
 		}()
-		conn, err := dialHTTPUpstreamProxy(ctx, u, "203.0.113.7:443", connect)
+		conn, err := DialProxy(ctx, u, "203.0.113.7:443", connect)
 		if conn == nil && err == nil {
 			t.Fatal("HTTPS proxy dial returned neither a connection nor an error")
 		}

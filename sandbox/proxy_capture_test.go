@@ -242,6 +242,9 @@ func TestEgressProxyCaptureChainsAllowedTraffic(t *testing.T) {
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		protocols = map[string]int{}
 		for _, e := range auditEntries(t, logFile) {
+			if e.Decision == EgressDecisionOpen {
+				continue
+			}
 			if e.Decision != "allow" {
 				t.Fatalf("unexpected audit entry %+v", e)
 			}

@@ -7,6 +7,7 @@ import Link from "next/link";
 import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import { RetestProposalBadge, RetestProposalNotice } from "@/components/retest-proposal";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { Finding } from "@/lib/types";
+import { visibleText } from "@/lib/visible-text";
 
 import { initialRetestsTabState, PAGE_SIZE, retestsTabReducer } from "../_state/retests-tab.reducer";
 
@@ -103,6 +105,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                   <span className="flex flex-wrap items-center gap-2">
                     <StatusBadge domain="severity" value={finding.severity} dot />
                     <StatusBadge domain="finding" value={finding.status} dot />
+                    {finding.retest_proposal && <RetestProposalBadge />}
                   </span>
                 </Button>
               </React.Fragment>
@@ -155,9 +158,17 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                   </Link>
                 </Button>
               </div>
-              <p className="line-clamp-3 break-words text-muted-foreground text-sm">{selected.summary}</p>
+              <p className="line-clamp-3 break-words text-muted-foreground text-sm">{visibleText(selected.summary)}</p>
             </div>
+            {selected.retest_proposal && (
+              <RetestProposalNotice
+                key={selected.retest_proposal.retest_id}
+                proposal={selected.retest_proposal}
+                onDecided={refresh}
+              />
+            )}
             <FindingRetestPanel
+              proposedRetestId={selected.retest_proposal?.retest_id}
               key={selected.id}
               findingId={selected.finding_id || selected.id}
               findingName={findingLabel(selected)}

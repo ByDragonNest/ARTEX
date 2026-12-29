@@ -301,6 +301,9 @@ func scanTaskRowEvent(rows *sql.Rows) (TaskEvent, error) {
 	return e, nil
 }
 
+// unknownCallInput is the input reported for a result whose call cannot be told.
+const unknownCallInput = "(unknown: the model reused this call id, so the input of this result cannot be told)"
+
 // NewToolCallsSince returns completed tool calls (a tool_result row) with activity
 // id > lastID across all live tasks, ordered by id (monotonic watermark → no
 // double-fire). It is driven by tool_result rows (the tool finished, so both input
@@ -313,12 +316,24 @@ func (d *DB) NewToolCallsSince(lastID int64) ([]TaskEvent, error) {
 		err := rows.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &e.Tool, &e.ToolInput, &e.ToolOutput, &e.ToolIsErr, &e.OccurredAt)
 		return e, err
 	}, `
-SELECT r.id, t.id, t.description, t.goal, r.tool, COALESCE(u.detail,''), COALESCE(r.detail,''), r.is_error, r.created_at
+SELECT r.id, t.id, t.description, t.goal, r.tool,
+       CASE WHEN u.sole THEN COALESCE(u.detail,'') WHEN u.sole IS NULL THEN '' ELSE $2 END,
+       COALESCE(r.detail,''), r.is_error, r.created_at
 FROM activity r
 JOIN tasks t ON t.exploration_id = r.exploration_id
-LEFT JOIN activity u ON u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind='tool_use'
+LEFT JOIN LATERAL (
+  SELECT u.detail, NOT EXISTS (
+      SELECT 1 FROM activity n
+      WHERE n.exploration_id = u.exploration_id AND n.tool_use_id = u.tool_use_id AND n.kind = 'tool_result'
+        AND n.worker IS NOT DISTINCT FROM u.worker AND n.id > u.id AND n.id < r.id)
+    AND `+callAloneSQL+` AS sole
+  FROM activity u
+  WHERE u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind = 'tool_use'
+    AND u.worker IS NOT DISTINCT FROM r.worker AND u.id < r.id
+  ORDER BY u.id DESC LIMIT 1
+) u ON true
 WHERE r.kind='tool_result' AND r.id > $1 AND r.tool <> '' AND t.deleted_at IS NULL
-ORDER BY r.id`, lastID)
+ORDER BY r.id`, lastID, unknownCallInput)
 }
 
 // MetGoals returns all met goals across live tasks (the scheduler filters out the

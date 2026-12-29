@@ -18,8 +18,12 @@ import {
 import { toast } from "sonner";
 
 import { DreamerSettings } from "@/components/dreamer-settings";
+import { PreflightCard } from "@/components/preflight-card";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskNetworkNotice } from "@/components/task-network-notice";
+import { TaskPauseNotice } from "@/components/task-pause-notice";
+import { warnTurboOpened } from "@/components/turbo-network-note";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -335,9 +339,22 @@ function TaskDetailInner() {
       await api.controlTask(id, next ? "pause" : "resume");
       dispatch({ type: "detailChanged", patch: { paused: next } });
       toast.success(next ? t("Exploration paused") : t("Exploration resumed"));
+      if (!next) warnTurboOpened(id);
+    } catch (e) {
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
+      // A pause that could not be confirmed still changed the task.
+      load();
+    }
+  }
+
+  // The operator's pause retries an unfinished stop and takes over the pause.
+  async function pauseAgain() {
+    try {
+      await api.controlTask(id, "pause");
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
+    load();
   }
 
   // resume_planning clears the planner recovery state of a running task; the
@@ -348,6 +365,7 @@ function TaskDetailInner() {
       await api.controlTask(id, "resume_planning");
       dispatch({ type: "detailChanged", patch: { paused: false } });
       toast.success(t("Exploration resumed"));
+      warnTurboOpened(id);
       load();
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
@@ -423,6 +441,9 @@ function TaskDetailInner() {
     controlVariant = "secondary";
     controlIcon = <CheckIcon data-icon="inline-start" />;
     controlLabel = completed ? t("Completed") : t("Ended");
+  } else if (task.stopping) {
+    controlIcon = <Spinner data-icon="inline-start" />;
+    controlLabel = t("Retry stop");
   } else if (paused) {
     controlVariant = "default";
     controlIcon = <PlayIcon data-icon="inline-start" />;
@@ -461,7 +482,11 @@ function TaskDetailInner() {
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          <StatusBadge
+            domain={terminal ? "task" : "engine"}
+            value={terminal ? task.status : task.stopping ? "stopping" : engineMode}
+            dot
+          />
           {planning && (
             <>
               <Tooltip>
@@ -530,12 +555,24 @@ function TaskDetailInner() {
           >
             {t("+15m")}
           </Button>
-          <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
+          <Button
+            size="sm"
+            variant={controlVariant}
+            onClick={task.stopping ? pauseAgain : togglePause}
+            disabled={terminal}
+          >
             {controlIcon}
             {controlLabel}
           </Button>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+        <TaskPauseNotice task={task} keepPaused={() => void pauseAgain()} />
+        {task.status === "paused" && (
+          <div className="max-h-64 overflow-y-auto">
+            <PreflightCard key={id} taskId={id} />
+          </div>
+        )}
+        <TaskNetworkNotice taskId={id} />
         <ScopeApprovalBanner key={id} taskId={id} />
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
@@ -560,7 +597,7 @@ function TaskDetailInner() {
           <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingSummary.agents} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

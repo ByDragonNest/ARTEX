@@ -6,6 +6,7 @@ package traffic
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -34,6 +35,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/traffic/rewrite"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -245,10 +247,12 @@ const TrafficGetDescription = "Fetch the raw request/response of one captured tr
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir                string
-	addr               string
-	db                 *sql.DB
-	wmu                sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	dir  string
+	addr string
+	db   *sql.DB
+	wmu  sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	// scopeOf is what the agent tools may read for a call (SetScopeResolver).
+	scopeOf            func(context.Context) (Scope, error)
 	sigCacheMu         sync.Mutex
 	sigCacheGen        uint64
 	sigCache           map[string]signalCacheEntry
@@ -278,16 +282,27 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
-	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
-	// reason; connections to them are tunneled transparently (fail-open) so the
-	// request still reaches the target, unrecorded, instead of being killed.
-	// The value is the time the mark expires. After that, interception is tried again.
-	pass sync.Map // hostname(string) -> time.Time
-	// upstream is the global egress proxy every captured request is forwarded
-	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
+	// Passthrough (passthrough.go): the open automatic windows, the open rows of
+	// the operator's exceptions, and the client connections that are tunneled.
+	// passMu makes a quota check and its new window one step.
+	pass        sync.Map // passKey -> passWindow
+	excepted    sync.Map // passKey -> passWindow
+	tunnels     sync.Map // ClientConn.Id -> *tunnel
+	clientConns sync.Map // ClientConn.Id -> net.Conn
+	passMu      sync.Mutex
+	refusedMu   sync.Mutex
+	refused     map[string]refusal
+	exceptions  atomic.Pointer[PassthroughException]
+	// egress is the route every captured request takes out of this host (nil =
+	// direct). Both the intercepted and the transparent-passthrough paths honor
+	// it (go-mitmproxy's getUpstreamConn), so no host escapes it. Hot-swappable
+	// at runtime via SetEgressRoute.
+	egress atomic.Pointer[egressroute.Route]
+	// upstreamConns are go-mitmproxy's open upstream connections
+	// (connection id -> net.Conn), closed when the route changes.
+	upstreamConns sync.Map
+	// gcFault makes blob collection fail. Nil outside tests.
+	gcFault error
 	// Upstream routes of the client connections (capture.go). conns maps the
 	// peer address of each live client connection to its ClientConn.Id, and
 	// routes maps that id to the connection's *upstreamRoute once its first
@@ -305,6 +320,7 @@ type Traffic struct {
 	// recorded after the client connection closed still carries it.
 	flowTasks        sync.Map // flowKey -> string
 	flowStarts       sync.Map // flowKey -> time.Time
+	flowHosts        sync.Map // flowKey -> CONNECT host of its connection
 	fingerprintFlows sync.Map // flowKey -> *upstreamRoute
 	// captureToken authenticates the capture marker of a sandbox egress
 	// proxy (CaptureToken).
@@ -317,6 +333,7 @@ type Traffic struct {
 	pinLegOnce sync.Once
 	pinLegAddr string
 	pinLegErr  error
+	directLeg  *url.URL // the pin leg with its permanent ticket
 	// rewriteRules is the compiled snapshot of the rewrite rules, replaced as a
 	// whole by SetRewriteRules and applied by the sink (rewrite_flow.go).
 	rewriteRules atomic.Pointer[rewrite.Set]
@@ -454,20 +471,11 @@ func Open(dir, addr string) (*Traffic, error) {
 		if route.leg != nil {
 			return route.leg, nil
 		}
-		return t.upstream.Load(), nil
+		return t.checkedLeg()
 	})
-	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
-	// can't intercept without breaking (see maybePassthrough). Those are tunneled
-	// transparently so the request still reaches the target instead of being killed.
-	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		route, err := t.route(req)
-		if err != nil || route.verifyTargetTLS {
-			// Fingerprints must remain visible to the recorder. An undecided route
-			// also stays intercepted rather than falling into a raw TLS tunnel.
-			return true
-		}
-		return !t.tunneling(hostOnly(req.Host))
-	})
+	// MITM every host, except the passthrough windows and exceptions, which are
+	// tunneled transparently, unrecorded (passthrough.go).
+	p.SetShouldInterceptRule(t.intercept)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
@@ -523,7 +531,7 @@ func (t *Traffic) initIndex() error {
 	if !t.incrementalVacuum {
 		slog.Warn("[traffic] index database does not have incremental vacuum enabled: deleting traffic will not shrink index.sqlite; run one storage compaction to convert it", "auto_vacuum", mode)
 	}
-	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
+	if _, err := conn.ExecContext(ctx, indexSchema+passthroughSchema); err != nil {
 		return err
 	}
 	if err := ensureExchangesTaskIDColumn(ctx, conn); err != nil {
@@ -556,6 +564,7 @@ func (t *Traffic) SetTamperHooks(hs *HookSet) {
 		return
 	}
 	t.tamperHooks.Store(hs)
+	t.closeRewrittenTunnels()
 }
 
 // TamperHooks returns the currently active HookSet, or nil when disabled.
@@ -719,6 +728,18 @@ func ensureExchangesWireStateColumns(ctx context.Context, conn *sql.Conn) error 
 	return nil
 }
 
+// foldHost is the stored form of a host name. Only ASCII letters change, as with
+// SQLite's lower(), which the lookups use so that older rows match too.
+func foldHost(host string) string {
+	b := []byte(host)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // hostOnly strips an optional :port, so passthrough keys match whether the host
 // arrives as "example.com:443" (CONNECT) or "example.com" (request URL).
 func hostOnly(hostport string) string {
@@ -739,20 +760,37 @@ func (t *Traffic) ProxyAddr() string {
 
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// it, restoring direct dialing. An invalid one blocks the recorder's way out and
+// returns the reason: it never falls back to a direct dial.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
-	if strings.TrimSpace(raw) == "" {
-		t.upstream.Store(nil)
-		return nil
+	route, err := egressroute.New(raw, nil)
+	t.SetEgressRoute(route)
+	return err
+}
+
+// SetEgressRoute sets the way captured requests leave this host. The change
+// takes effect on the next connection, and the upstream connections opened on
+// the old route, tunnels included, are closed.
+func (t *Traffic) SetEgressRoute(route egressroute.Route) {
+	old := t.egress.Swap(&route)
+	if old == nil && route.Mode() == egressroute.ModeDirect || old != nil && sameRoute(*old, route) {
+		return
 	}
-	u, err := ValidateProxyURL(raw)
-	if err != nil {
-		return err
+	t.upstreamConns.Range(func(_, v any) bool {
+		_ = v.(net.Conn).Close()
+		return true
+	})
+}
+
+func (t *Traffic) egressRoute() egressroute.Route {
+	if r := t.egress.Load(); r != nil {
+		return *r
 	}
-	t.upstream.Store(u)
-	return nil
+	return egressroute.Direct()
+}
+
+func sameRoute(a, b egressroute.Route) bool {
+	return a.Mode() == b.Mode() && a.ProxyURL() == b.ProxyURL() && slices.Equal(a.Exceptions(), b.Exceptions())
 }
 
 // UsesUpstreamProxy reports whether the recorder's effective upstream is the
@@ -761,52 +799,29 @@ func (t *Traffic) UsesUpstreamProxy(raw string) bool {
 	if t == nil {
 		return false
 	}
+	got := t.egressRoute()
 	if strings.TrimSpace(raw) == "" {
-		return t.upstream.Load() == nil
+		return got.Mode() == egressroute.ModeDirect
 	}
-	want, err := ValidateProxyURL(raw)
-	if err != nil {
-		return false
-	}
-	got := t.upstream.Load()
-	return got != nil && got.String() == want.String()
+	want, err := egressroute.New(raw, nil)
+	return err == nil && got.Mode() == egressroute.ModeProxy && got.ProxyURL() == want.ProxyURL()
 }
 
 // SetRewriteRules publishes a compiled snapshot of the rewrite rules. The swap
 // is atomic; nil clears the rules. A flow already rewritten keeps the snapshot
 // its request saw for its response as well.
-func (t *Traffic) SetRewriteRules(s *rewrite.Set) { t.rewriteRules.Store(s) }
+func (t *Traffic) SetRewriteRules(s *rewrite.Set) {
+	t.rewriteRules.Store(s)
+	t.closeRewrittenTunnels()
+}
 
 // RewriteRules returns the snapshot last published, nil when there is none.
 func (t *Traffic) RewriteRules() *rewrite.Set { return t.rewriteRules.Load() }
 
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
-// Errors never quote the address (nor the url.Parse error, which does): it may
-// carry a password, and callers return them to the client.
-func ValidateProxyURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, errors.New("proxy address is not a valid URL")
-	}
-	switch u.Scheme {
-	case "http", "https", "socks5":
-	case "":
-		return nil, errors.New("proxy address is missing a scheme (use http://, https://, or socks5://)")
-	default:
-		return nil, errors.New("unsupported proxy scheme (use http, https, or socks5)")
-	}
-	if u.Host == "" {
-		return nil, errors.New("proxy address is missing a host")
-	}
-	if u.Port() == "" {
-		port := map[string]string{"http": "80", "https": "443", "socks5": "1080"}[u.Scheme]
-		u.Host = net.JoinHostPort(u.Hostname(), port)
-	}
-	return u, nil
-}
+// ValidateProxyURL parses and checks a proxy URL. Exposed so callers can validate
+// a global proxy before persisting it even when the traffic proxy itself is
+// disabled. Its errors never quote the address (egressroute.ParseProxyURL).
+func ValidateProxyURL(raw string) (*url.URL, error) { return egressroute.ParseProxyURL(raw) }
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
 // the MITM proxy (loadCA writes it here on first start).
@@ -830,6 +845,14 @@ func (t *Traffic) Close() error {
 	if t.proxy != nil {
 		proxyErr = t.proxy.Close()
 	}
+	// The server does not close hijacked connections. A tunnel closed by someone
+	// else may not have its end written yet, so each one listed is written here.
+	t.tunnels.Range(func(_, v any) bool {
+		tn := v.(*tunnel)
+		_ = tn.conn.Close()
+		t.tunnelClosed(tn)
+		return true
+	})
 	t.socksMu.Lock()
 	srv := t.socks
 	t.socks = nil
@@ -872,6 +895,7 @@ type sink struct {
 	paced   sync.Map // ClientConn.Id of a marked connection -> struct{}
 	streams sync.Map // *mproxy.Flow of a live WebSocket/SSE stream -> *streamState (stream.go)
 	bypass  sync.Map // flowKey of a replay flow bypassing rewrite rules -> struct{}
+	uploads sync.Map // flowKey of a flow with a streamed request body -> *bodyPrefix
 }
 
 // reportFingerprintOriginFailure preserves a transport failure that
@@ -891,6 +915,19 @@ func (t *Traffic) reportFingerprintOriginFailure(f *mproxy.Flow, err error) bool
 		route.reportOriginFailure(err)
 	}
 	return true
+}
+
+// ServerConnected and ServerDisconnected keep the open upstream connections.
+func (s *sink) ServerConnected(c *mproxy.ConnContext) {
+	if c != nil && c.ServerConn != nil && c.ServerConn.Conn != nil {
+		s.t.upstreamConns.Store(c.ServerConn.Id, c.ServerConn.Conn)
+	}
+}
+
+func (s *sink) ServerDisconnected(c *mproxy.ConnContext) {
+	if c != nil && c.ServerConn != nil {
+		s.t.upstreamConns.Delete(c.ServerConn.Id)
+	}
 }
 
 // TlsEstablishedServer authenticates the origin for fingerprint pins after
@@ -943,59 +980,6 @@ func (s *sink) TlsEstablishedServer(c *mproxy.ConnContext) {
 	}
 }
 
-// maybePassthrough marks a host to be tunneled transparently on the next
-// connection, but only for errors the proxy itself caused — a target that is
-// simply down/filtered would fail without us too, and must stay MITM'd+recorded.
-func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
-	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
-		return
-	}
-	host := f.Request.URL.Hostname()
-	if host == "" {
-		return
-	}
-	if t.tunneling(host) {
-		return
-	}
-	until := time.Now().Add(passthroughTTL)
-	if _, loaded := t.pass.LoadOrStore(host, until); !loaded {
-		slog.Warn("[traffic] MITM failed, falling back to passthrough", "host", host, "ttl", passthroughTTL, "err", err)
-	}
-}
-
-// passthroughTTL is how long a host stays tunneled after a proxy-caused MITM
-// failure. A host whose interception always fails pays one lost request per
-// window: one per host per minute, where a mark that never expired cost one
-// per process. The window is what lets a stale bypass end.
-const passthroughTTL = time.Minute
-
-// tunneling reports whether host is inside an unexpired passthrough mark.
-// An expired mark is removed so the next connection tries interception again.
-func (t *Traffic) tunneling(host string) bool {
-	v, ok := t.pass.Load(host)
-	if !ok {
-		return false
-	}
-	until, ok := v.(time.Time)
-	if !ok || !time.Now().Before(until) {
-		t.pass.CompareAndDelete(host, v)
-		return false
-	}
-	return true
-}
-
-// proxyCausedErr reports whether err indicates the interception layer (not the
-// target) is at fault — HTTP/2 handling, HEAD-with-body, or a protocol violation.
-func proxyCausedErr(err error) bool {
-	s := strings.ToLower(err.Error())
-	for _, p := range []string{"head request", "http2", "http/2", "protocol error", "protocol_error", "malformed"} {
-		if strings.Contains(s, p) {
-			return true
-		}
-	}
-	return false
-}
-
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
@@ -1021,6 +1005,10 @@ type requestView struct {
 	// rawHost is the client's Host header (Raw().Host), "" when unknown.
 	rawHost string
 	body    []byte
+	// size is the body's real length when body is only its start, and cut the
+	// wire_error of such an exchange, which is then stored as incomplete.
+	size int64
+	cut  string
 	// unavailable marks a request rewritten by a rule whose original was not
 	// kept: only its method, URL and Host are known.
 	unavailable bool
@@ -1031,6 +1019,8 @@ type responseView struct {
 	status int
 	header http.Header
 	body   []byte
+	size   int64 // see requestView
+	cut    string
 }
 
 func flowRequestView(r *mproxy.Request) requestView {
@@ -1059,7 +1049,9 @@ func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.T
 	if job != nil {
 		t.ftsq.add(*job)
 	}
-	t.observe(id, taskID, rq, rs, lines)
+	if rq.cut == "" && rs.cut == "" { // an incomplete exchange shows nothing
+		t.observe(id, taskID, rq, rs, lines)
+	}
 }
 
 // writeViews returns the full-text job of the exchange, nil when there is
@@ -1075,7 +1067,7 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 	defer t.wmu.Unlock()
 	var host, tmpl, url, uri string
 	if rq.url != nil {
-		host = rq.url.Hostname()
+		host = foldHost(rq.url.Hostname())
 		tmpl = db.TemplatePath(rq.url.EscapedPath())
 		url = rq.url.String()
 		uri = rq.url.RequestURI()
@@ -1128,10 +1120,18 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 	if durationMs < 0 {
 		durationMs = 0
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,duration_ms)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
+	wireErr := cmp.Or(rs.cut, rq.cut)
+	if rq.cut == wireInterrupted {
+		wireErr = wireInterrupted
+	}
+	incomplete := 0
+	if wireErr != "" {
+		incomplete = 1
+	}
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,duration_ms,incomplete,wire_error)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, rs.status, ct,
-		len(rq.body), len(rs.body), taskID, durationMs)
+		max(rq.size, int64(len(rq.body))), max(rs.size, int64(len(rs.body))), taskID, durationMs, incomplete, wireErr)
 	if err != nil {
 		fail("writing index", err)
 		return nil, ""
@@ -1616,7 +1616,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + ` FROM exchanges`
 	args := []any{}
 	if host != "" {
-		q += ` WHERE host=?`
+		q += ` WHERE lower(host)=lower(?)`
 		args = append(args, host)
 	}
 	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
@@ -1858,7 +1858,7 @@ func (t *Traffic) pageWhere(f PageQuery) (where string, args []any) {
 		if err != nil {
 			add("1=0")
 		} else {
-			add("host IN (SELECT value FROM json_each(?))", string(raw))
+			add("lower(host) IN (SELECT lower(value) FROM json_each(?))", string(raw))
 		}
 	}
 	if id := strings.TrimSpace(f.TaskID); id != "" {
@@ -1980,11 +1980,24 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
 	var reqLen, respLen int
-	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
+	var wireErr string
+	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len,e.wire_error
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
-		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
+		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen, &wireErr)
 	if err == nil {
-		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		req = assembleRaw(reqHead, reqBody, reqBlob, reqLen)
+		resp = assembleRaw(respHead, respBody, respBlob, respLen)
+		// A body cut at the streaming threshold must not read as whole.
+		stream := wireErr == wireStreamOpen || wireErr == wireStreamUncovered
+		if stream || wireErr == wireTruncated || wireErr == wireInterrupted {
+			if len(reqBody) < reqLen && !reqBlob.Valid {
+				req += cutNote(wireErr, len(reqBody), reqLen)
+			}
+			if stream || wireErr == wireInterrupted || len(respBody) < respLen && !respBlob.Valid {
+				resp += cutNote(wireErr, len(respBody), respLen)
+			}
+		}
+		return req, resp, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
@@ -2027,7 +2040,7 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	rows, err := t.db.Query(`SELECT lower(host), COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY lower(host) ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -2049,6 +2062,62 @@ func (t *Traffic) Count() (int, error) {
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err
+}
+
+// ErrCleanupIncomplete: the exchanges are deleted, but the files behind them
+// were not all removed.
+var ErrCleanupIncomplete = errors.New("traffic deleted, file cleanup incomplete")
+
+// HostsImpact is what deleting a set of exact hosts would take away.
+type HostsImpact struct {
+	Hosts     []HostCount `json:"hosts"`
+	Exchanges int         `json:"exchanges"`
+	// Tasks counts the distinct tasks that recorded traffic on these hosts.
+	Tasks int `json:"tasks"`
+	// RetestExchanges counts the exchanges recorded by retests, which name no
+	// task and so are not in Tasks.
+	RetestExchanges int `json:"retest_exchanges"`
+}
+
+// DeleteImpact reports what DeleteHostsExact(hosts) would delete now.
+func (t *Traffic) DeleteImpact(hosts []string) (HostsImpact, error) {
+	impact := HostsImpact{Hosts: []HostCount{}}
+	seen := map[string]bool{}
+	tasks := map[string]bool{}
+	for _, host := range hosts {
+		folded := foldHost(host)
+		if seen[folded] {
+			continue
+		}
+		seen[folded] = true
+		rows, err := t.db.Query(`SELECT task_id, COUNT(*) FROM exchanges WHERE lower(host)=lower(?) GROUP BY task_id`, host)
+		if err != nil {
+			return HostsImpact{}, err
+		}
+		count := 0
+		for rows.Next() {
+			var owner string
+			var n int
+			if err := rows.Scan(&owner, &n); err != nil {
+				rows.Close()
+				return HostsImpact{}, err
+			}
+			count += n
+			switch {
+			case strings.HasPrefix(owner, "retest-"):
+				impact.RetestExchanges += n
+			case owner != "":
+				tasks[owner] = true
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return HostsImpact{}, err
+		}
+		impact.Hosts = append(impact.Hosts, HostCount{Host: folded, Count: count})
+		impact.Exchanges += count
+	}
+	impact.Tasks = len(tasks)
+	return impact, nil
 }
 
 // DeleteHost removes every recorded exchange whose host contains the given
@@ -2091,10 +2160,60 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if n > 0 {
 		t.reclaim()
 		if err := t.gcBlobs(); err != nil {
-			return n, err
+			return n, fmt.Errorf("%w: %w", ErrCleanupIncomplete, err)
 		}
 	}
 	return n, nil
+}
+
+// DeleteExchange removes one exchange with all that hangs from it. Evidence
+// already bound to a finding was copied into the evidence store and stays.
+func (t *Traffic) DeleteExchange(id string) (int64, error) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	var legacy string
+	if err := t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&legacy); errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	} else if err != nil {
+		return 0, err
+	}
+	tx, err := t.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	n, err := t.deleteWhere(tx, `id=?`, id)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	t.clearSignalCache()
+	t.reclaim()
+	var cleanup []error
+	// An exchange recorded by an old version keeps its bodies in its own files.
+	if strings.TrimSpace(legacy) != "" && !legacyExchangeDir(legacy, id) {
+		cleanup = append(cleanup, errors.New("the recorded folder is not one of this exchange: left in place"))
+	} else if strings.TrimSpace(legacy) != "" {
+		root, err := openDataDir(t.dir)
+		if err == nil {
+			err = errors.Join(root.RemoveAll(filepath.Clean(legacy)), root.Close())
+		}
+		cleanup = append(cleanup, err)
+	}
+	cleanup = append(cleanup, t.gcBlobs())
+	if err := errors.Join(cleanup...); err != nil {
+		return n, fmt.Errorf("%w: %w", ErrCleanupIncomplete, err)
+	}
+	return n, nil
+}
+
+// legacyExchangeDir reports whether path is a folder that an old version wrote
+// for exchange id: <host>/…/<METHOD>/<id>, never one of the store's own folders.
+func legacyExchangeDir(path, id string) bool {
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(path)), "/")
+	return filepath.IsLocal(path) && len(parts) >= 2 && parts[len(parts)-1] == id && !strings.HasPrefix(parts[0], "_")
 }
 
 // DeleteOlderThan removes every recorded exchange with ts < cutoffUnix (Unix
@@ -2120,6 +2239,9 @@ func (t *Traffic) DeleteOlderThan(cutoffUnix int64) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	n, err := t.deleteWhere(tx, `ts < ?`, cutoffUnix)
 	if err != nil {
+		return 0, err
+	}
+	if err := t.purgeWindows(tx, `ends_at < ?`, cutoffUnix); err != nil {
 		return 0, err
 	}
 	stageDir, moves, err := t.stageTrees(legacy)
@@ -2170,6 +2292,9 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if deleted, err = t.deleteWhere(tx, `1=1`); err != nil {
 		return 0, 0, err
 	}
+	if err := t.purgeWindows(tx, `1=1`); err != nil {
+		return 0, 0, err
+	}
 	// Staged before the commit so a filesystem failure can still abort the whole
 	// deletion, exactly as in DeleteHost.
 	stageDir, moves, err := t.stageTrees(trees)
@@ -2182,7 +2307,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	t.clearSignalCache()
 	t.reapStage(stageDir)
 	if err := t.gcBlobs(); err != nil {
-		return deleted, 0, err
+		return deleted, 0, fmt.Errorf("%w: %w", ErrCleanupIncomplete, err)
 	}
 	if err := t.compactIndex(); err != nil {
 		// The deletion is already durable; compaction is disk space, not
@@ -2312,17 +2437,24 @@ type stagedTrafficPath struct {
 }
 
 type hostDeleteStageJournal struct {
-	Version   int                   `json:"version"`
-	ArchiveID int64                 `json:"archive_id,omitempty"`
-	TaskID    int64                 `json:"task_id,omitempty"`
-	Hosts     []string              `json:"hosts,omitempty"`
-	Moves     []hostDeleteStageMove `json:"moves"`
+	Version   int      `json:"version"`
+	ArchiveID int64    `json:"archive_id,omitempty"`
+	TaskID    int64    `json:"task_id,omitempty"`
+	Hosts     []string `json:"hosts,omitempty"`
+	// Owners bounds an archive's deletion to the exchanges it exported.
+	Owners []string              `json:"owners,omitempty"`
+	Moves  []hostDeleteStageMove `json:"moves"`
 }
 
 type hostDeleteStageMove struct {
 	Source string `json:"source"`
 	Staged string `json:"staged"`
 }
+
+// Version 2 journals were staged matching hosts in any letter case.
+const hostDeleteJournalVersion = 2
+
+func (j hostDeleteStageJournal) foldsCase() bool { return j.Version >= 2 }
 
 const (
 	hostDeleteStageParent      = "_delete_staging"
@@ -2340,10 +2472,10 @@ func stagedTreeName(index int, hostTree string) string {
 // directories, so anything under _delete_staging is already out of the live set).
 // An empty stageDir is returned when there was nothing to stage.
 func (t *Traffic) stageTrees(dirs []string) (stageDir string, moves []stagedTrafficPath, err error) {
-	return t.stageTreesForArchive(dirs, nil, 0, 0)
+	return t.stageTreesForArchive(dirs, nil, nil, 0, 0)
 }
 
-func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID int64) (stageDir string, moves []stagedTrafficPath, err error) {
+func (t *Traffic) stageTreesForArchive(dirs, hosts, owners []string, archiveID, taskID int64) (stageDir string, moves []stagedTrafficPath, err error) {
 	seen := make(map[string]struct{}, len(dirs))
 	planned := make([]stagedTrafficPath, 0, len(dirs))
 	for _, source := range dirs {
@@ -2360,6 +2492,13 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 		}
 		if !info.IsDir() || !validHostTreeName(filepath.Base(source)) {
 			return "", nil, fmt.Errorf("invalid legacy traffic directory %s", source)
+		}
+		// Two spellings of a host are one directory on a case-insensitive disk.
+		if slices.ContainsFunc(planned, func(p stagedTrafficPath) bool {
+			other, err := os.Lstat(p.source)
+			return err == nil && os.SameFile(info, other)
+		}) {
+			continue
 		}
 		planned = append(planned, stagedTrafficPath{source: source})
 	}
@@ -2381,7 +2520,7 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	if stageDir, err = os.MkdirTemp(parent, "hosts-"); err != nil {
 		return "", nil, fmt.Errorf("create traffic staging directory: %w", err)
 	}
-	journal := hostDeleteStageJournal{Version: 1, ArchiveID: archiveID, TaskID: taskID, Hosts: uniqueHosts}
+	journal := hostDeleteStageJournal{Version: hostDeleteJournalVersion, ArchiveID: archiveID, TaskID: taskID, Hosts: uniqueHosts, Owners: owners}
 	for i := range planned {
 		planned[i].staged = filepath.Join(stageDir, stagedTreeName(i, filepath.Base(planned[i].source)))
 		journal.Moves = append(journal.Moves, hostDeleteStageMove{Source: planned[i].source, Staged: planned[i].staged})
@@ -2471,7 +2610,8 @@ func (t *Traffic) reapStage(stageDir string) {
 	})
 }
 
-// DeleteHostsExact removes recorded exchanges for a set of EXACT hosts (the
+// DeleteHostsExact removes recorded exchanges for a set of EXACT hosts, whatever
+// their letter case (the
 // batch path for the page's multi-select delete): index rows + each host's file
 // tree, then one blob-GC pass. Exact match — unlike DeleteHost's substring —
 // so picking "api.example.com" never sweeps "api.example.com.cn". Returns rows
@@ -2500,7 +2640,19 @@ type HostDeleteStage struct {
 	stageDir string
 	moves    []stagedTrafficPath
 	deleted  int64
-	done     bool
+	// unassigned counts the exchanges of the staged hosts that carry no task,
+	// which an owner-bounded deletion leaves behind.
+	unassigned int64
+	done       bool
+}
+
+// Unassigned reports the exchanges of the staged hosts that no task owns and
+// that an owner-bounded stage therefore keeps.
+func (s *HostDeleteStage) Unassigned() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.unassigned
 }
 
 // Deleted reports the number of exchange rows selected by this stage.
@@ -2514,20 +2666,35 @@ func (s *HostDeleteStage) Deleted() int64 {
 // StageDeleteHostsExact prepares a reversible exact-host deletion. Callers must
 // finish every successful stage with Commit or Rollback.
 func (t *Traffic) StageDeleteHostsExact(hosts []string) (*HostDeleteStage, error) {
-	return t.stageDeleteHostsExact(hosts, 0, 0)
+	return t.stageDeleteHostsExact(hosts, nil, 0, 0, nil)
+}
+
+// StageDeleteHostsExactForTask is the task-deletion stage: like
+// StageDeleteHostsExact, but only the exchanges of owners (the task and its
+// retests) go. Traffic of the same hosts that belongs to another task, or to
+// none, stays.
+func (t *Traffic) StageDeleteHostsExactForTask(hosts, owners []string) (*HostDeleteStage, error) {
+	if len(owners) == 0 {
+		return nil, errors.New("owner ids are required")
+	}
+	return t.stageDeleteHostsExact(hosts, owners, 0, 0, nil)
 }
 
 // StageDeleteHostsExactForArchive ties the reversible traffic deletion to a
 // persistent task archive. Startup recovery uses archiveCommitted to decide
 // whether an interrupted stage must be completed or rolled back.
-func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
-	if archiveID <= 0 || taskID <= 0 {
-		return nil, errors.New("archive and task ids must be positive")
+// Only the exchanges of owners go, the ones the archive holds: traffic of the
+// same hosts that belongs to another task, or to none, stays.
+// inventory is the archive as read back: anything it lacks stops the deletion.
+func (t *Traffic) StageDeleteHostsExactForArchive(hosts, owners []string, archiveID, taskID int64, inventory *ArchiveInventory) (*HostDeleteStage, error) {
+	if archiveID <= 0 || taskID <= 0 || len(owners) == 0 || inventory == nil {
+		return nil, errors.New("archive, task and owner ids and the verified archive are required")
 	}
-	return t.stageDeleteHostsExact(hosts, archiveID, taskID)
+	return t.stageDeleteHostsExact(hosts, owners, archiveID, taskID, func() error { return t.covers(inventory, hosts, owners) })
 }
 
-func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+// check, if any, runs under the write lock before anything is touched.
+func (t *Traffic) stageDeleteHostsExact(hosts, owners []string, archiveID, taskID int64, check func() error) (*HostDeleteStage, error) {
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -2542,13 +2709,19 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 		return nil, cause
 	}
 
+	if check != nil {
+		if err := check(); err != nil {
+			return abort(err)
+		}
+	}
+
 	unique := make([]string, 0, len(hosts))
 	seen := make(map[string]struct{}, len(hosts))
 	for _, host := range hosts {
-		if _, ok := seen[host]; ok {
+		if _, ok := seen[foldHost(host)]; ok {
 			continue
 		}
-		seen[host] = struct{}{}
+		seen[foldHost(host)] = struct{}{}
 		unique = append(unique, host)
 	}
 
@@ -2557,9 +2730,26 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	// own an orphaned directory that this deletion should take with it.
 	legacy := make([]string, 0, len(unique))
 	for _, h := range unique {
+		if owners != nil {
+			// A legacy tree goes only when the host keeps no other row.
+			where, args := ownedHostSQL(h, owners, true)
+			var others int
+			if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE lower(host)=lower(?) AND NOT (`+where+`)`, append([]any{h}, args...)...).Scan(&others); err != nil {
+				return abort(err)
+			}
+			if others > 0 {
+				continue
+			}
+		}
 		if dir, ok := hostDir(t.dir, h); ok {
 			legacy = append(legacy, dir)
 		}
+		// Older rows kept the client's case, and their directories with it.
+		recorded, err := t.hostTrees(`lower(host)=lower(?)`, h)
+		if err != nil {
+			return abort(err)
+		}
+		legacy = append(legacy, recorded...)
 	}
 
 	tx, err := t.db.Begin()
@@ -2568,14 +2758,22 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	}
 	stage.tx = tx
 	for _, h := range unique {
-		n, err := t.deleteWhere(tx, `host=?`, h)
+		where, args := ownedHostSQL(h, owners, true)
+		n, err := t.deleteWhere(tx, where, args...)
 		if err != nil {
 			return fail(err)
 		}
 		stage.deleted += n
+		if owners != nil {
+			var left int64
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE lower(host)=lower(?) AND task_id=''`, h).Scan(&left); err != nil {
+				return fail(err)
+			}
+			stage.unassigned += left
+		}
 	}
 
-	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, archiveID, taskID)
+	stage.stageDir, stage.moves, err = t.stageTreesForArchive(legacy, unique, owners, archiveID, taskID)
 	if err != nil {
 		return fail(err)
 	}
@@ -2648,7 +2846,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 				continue
 			}
 		} else if len(journal.Hosts) > 0 {
-			committed, err = t.hostsHaveNoExchanges(journal.Hosts)
+			committed, err = t.hostsHaveNoExchanges(journal.Hosts, journal.Owners, journal.foldsCase())
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -2660,7 +2858,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			}
 			continue
 		}
-		if err := t.deleteArchivedHosts(journal.Hosts); err != nil {
+		if err := t.deleteArchivedHosts(journal.Hosts, journal.Owners, journal.foldsCase()); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2679,10 +2877,13 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	return errors.Join(errs...)
 }
 
-func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {
+// hostsHaveNoExchanges tells whether a task-deletion stage was committed: none
+// of the rows it selected (all of a host, or those of owners) is left.
+func (t *Traffic) hostsHaveNoExchanges(hosts, owners []string, fold bool) (bool, error) {
 	for _, host := range hosts {
 		var count int
-		if err := t.db.QueryRow(`SELECT count(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil {
+		where, args := ownedHostSQL(host, owners, fold)
+		if err := t.db.QueryRow(`SELECT count(*) FROM exchanges WHERE `+where, args...).Scan(&count); err != nil {
 			return false, err
 		}
 		if count > 0 {
@@ -2692,14 +2893,33 @@ func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {
 	return true, nil
 }
 
-func (t *Traffic) deleteArchivedHosts(hosts []string) error {
+// ownedHostSQL selects the exchanges of host, only those of owners when given.
+// A journal written before owners existed has none: it exported by host.
+// fold matches the host in any letter case; resuming an older journal does not,
+// so that it removes no more than it was staged to.
+func ownedHostSQL(host string, owners []string, fold bool) (string, []any) {
+	where, args := `host=?`, []any{host}
+	if fold {
+		where = `lower(host)=lower(?)`
+	}
+	if len(owners) > 0 {
+		where += ` AND task_id IN (?` + strings.Repeat(`,?`, len(owners)-1) + `)`
+		for _, owner := range owners {
+			args = append(args, owner)
+		}
+	}
+	return where, args
+}
+
+func (t *Traffic) deleteArchivedHosts(hosts, owners []string, fold bool) error {
 	tx, err := t.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	for _, host := range hosts {
-		if _, err := t.deleteWhere(tx, `host=?`, host); err != nil {
+		where, args := ownedHostSQL(host, owners, fold)
+		if _, err := t.deleteWhere(tx, where, args...); err != nil {
 			return err
 		}
 	}
@@ -2758,7 +2978,7 @@ func (s *HostDeleteStage) Commit() error {
 	s.traffic.reclaim()
 	var errs []error
 	if err := s.traffic.gcBlobs(); err != nil {
-		errs = append(errs, fmt.Errorf("reclaim traffic blob: %w", err))
+		errs = append(errs, fmt.Errorf("%w: reclaim traffic blob: %w", ErrCleanupIncomplete, err))
 	}
 	s.done = true
 	s.traffic.wmu.Unlock()
@@ -2894,6 +3114,9 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 // affected entries. Callers must hold wmu so this never races a concurrent
 // record() writing a fresh blob + reference.
 func (t *Traffic) gcBlobs() error {
+	if t.gcFault != nil {
+		return t.gcFault
+	}
 	refs := make(map[string]struct{})
 	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
 	if err != nil {
@@ -2987,7 +3210,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // query returns one page of exchange metadata filtered by host and/or a url
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
-func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+func (t *Traffic) query(ctx context.Context, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2997,8 +3220,8 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
-	args := []any{}
+	cond, args := scopeSQL(ctx, "task_id")
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE ` + cond
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
@@ -3113,7 +3336,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 	}
 	ro := func(json.RawMessage) bool { return true }
 
-	search := actool.Build(actool.Spec{
+	search := t.buildScoped(actool.Spec{
 		Name:        "traffic_search",
 		Description: TrafficSearchDescription,
 		Schema: map[string]any{
@@ -3129,7 +3352,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Host, Contains string
 				BodyContains   string `json:"body_contains"`
@@ -3140,7 +3363,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host is a required parameter: specify a bare host, host:port, or full URL to avoid a full-database scan."), nil
 			}
-			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			rows, err := t.query(ctx, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -3164,7 +3387,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	get := actool.Build(actool.Spec{
+	get := t.buildScoped(actool.Spec{
 		Name:        "traffic_get",
 		Description: TrafficGetDescription,
 		Schema: map[string]any{
@@ -3174,9 +3397,12 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
+			if err := t.Visible(ctx, a.ID); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			req, resp, err := t.Get(a.ID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -3200,7 +3426,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	blob := actool.Build(actool.Spec{
+	blob := t.buildScoped(actool.Spec{
 		Name:        "traffic_blob",
 		Description: "Read oversized request/response bodies in segments. Anything traffic_get shows as '…[truncated] @blob sha256:<hash>' lives here; pass that hash in to fetch the full content. Returns at most 8KB per call; use offset to keep reading further (the result reports the total length). Suited to browsing backup files, source-code leaks, large JSON exports, and other responses beyond the inline threshold.",
 		Schema: map[string]any{
@@ -3214,7 +3440,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Hash   string
 				Offset int64
@@ -3223,6 +3449,9 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			_ = json.Unmarshal(in, &a)
 			if a.Length <= 0 || a.Length > maxBlobRead {
 				a.Length = maxBlobRead
+			}
+			if err := t.blobVisible(ctx, a.Hash); err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
 			data, total, err := t.BlobRange(a.Hash, a.Offset, a.Length)
 			if err != nil {
@@ -3239,7 +3468,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	messages := actool.Build(actool.Spec{
+	messages := t.buildScoped(actool.Spec{
 		Name:        "traffic_messages",
 		Description: "List the messages of one captured WebSocket or SSE (Server-Sent Events) record in order: direction (c2s client→server, s2c server→client), type (text/binary/event, or meta when the recorder dropped messages past its limits), size and a preview of at most 1KB (binary as hex). A payload stored as a blob carries its hash; read the rest with traffic_blob. Set direction to c2s or s2c to list only one side of the conversation (the meta row is kept). Returns 20 messages by default, at most 50; use offset to page.",
 		Schema: map[string]any{
@@ -3254,7 +3483,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 		ReadOnly:    ro,
 		Permissions: allow,
-		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				ID        string
 				Direction string
@@ -3275,6 +3504,9 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				a.Offset = 0
 			}
 			a.Direction = strings.ToLower(strings.TrimSpace(a.Direction))
+			if err := t.Visible(ctx, a.ID); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			msgs, total, err := t.StreamMessagesByDirection(a.ID, a.Direction, a.Offset, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -3342,4 +3574,32 @@ func clip(s string, max int) string {
 		return display
 	}
 	return truncateUTF8([]byte(display), max) + fmt.Sprintf("\n... [truncated, %d bytes total; full content in the traffic file tree] ...", len(s))
+}
+
+// ErrExchangeOwned: only an exchange without a task can be assigned to one.
+var ErrExchangeOwned = errors.New("the exchange already belongs to a task")
+
+// AssignTask gives an exchange without a task to taskID, the operator's "assign
+// to task". sql.ErrNoRows: no such exchange.
+func (t *Traffic) AssignTask(id string, taskID int64) error {
+	if t == nil || taskID <= 0 {
+		return errors.New("a task and the traffic store are required")
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	res, err := t.db.Exec(`UPDATE exchanges SET task_id=? WHERE id=? AND task_id=''`, strconv.FormatInt(taskID, 10), id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var one int
+		if err := t.db.QueryRow(`SELECT 1 FROM exchanges WHERE id=?`, id).Scan(&one); err != nil {
+			return err
+		}
+		return ErrExchangeOwned
+	}
+	t.clearSignalCache()
+	return nil
 }

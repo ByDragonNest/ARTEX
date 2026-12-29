@@ -91,8 +91,8 @@ func TestTaskSandboxRunInfoCarriesBlockRules(t *testing.T) {
 	if runInfoHasDeny(info, "cidr", "192.0.2.27/24") || runInfoHasDeny(info, "exact_domain", "invalid..test") {
 		t.Errorf("noncanonical or disabled rule included: %+v", info.DenyRules)
 	}
-	if !scopeHas(info.ScopeDomains, allowDom) {
-		t.Errorf("allow domain %q missing from ScopeDomains=%v", allowDom, info.ScopeDomains)
+	if !scopeHas(info.ExactDomains, allowDom) || scopeHas(info.ScopeDomains, allowDom) {
+		t.Errorf("allow domain %q must be exact: exact=%v suffix=%v", allowDom, info.ExactDomains, info.ScopeDomains)
 	}
 	if !scopeHas(info.ScopeCIDRs, allowIPPattern) {
 		t.Errorf("exact_ip allow %q missing from ScopeCIDRs=%v", allowIPPattern, info.ScopeCIDRs)
@@ -127,7 +127,7 @@ func TestTaskSandboxRunInfoRejectsInvalidBlockRule(t *testing.T) {
 	}
 	dataDir, taskID := t.TempDir(), strconv.FormatInt(task.ID, 10)
 	initial := taskSandboxRunInfo(pg, dataDir, taskID)
-	if len(initial.ScopeDomains) == 0 || len(initial.ScopeCIDRs) == 0 {
+	if len(initial.ExactDomains) == 0 || len(initial.ScopeCIDRs) == 0 {
 		t.Fatal("expected initial domain and IP grants")
 	}
 	for _, tc := range []struct{ kind, pattern string }{
@@ -154,11 +154,8 @@ func TestTaskSandboxRunInfoRejectsInvalidBlockRule(t *testing.T) {
 			if len(info.ScopeDomains) != 0 || len(info.ScopeCIDRs) != 0 {
 				t.Errorf("invalid policy retained grants: %v %v", info.ScopeDomains, info.ScopeCIDRs)
 			}
-			if domains, cidrs, err := initial.RefreshScope(t.Context()); err == nil || len(domains)+len(cidrs) != 0 {
-				t.Errorf("refresh retained grants: %v %v err=%v", domains, cidrs, err)
-			}
-			if rules, err := initial.ResolveDeny(t.Context()); err == nil || len(rules) != 0 {
-				t.Errorf("refresh returned partial deny set: %v err=%v", rules, err)
+			if spec, err := initial.RefreshScope(t.Context()); err == nil || len(spec.Domains)+len(spec.ExactDomains)+len(spec.CIDRs)+len(spec.DenyRules) != 0 {
+				t.Errorf("refresh returned a partial policy: %+v err=%v", spec, err)
 			}
 		})
 	}

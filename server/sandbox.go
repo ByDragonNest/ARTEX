@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,9 +28,28 @@ type SandboxClient interface {
 // pauseTaskForSandboxFailure shares the task-control transition so runtime, UI
 // and persisted pause state agree. Deletion/terminal guards still apply.
 func (s *Server) pauseTaskForSandboxFailure(taskID string, runnerErr error) {
+	retest := strings.HasPrefix(taskID, retestTaskPrefix)
 	task, ok := s.m.Task(taskID)
-	if !ok {
+	if !ok && !retest {
 		return
+	}
+	if errors.Is(runnerErr, sandbox.ErrEgressOpen) {
+		// The old proxy may still be up: revoke again, stopping if it cannot.
+		go s.revokeEgress("system", "the runner could not confirm that the old proxy is gone", taskID)
+		return
+	}
+	if retest {
+		// A retest has no pause: it ends.
+		s.stopRetest(taskID, runnerErr.Error())
+		return
+	}
+	if errors.Is(runnerErr, sandbox.ErrUnsupported) && !task.lifecycleSnapshot().Paused {
+		s.warnTask(task, "The task is paused: "+runnerErr.Error())
+	}
+	if errors.Is(runnerErr, sandbox.ErrRecovering) {
+		if note := s.m.recoveryNote(); note != "" {
+			s.warnTask(task, "The task is paused. "+note)
+		}
 	}
 	if errors.Is(runnerErr, context.DeadlineExceeded) {
 		// A runner transport timeout says nothing about the task deadline:
@@ -82,7 +102,14 @@ func (s *Server) checkSandboxReady(ctx context.Context) error {
 	if !h.OK || !h.Docker {
 		return fmt.Errorf("cannot start task: %w (health ok=%v docker=%v)", sandbox.ErrDockerUnavailable, h.OK, h.Docker)
 	}
-	return nil
+	if s.m == nil {
+		return nil
+	}
+	s.m.observeRunner(h)
+	if h.Recovering {
+		return fmt.Errorf("cannot start task: %w. %s", sandbox.ErrRunnerUnavailable, s.m.recoveryNote())
+	}
+	return routeSupported(s.m.EgressRoute(), h.Features)
 }
 
 // Kill stops commands but keeps the worker's bind/subPath mount and proxy alive.
@@ -107,28 +134,28 @@ func (s *Server) releaseTaskSandbox(ctx context.Context, taskID string) error {
 // taskSandboxRunInfo builds the per-task sandbox metadata (including scope
 // domains and CIDRs for the per-task egress proxy) from PostgreSQL.
 func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo {
+	return (*Manager)(nil).sandboxRunInfo(pg, dataDir, taskID)
+}
+
+// sandboxRunInfo is the run info of a task: its policy as taskPolicy builds it,
+// read again before every command, and the reader of its declarations.
+func (m *Manager) sandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo {
 	// A policy error clears the initial grants. Refreshes also return the
 	// error so callers can distinguish an unavailable policy from an empty one.
-	info, _ := taskSandboxRunInfoChecked(pg, dataDir, taskID)
-	info.RefreshScope = func(ctx context.Context) ([]string, []string, error) {
+	info, _ := m.taskPolicy(pg, dataDir, taskID)
+	info.RefreshScope = func(ctx context.Context) (sandbox.EgressSpec, error) {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return sandbox.EgressSpec{}, err
 		}
-		fresh, err := taskSandboxRunInfoChecked(pg, dataDir, taskID)
+		fresh, err := m.taskPolicy(pg, dataDir, taskID)
 		if err != nil {
-			return nil, nil, err
+			// The running proxy may still enforce the last good policy: close it.
+			if m != nil && m.egress.onPolicyError != nil && ctx.Err() == nil && m.policyErrorDue(taskID) {
+				m.egress.onPolicyError(taskID)
+			}
+			return sandbox.EgressSpec{}, err
 		}
-		return fresh.ScopeDomains, fresh.ScopeCIDRs, nil
-	}
-	info.ResolveDeny = func(ctx context.Context) ([]sandbox.DenyRule, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		fresh, err := taskSandboxRunInfoChecked(pg, dataDir, taskID)
-		if err != nil {
-			return nil, err
-		}
-		return fresh.DenyRules, nil
+		return fresh.Spec(), nil
 	}
 	info.NetworkAccessRules = func(ctx context.Context) ([]db.AssetInterceptRule, error) {
 		if pg == nil {
@@ -161,6 +188,12 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 // The returned scope is the same either way; a caller that persists the scope
 // (the egress-guard export) uses the error to refuse a partial result.
 func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.SandboxRunInfo, error) {
+	return taskSandboxRunInfoTraced(pg, dataDir, taskID, nil)
+}
+
+// taskSandboxRunInfoTraced is taskSandboxRunInfoChecked that also tells trace,
+// when set, where each grant comes from. Tracing does not change the result.
+func taskSandboxRunInfoTraced(pg *db.DB, dataDir, taskID string, trace func(egressSource)) (agent.SandboxRunInfo, error) {
 	info := agent.SandboxRunInfo{
 		TaskID:  taskID,
 		TaskDir: filepath.Join(dataDir, "tasks", taskID),
@@ -172,23 +205,48 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 	if err != nil || tid <= 0 {
 		return info, fmt.Errorf("invalid task id %q", taskID)
 	}
+	snap, err := pg.TaskEgressSnapshot(context.Background(), tid)
+	if err != nil {
+		return info, err
+	}
 	var errs []error
 	seenDom := map[string]bool{}
 	seenCIDR := map[string]bool{}
-	addDom := func(d string) {
+	addDom := func(d string, from egressVia) {
 		d = strings.ToLower(strings.TrimSpace(d))
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
+		if d != "" && trace != nil {
+			trace(egressSource{value: d, via: from})
+		}
 		if d != "" && !seenDom[d] {
 			seenDom[d] = true
 			info.ScopeDomains = append(info.ScopeDomains, d)
 		}
 	}
-	addCIDR := func(c string) {
+	addCIDR := func(c string, from egressVia) {
 		c = strings.TrimSpace(c)
+		if c != "" && trace != nil {
+			trace(egressSource{cidr: true, value: c, via: from})
+		}
 		if c != "" && !seenCIDR[c] {
 			seenCIDR[c] = true
 			info.ScopeCIDRs = append(info.ScopeCIDRs, c)
+		}
+	}
+	seenExact := map[string]bool{}
+	// An exact rule is one name: a wildcard spelling is not one, and opens nothing.
+	addExact := func(d string) {
+		d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		if d == "" || strings.HasPrefix(d, "*") || strings.HasPrefix(d, ".") {
+			return
+		}
+		if trace != nil {
+			trace(egressSource{value: d, via: egressVia{Type: "allow"}, exact: true})
+		}
+		if !seenExact[d] {
+			seenExact[d] = true
+			info.ExactDomains = append(info.ExactDomains, d)
 		}
 	}
 	seenDeny := map[string]bool{}
@@ -200,7 +258,7 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 		// Apply the same validation as the write path to older stored rules.
 		req := assetInterceptRuleReq{Kind: r.Kind, Pattern: r.Pattern}
 		if err := validateAssetInterceptRuleReq(&req); err != nil {
-			errs = append(errs, fmt.Errorf("deny rule %d: %w", r.ID, err))
+			errs = append(errs, fmt.Errorf("%w: deny rule %d: %w", errInvalidRule, r.ID, err))
 			return
 		}
 		switch req.Kind {
@@ -219,94 +277,71 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 	}
 	var companyIDs []int64
 	seenComp := map[int64]bool{}
-	if rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0) FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, tid); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var kind, dom, netStr, val string
-			var compID int64
-			if err := rows.Scan(&kind, &dom, &netStr, &val, &compID); err != nil {
-				errs = append(errs, fmt.Errorf("task_scope: %w", err))
+	for _, row := range snap.Scope {
+		from := egressVia{Type: "scope"}
+		switch row.Kind {
+		case "company":
+			if row.CompanyID > 0 && !seenComp[row.CompanyID] {
+				seenComp[row.CompanyID] = true
+				companyIDs = append(companyIDs, row.CompanyID)
+			}
+		case "domain", "root_domain", "subdomain":
+			if row.Domain != "" {
+				addDom(row.Domain, from)
 			} else {
-				switch kind {
-				case "company":
-					if compID > 0 && !seenComp[compID] {
-						seenComp[compID] = true
-						companyIDs = append(companyIDs, compID)
-					}
-				case "domain", "root_domain", "subdomain":
-					if dom != "" {
-						addDom(dom)
-					} else {
-						addDom(val)
-					}
-				case "cidr", "ip", "ip_range":
-					if netStr != "" {
-						addCIDR(netStr)
-					} else {
-						addCIDR(val)
-					}
-				}
+				addDom(row.Value, from)
+			}
+		case "cidr", "ip", "ip_range":
+			if row.Net != "" {
+				addCIDR(row.Net, from)
+			} else {
+				addCIDR(row.Value, from)
 			}
 		}
-		if err := rows.Err(); err != nil {
-			errs = append(errs, fmt.Errorf("task_scope: %w", err))
-		}
-	} else {
-		errs = append(errs, fmt.Errorf("task_scope: %w", err))
 	}
 	// Company grants are frozen at operator-approval time in task_scope_egress.
 	// Reading live company_scope/assets here let the planner's add_company_scope
 	// widen an approved task's egress without a new operator decision.
 	for _, cid := range companyIDs {
-		entries, err := pg.CompanyEgressForTask(tid, cid)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("task_scope_egress: %w", err))
-			continue
-		}
-		for _, e := range entries {
+		for _, e := range snap.Company[cid] {
 			switch e.Kind {
 			case "domain":
-				addDom(e.Value)
+				addDom(e.Value, egressVia{Type: "company", CompanyID: cid})
 			case "cidr":
-				addCIDR(e.Value)
+				addCIDR(e.Value, egressVia{Type: "company", CompanyID: cid})
 			}
 		}
 	}
-	// Read both actions in one query so a concurrent edit cannot split the
-	// task's allow and block decisions across two different snapshots.
-	if block, allow, err := pg.Assets().TaskInterceptRulesSplit(tid); err == nil {
-		for _, r := range allow {
-			if !r.Enabled {
-				continue
-			}
-			switch r.Kind {
-			case "exact_domain", "domain_suffix":
-				addDom(r.Pattern)
-			case "cidr", "exact_ip":
-				addCIDR(r.Pattern)
-			}
-		}
-		for _, r := range block {
+	for _, r := range snap.TaskRules {
+		if r.Action != "allow" {
 			addDeny(r)
+			continue
 		}
-	} else {
-		errs = append(errs, fmt.Errorf("task_intercept_rules: %w", err))
+		if !r.Enabled {
+			continue
+		}
+		switch r.Kind {
+		case "exact_domain":
+			addExact(r.Pattern)
+		case "domain_suffix":
+			addDom(r.Pattern, egressVia{Type: "allow"})
+		case "cidr", "exact_ip":
+			addCIDR(r.Pattern, egressVia{Type: "allow"})
+		}
 	}
 	// Global asset rules are blocks by definition. Task-level block rules must
 	// reach the same egress policy as the target gate; otherwise worker sockets
 	// can bypass an operator's deny rule (#802).
-	if rules, err := pg.ListAssetInterceptRules(); err == nil {
-		for _, r := range rules {
-			addDeny(r)
-		}
-	} else {
-		log.Printf("[sandbox] task %s: read global block rules: %v", taskID, err)
-		errs = append(errs, fmt.Errorf("asset_intercept_rules: %w", err))
+	for _, r := range snap.GlobalRules {
+		addDeny(r)
 	}
+	// The same name as a suffix rule already covers it.
+	info.ExactDomains = slices.DeleteFunc(info.ExactDomains, func(d string) bool { return seenDom[d] })
 	if len(errs) != 0 {
 		// The initial caller can use this value without consulting the error.
 		// Never expose partial grants if reading or validating the policy failed.
 		info.ScopeDomains = nil
+		info.ExactDomains = nil
 		info.ScopeCIDRs = nil
 	}
 	if ignoredDenyKinds > 0 {
@@ -327,7 +362,7 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 // them), so the per-task proxy starts empty and denies every connection. ""
 // when there is nothing to warn about.
 func emptyEgressScopeWarning(pg *db.DB, tid int64, info agent.SandboxRunInfo) string {
-	if pg == nil || tid <= 0 || len(info.ScopeDomains) > 0 || len(info.ScopeCIDRs) > 0 {
+	if pg == nil || tid <= 0 || len(info.ScopeDomains) > 0 || len(info.ExactDomains) > 0 || len(info.ScopeCIDRs) > 0 {
 		return ""
 	}
 	var n int

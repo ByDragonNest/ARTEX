@@ -68,21 +68,17 @@ func pinnedDial(ctx context.Context, toolName string, scoped bool, network, addr
 		open = at
 	}
 	scope, ok := TargetScopeFromContext(ctx)
+	// The bans and the global proxy apply to every exit below, gate on or off.
+	// A dial the caller passed already leaves through the proxy.
+	routed := dial == nil
+	if dial == nil && ok && scope.Interceptor != nil {
+		dial = scope.Interceptor.baseDialer()
+	}
+	dial = guarded(dial, routed)
 	switch {
 	case !ok && scoped:
 		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the target scope of the session did not reach the connection"}
-	case !ok:
-		if dial == nil {
-			dial = baseDial
-		}
-		return dial(ctx, network, open)
-	case scope.Enabled == nil || !scope.Enabled():
-		if dial == nil && scope.Interceptor != nil {
-			dial = scope.Interceptor.baseDialer()
-		}
-		if dial == nil {
-			dial = baseDial
-		}
+	case !ok, scope.Enabled == nil || !scope.Enabled():
 		return dial(ctx, network, open)
 	case scope.Interceptor == nil:
 		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the session's target scope carries no gate"}
@@ -157,7 +153,7 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 
 func (i *Interceptor) dialTargetVia(ctx context.Context, scope TargetScope, toolName, network, addr, at string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	if dial == nil {
-		dial = i.baseDialer()
+		dial = guarded(i.baseDialer(), true)
 	}
 	open := addr
 	if at != "" {
@@ -202,7 +198,7 @@ func (i *Interceptor) dialTargetVia(ctx context.Context, scope TargetScope, tool
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, direct: true, preresolved: preresolved}
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, direct: true, panel: !isPanelHop(ctx, addr), preresolved: preresolved}
 	unpinned, res := c.run([]Target{t})
 	if res.Code != "" {
 		return nil, blocked(res)
@@ -296,10 +292,6 @@ func parseTargetAddr(addr string) (Target, error) {
 // dialAddrs connects to the addresses the decision compared, in their canonical
 // order: the first that accepts wins. An address of the wrong family for tcp4
 // or tcp6 is skipped. When every attempt fails, the last error is returned.
-func (i *Interceptor) dialAddrs(ctx context.Context, network string, ips []string, port int) (net.Conn, error) {
-	return dialAddrs(ctx, network, ips, port, i.baseDialer())
-}
-
 func dialAddrs(ctx context.Context, network string, ips []string, port int, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	var last error = &net.AddrError{Err: "no suitable address found", Addr: strings.Join(ips, ", ")}
 	for _, ip := range ips {
@@ -363,7 +355,7 @@ func IsTargetBlocked(err error) (string, bool) {
 //     passed those rules.
 func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net.Conn, error) {
 	if i == nil {
-		return baseDial(ctx, network, addr)
+		return guarded(nil, true)(ctx, network, addr)
 	}
 	if scope, ok := TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
 		return i.dialTarget(ctx, scope, "socks5", network, addr, "")
@@ -373,7 +365,7 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		return nil, &dialError{code: TargetGateUnavailable, target: addr, reason: "the address of the connection could not be read (" + err.Error() + ")"}
 	}
 	if i.targets == nil {
-		return i.baseDialer()(ctx, network, addr)
+		return guarded(i.baseDialer(), true)(ctx, network, addr)
 	}
 	rules, err := i.targets.BlockRules(db.TargetScopeRef{})
 	if err != nil {
@@ -396,7 +388,7 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 			return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 		}
 	}
-	return i.dialAddrs(ctx, network, ct.ips, t.Port)
+	return dialAddrs(ctx, network, ct.ips, t.Port, guarded(i.baseDialer(), true))
 }
 
 // PinnedUDP4Resolver returns a per-datagram IPv4 destination resolver that
@@ -404,7 +396,7 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 // is true, a missing or incomplete TargetScope fails closed with
 // TARGET_GATE_UNAVAILABLE.
 func PinnedUDP4Resolver(toolName string, scoped bool) func(ctx context.Context, addr string) (*net.UDPAddr, error) {
-	return func(ctx context.Context, addr string) (*net.UDPAddr, error) {
+	resolve := func(ctx context.Context, addr string) (*net.UDPAddr, error) {
 		scope, ok := TargetScopeFromContext(ctx)
 		switch {
 		case !ok && scoped:
@@ -421,6 +413,12 @@ func PinnedUDP4Resolver(toolName string, scoped bool) func(ctx context.Context, 
 		}
 		return scope.Interceptor.resolveTargetUDP4(ctx, scope, toolName, addr)
 	}
+	return func(ctx context.Context, addr string) (*net.UDPAddr, error) {
+		if err := udpRefused(); err != nil {
+			return nil, err
+		}
+		return udpChecked(resolve(ctx, addr))
+	}
 }
 
 // ResolveUDP4 enforces the platform's target gate before forwarding a SOCKS5
@@ -428,6 +426,15 @@ func PinnedUDP4Resolver(toolName string, scoped bool) func(ctx context.Context, 
 // resolution, and TargetScope pin/exemption logic as DialSOCKS5 / PinnedDialer.
 // Returns the first verified IPv4 *net.UDPAddr.
 func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAddr, error) {
+	// Refused before the gate reads the target: no approval is asked for a
+	// datagram that could not be sent.
+	if err := udpRefused(); err != nil {
+		return nil, err
+	}
+	return udpChecked(i.resolveUDP4(ctx, addr))
+}
+
+func (i *Interceptor) resolveUDP4(ctx context.Context, addr string) (*net.UDPAddr, error) {
 	if i == nil {
 		return resolvePlainUDP4(ctx, addr)
 	}
@@ -476,7 +483,7 @@ func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, 
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, direct: true}
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, direct: true, panel: true}
 	unpinned, res := c.run([]Target{t})
 	if res.Code != "" {
 		return nil, blocked(res)
@@ -486,7 +493,7 @@ func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, 
 		res = i.RequestTargets(ctx, scope, toolName, input, unpinned, nil)
 		if res.Code == "" {
 			// The gate was switched off meanwhile (#804): resolve as with the gate off.
-			return i.ResolveUDP4(ctx, addr)
+			return i.resolveUDP4(ctx, addr)
 		}
 		if res.Code == TargetApprovalPending {
 			res.Reason = notCovered(unpinned[0], scope)

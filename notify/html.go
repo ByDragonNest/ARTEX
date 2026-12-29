@@ -71,6 +71,9 @@ func htmlBatchIntro(m Message) string {
 				htmlSeverityColor(sev), htmlEscape(SeverityLabel(sev)), n))
 		}
 	}
+	if n := otherSeverities(m.Items, counts); n > 0 {
+		parts = append(parts, fmt.Sprintf("Unrecognized severity %d", n))
+	}
 	if len(parts) > 0 {
 		fmt.Fprintf(&b, `<p style="margin:0 0 12px;">%s</p>`, strings.Join(parts, " &middot; "))
 	}

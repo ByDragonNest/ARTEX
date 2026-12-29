@@ -25,6 +25,8 @@ type fakeSchedStore struct {
 	triggers [][]driver.Value
 	tasks    []fakeSchedTask
 	execs    []string
+	// Failure injection.
+	failStateReads, failWrites bool
 }
 
 type fakeSchedTask struct {
@@ -63,6 +65,9 @@ func (c *fakeSchedConn) QueryContext(_ context.Context, query string, args []dri
 		// Column count must match db.triggerCols so Scan accepts the rows.
 		return &fakeSchedRows{cols: make([]string, 22), data: c.store.triggers}, nil
 	case strings.Contains(query, "FROM scheduler_state"):
+		if c.store.failStateReads {
+			return nil, errors.New("injected read failure")
+		}
 		key, _ := args[0].Value.(string)
 		rows := &fakeSchedRows{cols: []string{"value"}}
 		if v, ok := c.store.state[key]; ok {
@@ -108,6 +113,9 @@ func (c *fakeSchedConn) ExecContext(_ context.Context, query string, args []driv
 	defer c.store.mu.Unlock()
 
 	c.store.execs = append(c.store.execs, query)
+	if c.store.failWrites {
+		return nil, errors.New("injected write failure")
+	}
 	if strings.Contains(query, "INSERT INTO scheduler_state") {
 		key, _ := args[0].Value.(string)
 		value, _ := args[1].Value.(string)

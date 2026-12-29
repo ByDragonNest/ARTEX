@@ -2,7 +2,7 @@
 
 `20261115-task-query-indexes.sql` adds two PostgreSQL indexes for existing queries:
 
-- `activity(tool_use_id) INCLUDE (is_error) WHERE kind = 'tool_result'` supports the tool-result join in `db/commands.go` (`LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'`). That join does not constrain the result row's exploration ID, so the existing `idx_act_tool_call (exploration_id, tool_use_id, id)` has the wrong leading key for it.
+- `activity(tool_use_id) INCLUDE (is_error) WHERE kind = 'tool_result'` was added for a tool-result join in `db/commands.go` that did not constrain the result row's exploration ID. That join now does, so the existing `idx_act_tool_call (exploration_id, tool_use_id, id)` serves it and no query there needs this index; the script still creates it.
 - `llm_usage((COALESCE(task_id, '')), model) INCLUDE (task_id, input_tokens, output_tokens, cache_read, cache_write)` covers the per-task model aggregation in `db/llm_usage.go` (`TokenByModel`). That query filters on `COALESCE(task_id,'') = $1` and groups by `model`. The expression matches that predicate; the existing `idx_llm_usage_model (task_id, model)` cannot serve it.
 
 ## Apply

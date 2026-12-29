@@ -467,6 +467,14 @@ func (s *sink) Request(f *mproxy.Flow) {
 		s.bypass.Store(keyOf(f), struct{}{})
 		return
 	}
+	if msg := s.t.quotaRefusal(f); msg != "" {
+		s.t.forgetFlowTask(f)
+		f.Response = &mproxy.Response{StatusCode: http.StatusBadGateway, Header: http.Header{
+			"Content-Type":    {"text/plain; charset=utf-8"},
+			"X-Artex-Refusal": {"passthrough-quota"},
+		}, Body: []byte(msg)}
+		return
+	}
 	set := s.t.rewriteRules.Load()
 	hooks := s.t.tamperHooks.Load()
 	if set.Len(rewrite.PhaseRequest) == 0 && hooks.Len(rewrite.PhaseRequest) == 0 {
@@ -651,20 +659,30 @@ func (s *sink) applyStreamResponse(f *mproxy.Flow, res rewrite.Result) {
 	}
 }
 
-// RequestError fires when a request through an established MITM tunnel fails. If
-// the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
-// errors) and not a plain target-unreachable error, the host is tunneled for
-// passthroughTTL: this request has already failed, later requests in the window
-// connect straight through, and the first one after the window tries
-// interception again. A request a rule rewrote never flags its host: the rule,
+// RequestError fires when a request through an established MITM tunnel fails. On
+// an HTTP/2 error the host may be tunneled for passthroughTTL (maybePassthrough):
+// this request has already failed, later connections of its task in the window
+// go straight through, and the first one after the window tries interception
+// again. A request a rule rewrote never flags its host: the rule,
 // not the interception, may be at fault. Its log names the host, the error class
 // and the rules, never the URL or the error text.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
-	fingerprint := false
+	fingerprint, task, host := false, "", ""
 	if f != nil {
 		s.bypass.Delete(keyOf(f))
 		if s.t != nil {
 			fingerprint = s.t.reportFingerprintOriginFailure(f, err)
+			task = s.t.taskIDForConn(flowClientConn(f))
+			if v, ok := s.t.flowTasks.Load(keyOf(f)); ok {
+				task = v.(string)
+			}
+			if v, ok := s.t.flowHosts.Load(keyOf(f)); ok {
+				host = v.(string)
+			}
+			// A large upload left for the target even though no answer came.
+			if v, ok := s.uploads.LoadAndDelete(keyOf(f)); ok {
+				s.recordOversize(f, v.(*bodyPrefix), nil, nil, s.t.takeFlowTaskID(f))
+			}
 			s.t.forgetFlowTask(f)
 		}
 		if snap := s.t.snaps.take(keyOf(f)); snap != nil && snap.requestRewritten() {
@@ -679,12 +697,13 @@ func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	if fingerprint {
 		return
 	}
-	s.t.maybePassthrough(f, err)
+	s.t.maybePassthrough(f, host, task, err)
 }
 
 // StreamResponseModifier passes ordinary bodies through as received, nil
-// included, without wrapping them. A response that reached the library's stream
-// threshold is never recorded; fingerprint streams use the bounded recorder.
+// included, without wrapping them. A flow that reached the library's stream
+// threshold gets no Response hook, so it is recorded from here (oversize.go);
+// fingerprint streams use the bounded recorder.
 func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Reader) {
 	out = in
 	defer func() {
@@ -692,7 +711,15 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 			out = in
 		}
 	}()
-	if s == nil || s.t == nil || f == nil || !f.Stream || f.SSE != nil {
+	if s == nil || s.t == nil || f == nil {
+		return in
+	}
+	up, _ := s.uploads.LoadAndDelete(keyOf(f))
+	upload, _ := up.(*bodyPrefix)
+	if f.SSE != nil {
+		return s.watchSSE(f, upload, in)
+	}
+	if !f.Stream {
 		return in
 	}
 	if s.t.bypassRewritesForFlow(f) {
@@ -710,14 +737,31 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) (out io.Read
 		return r
 	}
 	s.bypass.Delete(keyOf(f))
-	s.t.forgetFlowTask(f)
 	snap := s.t.snaps.take(keyOf(f))
-	if snap == nil {
+	if snap != nil {
+		s.t.snaps.largeResponses.Add(1)
+	}
+	if f.Request == nil || f.Response == nil {
+		s.t.forgetFlowTask(f)
 		return in
 	}
-	s.t.snaps.largeResponses.Add(1)
-	slog.Warn("[traffic] large response passed through, not recorded", "host", snap.host, "rules", snap.appliedRuleIDs(), "size_mib", libraryStreamBody>>20)
-	return in
+	task := s.t.takeFlowTaskID(f)
+	down := &bodyPrefix{in: in}
+	var once sync.Once
+	record := func() { once.Do(func() { s.recordOversize(f, upload, down, snap, task) }) }
+	if in == nil {
+		down.eof = true
+		record()
+		return nil
+	}
+	down.end = record
+	if done := f.Done(); done != nil {
+		go func() { // the client went away before the end of the body
+			<-done
+			record()
+		}()
+	}
+	return down
 }
 
 const fingerprintRecordBodyLimit = 256 << 10

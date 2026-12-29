@@ -237,9 +237,9 @@ func TestDeadlineSettleHonorsHardBudget(t *testing.T) {
 		wantResolve int
 		wantCause   error
 	}{
-		{name: "below cap", spent: hardCap - 1, wantResolve: 1},
+		{name: "below cap", spent: hardCap - 1, wantResolve: 1, wantCause: agent.AbortTaskEnded},
 		{name: "at cap on entry", spent: hardCap, wantCause: agent.AbortSettleDrainTimeout},
-		{name: "last token during drain", spent: hardCap - 1, duringDrain: 1},
+		{name: "last token during drain", spent: hardCap - 1, duringDrain: 1, wantCause: agent.AbortTaskEnded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -310,12 +310,13 @@ func TestBudgetStopReservesPlannerRoundCost(t *testing.T) {
 	pm.Record(llm.Usage{InputTokens: 39_959}) // +41 from stream = 40,000 total
 	pm.Finish()
 
-	// Add 155k worker/other spend -> 195k spent, 55k remaining:
+	// Add 145k worker/other spend -> 185k spent, 65k remaining (above the
+	// 62.5k reserve of one worker with 40k calls):
 	// Worker estimate (30k) still fits (budgetBlocksClaim == false),
-	// but planner (40k) + worker (30k) = 70k > 55k.
-	l.Record(llm.Usage{InputTokens: 155_000})
+	// but planner (40k) + worker (30k) = 70k > 65k.
+	l.Record(llm.Usage{InputTokens: 145_000})
 	if e.budgetBlocksClaim(task.ID) {
-		t.Fatal("worker claim should still fit at 55k remaining vs 30k intent cap")
+		t.Fatal("worker claim should still fit at 65k remaining vs 30k intent cap")
 	}
 	if err := e.checkPlanBudget(task.ID); err == nil {
 		t.Fatal("new planner round allowed when planner+worker estimate exceeds remaining")
@@ -395,4 +396,15 @@ func TestReviveGuardsPreventTimeoutSettlingAndBudgetLoops(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The final round of a timed-out task with a budget is metered against the
+// wrap-up quota, and is not told that the budget is exhausted.
+func TestDeadlineRoundCtxMetersWithoutBudgetWords(t *testing.T) {
+	l := agent.NewBudgetLedger(agent.NewBudget(100_000, 0), agent.NewBudget(0, 0))
+	ctx := deadlineRoundCtx(context.Background(), l)
+	r := agent.BudgetRoundFrom(ctx)
+	if r.WrapUp || r.Meter == nil || r.Meter.Remaining().Tokens != agent.BudgetMarginMinTokens {
+		t.Fatalf("deadline round = %+v", r)
+	}
 }

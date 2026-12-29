@@ -248,17 +248,17 @@ func (t *Traffic) ObjectFlow(ctx context.Context, host string, limit int) (Objec
 	}
 
 	// Match exact host and subdomains of the requested root host.
-	q := `SELECT e.id, e.method, COALESCE(e.url_template, ''), e.url, e.status, COALESCE(e.content_type, ''),
-COALESCE(b.req_head, ''), substr(b.req_body, 1, ?), COALESCE(b.resp_head, ''), substr(b.resp_body, 1, ?)
-FROM exchanges e
-LEFT JOIN exchange_bodies b ON b.id = e.id
-WHERE (lower(e.host) = ? OR lower(e.host) LIKE ?)`
+	where := `(lower(e.host) = ? OR lower(e.host) LIKE ?)`
 	args := []any{pcBodyReadCap, pcBodyReadCap, hostName, "%." + hostName}
+	scope, scopeArgs := scopeSQL(ctx, "e.task_id")
+	where += ` AND ` + scope
+	args = append(args, scopeArgs...)
 	if port != "" {
-		q += ` AND e.url LIKE ?`
+		where += ` AND e.url LIKE ?`
 		args = append(args, "%:"+port+"%")
 	}
-	q += ` ORDER BY e.ts ASC, e.rowid ASC LIMIT ?`
+	q := pageWithBodies(`e.id, e.method, COALESCE(e.url_template, ''), e.url, e.status, COALESCE(e.content_type, ''),
+COALESCE(b.req_head, ''), substr(b.req_body, 1, ?), COALESCE(b.resp_head, ''), substr(b.resp_body, 1, ?)`, where, `e.ts ASC, e.rowid ASC`)
 	args = append(args, pcScanLimit+1)
 
 	rows, err := t.db.QueryContext(ctx, q, args...)
@@ -658,7 +658,7 @@ func sortedStrings(m map[string]bool) []string {
 }
 
 func (t *Traffic) objectFlowTool() actool.CoreTool {
-	return actool.Build(actool.Spec{
+	return t.buildScoped(actool.Spec{
 		Name: "traffic_object_flow",
 		Description: "Analyze recorded HTTP traffic for Producer -> Consumer (P-API -> C-API) object identifier flows " +
 			"to surface concrete BOLA/IDOR candidates. Tracks object IDs (UUIDs, prefixed IDs, numeric IDs) returned in 2xx responses " +

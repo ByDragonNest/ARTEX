@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -201,6 +202,9 @@ func TestSharedBrowserArgsHardening(t *testing.T) {
 	}
 
 	args := sharedBrowserArgs("/data/browser-profiles/task-7", "http://127.0.0.1:8788", spki, "linux", false)
+	if !slices.Contains(args, "--proxy-bypass-list=<-loopback>") {
+		t.Fatalf("localhost and link-local must not skip the proxy: %v", args)
+	}
 	hasPipe := false
 	hasSPKI := false
 	for _, a := range args {

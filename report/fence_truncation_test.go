@@ -45,7 +45,10 @@ func TestTaskReportTruncationPreservesFenceDelimiters(t *testing.T) {
 			if detail < 0 || note < detail {
 				t.Fatalf("missing capped report or truncation notice:\n%s", md)
 			}
-			want := "**Detailed report:**\n\n" + strings.TrimSpace(body[:reportMaxReportBytes])
+			// The body is made inert before it is cut: backticks that open no fence
+			// are printed as text.
+			kept := strings.TrimSpace(inertBlock(strings.TrimSpace(body), false, false)[:reportMaxReportBytes])
+			want := "**Detailed report:**\n\n" + kept
 			if tc.closer != "" {
 				want += "\n" + tc.closer
 			}

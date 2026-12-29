@@ -31,24 +31,27 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 			err = errors.Join(ctx.Err(), err)
 		}
 	}()
-	// Capture the lifecycle before setup. A pause between ensureTask and
-	// session registration must also invalidate this call.
-	b.mu.Lock()
-	tc := b.tasks[taskID]
-	if tc == nil {
-		tc = &taskContainers{taskID: taskID}
-		b.tasks[taskID] = tc
-	}
-	epoch := tc.mcpEpoch
-	b.mu.Unlock()
-	// The request's block rules are part of the proxy policy, as for Exec: a
-	// call without them would replace the task's proxy by one with no rule.
-	if _, err := b.ensureTaskState(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch); err != nil {
+	pol, err := requestPolicy(req.Egress, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	if err != nil {
 		return out, err
 	}
-	// The rules are the proxy's; the bridge in the MCP container has no use
-	// for them.
-	req.DenyRules = nil
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return out, err
+	}
+	// Capture the lifecycle before setup. A pause between ensureTask and
+	// session registration must also invalidate this call.
+	tc, epoch, err := b.taskForSetup(ctx, taskID)
+	if err != nil {
+		return out, err
+	}
+	// The request's block rules are part of the proxy policy, as for Exec: a
+	// call without them would replace the task's proxy by one with no rule.
+	if _, err := b.ensureTaskPolicy(ctx, tc, pol, &epoch, nil); err != nil {
+		return out, err
+	}
+	// The policy is the proxy's; the bridge in the MCP container has no use for
+	// it, and must never see the global proxy's credentials.
+	req.DenyRules, req.Egress = nil, nil
 	tc.cleanupMu.Lock()
 	if tc.mcps == nil {
 		tc.mcps = make(map[string]*mcpContainer)
@@ -84,7 +87,7 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	res, err := b.execContainer(ctx, id, ExecRequest{
 		Argv:    append([]string{MCPBridge, "--call"}, mcpPayloadArgs(raw)...),
 		Workdir: "/workspace", TimeoutMS: req.TimeoutMS + 10000,
-	}, cleanup, "")
+	}, cleanup, "", nil)
 	if err != nil {
 		cleanupErr := cleanup(ctx)
 		out.Reset = cleanupErr == nil

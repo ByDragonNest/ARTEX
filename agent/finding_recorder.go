@@ -14,10 +14,11 @@ type FindingRecorder interface {
 
 // TrafficCaptureChecker is implemented by a FindingRecorder that owns the live
 // traffic capture (the host's evidence store). Plan() hands it to prove_goal so
-// a finding's bound traffic_ref must still exist in that capture. Without it,
+// a finding's bound traffic_ref must still be, in that capture, a complete
+// exchange of one of the finding's owners (db.ProofChecker). Without it,
 // finding proofs are refused (#124, P4.3).
 type TrafficCaptureChecker interface {
-	TrafficExists(ctx context.Context, trafficID string) (bool, error)
+	TrafficOwnedBy(ctx context.Context, trafficID string, owners []string) (bool, error)
 }
 
 // TaskTrafficCaptureChecker is implemented by a FindingRecorder that can check

@@ -5,16 +5,18 @@ import (
 	"strings"
 )
 
-// scanCommand reads the targets a command line declares. A simple curl or wget
+// scanCommand reads the targets a command line declares: those of the
+// command-string rules, then the host names written where a network program
+// reads one (scanNames), which only adds to them. A simple curl or wget
 // command skips the values of options that carry request body data: those words
 // are sent to the target and do not name a connection. Any other command line,
 // and every word not proven to be such a value, keeps the conservative
 // command-string scan.
 func (l *targetList) scanCommand(command string) {
-	if l.scanCurlOrWget(command) {
-		return
+	if !l.scanCurlOrWget(command) {
+		l.scan(command)
 	}
-	l.scan(command)
+	l.scanNames(command)
 }
 
 // commandOptionSet describes which options of one program take a value and

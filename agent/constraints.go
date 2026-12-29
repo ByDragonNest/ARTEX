@@ -1,23 +1,42 @@
 package agent
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
 
+// ErrConstraintsUnreadable reports that the task's operation constraints could
+// not be read. An unread list is not an empty one: no planning round and no
+// worker run starts on it (the planner's final round excepted).
+var ErrConstraintsUnreadable = errors.New("the task constraints could not be read")
+
+// ConstraintReader reads a task's constraints for the engine and the agents. A
+// variable so that tests can make the read fail.
+var ConstraintReader = (*db.ExplorationStore).ListConstraints
+
+// unreadConstraintsBlock replaces the constraints in the planner's final round
+// when they cannot be read.
+const unreadConstraintsBlock = "\n\n[Operation constraints]: the task constraints could not be read for this final round. Do not assume that there are none. Only close the task from the evidence already recorded."
+
 // constraintBlock renders this task's operation constraints (task_constraints) as a
 // high-priority block appended to the planner/worker system prompt. allow/deny are
 // grouped; empty string when there are no constraints (or ts is nil). The framing
 // deliberately puts these ABOVE the exploration/expansion heuristics so a declared
-// boundary wins the tug-of-war against "chase another entry surface".
-func constraintBlock(ts *db.ExplorationStore) string {
+// boundary wins the tug-of-war against "chase another entry surface". A failed
+// read is an error (ErrConstraintsUnreadable), never an empty block.
+func constraintBlock(ts *db.ExplorationStore) (string, error) {
 	if ts == nil {
-		return ""
+		return "", nil
 	}
-	rows, err := ts.ListConstraints()
-	if err != nil || len(rows) == 0 {
-		return ""
+	rows, err := ConstraintReader(ts)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrConstraintsUnreadable, err)
+	}
+	if len(rows) == 0 {
+		return "", nil
 	}
 	var allow, deny []string
 	for _, c := range rows {
@@ -32,7 +51,7 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		}
 	}
 	if len(allow) == 0 && len(deny) == 0 {
-		return ""
+		return "", nil
 	}
 	var b strings.Builder
 	b.WriteString("\n\n[Operation constraints (highest priority, above every exploration/expansion heuristic below; before generating any intent or executing any action you must first self-check for violations — if it violates a constraint, do not proceed)]:")
@@ -52,5 +71,5 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		"Explicit scope declarations, restrictions (e.g. 'only', 'limited to', or exclusions), and every deny remain binding boundaries. " +
 		"Permission to use a method by itself neither requires that method nor expands target scope. A goal or assigned intent cannot override those boundaries. " +
 		"Newly discovered targets, ports, or hosts outside the operator's declared scope must be recorded as out-of-scope facts and skipped; do not spawn intents or execute actions for them.)")
-	return b.String()
+	return b.String(), nil
 }

@@ -53,6 +53,7 @@ const task: Record<string, StatusMeta> = {
   queued: { label: t("Queued"), tone: "amber" },
   running: { label: t("Running"), tone: "blue" },
   paused: { label: t("Paused"), tone: "amber" },
+  stopping: { label: t("Stopping…"), tone: "amber" },
   done: { label: t("Completed"), tone: "green" },
   failed: { label: t("Failed"), tone: "red" },
   timeout: { label: t("Timed out"), tone: "amber" },
@@ -80,6 +81,7 @@ const finding: Record<string, StatusMeta> = {
 const engine: Record<string, StatusMeta> = {
   exploring: { label: t("Exploring"), tone: "blue" },
   paused: { label: t("Paused"), tone: "amber" },
+  stopping: { label: t("Stopping…"), tone: "amber" },
   stalled: { label: t("Stalled"), tone: "red" },
   idle: { label: t("Idle"), tone: "neutral" },
 };

@@ -859,6 +859,9 @@ func dexInvokeRegister(op byte, u0, u2 uint16, arg int) (uint16, bool) {
 // looksLikeCredential reports whether a string constant matches one of the
 // credential patterns of the string scan. Such a value is never listed.
 func looksLikeCredential(v string) bool {
+	if hasURLCredentials(v) {
+		return true
+	}
 	for _, pat := range secretPatterns {
 		if pat.re.MatchString(v) {
 			return true

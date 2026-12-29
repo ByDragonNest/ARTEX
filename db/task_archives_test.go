@@ -147,7 +147,7 @@ func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 	}
 	exhaustedAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	chainCreatedAt := exhaustedAt.Add(-time.Hour)
-	if _, err := d.Exec(`UPDATE tasks SET company_id=$2,llm_profile_id=$3,active_llm_profile_id=$3 WHERE id=$1`, task.ID, companyID, llmProfileID); err != nil {
+	if _, err := d.Exec(`UPDATE tasks SET company_id=$2,llm_profile_id=$3,active_llm_profile_id=$3,turbo=true WHERE id=$1`, task.ID, companyID, llmProfileID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`INSERT INTO task_llm_profiles(task_id,profile_id,position,status,last_error,exhausted_at,created_at,updated_at)
@@ -228,6 +228,11 @@ VALUES ($1,true,3,17,23,9007199254740993,'expired-fixture',now()-interval '1 hou
 VALUES ($1,repeat('a',64),'{"proposals":[{"text":"preserved note"}]}',ARRAY[9007199254740995])`, task.ID); err != nil {
 		t.Fatal(err)
 	}
+	inherited, err := d.CreateTriggeredConversation("mainagent", "archived source", false, true, []int64{task.ID})
+	if err != nil || !inherited.Turbo {
+		t.Fatalf("triggered chat: %+v, %v", inherited, err)
+	}
+	defer func() { _ = d.DeleteConversation(inherited.ID) }()
 	archive, err := d.QueueTaskArchive(task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +329,9 @@ VALUES ($1,repeat('a',64),'{"proposals":[{"text":"preserved note"}]}',ARRAY[9007
 	if _, err := d.Exec(`DELETE FROM companies WHERE id=$1`, companyID); err != nil {
 		t.Fatal(err)
 	}
+	if d.ConversationTurbo(inherited.ID) {
+		t.Fatal("a chat kept the Turbo of an archived task")
+	}
 	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -364,6 +372,9 @@ VALUES ($1,repeat('a',64),'{"proposals":[{"text":"preserved note"}]}',ARRAY[9007
 	}
 	if live.Name != "cold task" || !live.Paused {
 		t.Fatalf("restored task metadata mismatch: %+v", live)
+	}
+	if live.Turbo {
+		t.Fatal("a restored task must come back with Turbo off")
 	}
 	var restored int
 	if err := d.QueryRow(`SELECT count(*) FROM task_dreamer_state s
@@ -437,7 +448,8 @@ func TestTaskArchiveBlockersIgnoreQueuedDependents(t *testing.T) {
 		t.Fatal(err)
 	}
 	dependent, err := d.CreateTaskWithOptions("archive blocker dependent", "dependent", TaskCreateOptions{
-		SourceTaskIDs: []int64{source.ID},
+		SourceTaskIDs:    []int64{source.ID},
+		SourcesTrustedBy: "operator",
 	})
 	if err != nil {
 		_ = d.DeleteTask(source.ID)

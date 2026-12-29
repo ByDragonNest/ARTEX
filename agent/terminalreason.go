@@ -44,6 +44,10 @@ var reasonHint = map[harness.TerminalReason]string{
 	harness.ReasonAbortedTools:      "the run was cancelled during tool execution",
 }
 
+// budgetStopHint explains a run the budget ended (see IsBudgetStop). The planner
+// reads it: it must not pass for a provider failure worth redispatching.
+const budgetStopHint = "the run budget ended this run and the platform sent no further model call; the provider did not fail. The intent is marked exhausted: what it wrote back is kept and the rest is unfinished. Do not dispatch it again unchanged; if it was close to a result, continue from what it recorded"
+
 // refusalHint explains a turn the provider declined (see IsRefusalStop).
 const refusalHint = "the provider's safety system declined this request, so the model produced no output; the intent was not completed, and resending the same request unchanged is expected to be refused again. With LLM Recording on, the raw response carries the provider's stop details"
 
@@ -82,6 +86,8 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 		}
 	} else if reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout {
 		sum = "(run budget cap reached (" + string(reason) + "); wrap-up wrote back facts" + progressSuffix(term, tr) + "; no text summary this run)"
+	} else if IsBudgetStop(term.Err) {
+		sum = "(run cut short by the budget: " + term.Err.Error() + progressSuffix(term, tr) + "; what it had not written back is lost)"
 	} else if refused {
 		sum = "(no text summary; provider refusal (stop_reason " + stop + "): " + firstLine(refusalHint, 80) + ")"
 	} else {
@@ -93,7 +99,9 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	b.WriteString(sum)
 	b.WriteString("\n\n")
 	displayReason := terminalReasonLabel(reason)
-	if refused {
+	if IsBudgetStop(term.Err) {
+		fmt.Fprintf(&b, "- **Terminal state**: `budget` - %s\n", budgetStopHint)
+	} else if refused {
 		fmt.Fprintf(&b, "- **Terminal state**: `%s`, but the last model call ended with stop_reason `%s` - %s\n", displayReason, stop, refusalHint)
 	} else {
 		fmt.Fprintf(&b, "- **Terminal state**: `%s` - %s\n", displayReason, terminalReasonHint(reason))

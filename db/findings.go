@@ -10,6 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
 // MaxDerivedFindingNameRunes bounds a finding name auto-derived from summary or
@@ -156,11 +160,97 @@ func ValidSeverity(s string) bool {
 	return false
 }
 
+// severityWords are the level names looked for in a free-text severity, from
+// the highest to the lowest.
+var severityWords = []string{SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow}
+
+// NormalizeSeverity reduces the free-text severity a model writes ("High (CVSS
+// 8.1)", "Critical - RCE") to its level. A level is recognized when at least one
+// level word stands alone: followed by the end of the text, punctuation or a
+// score. The result is then the highest level word found anywhere in the text,
+// so the reduction never lowers what was written. Text with no recognized level
+// is returned trimmed and otherwise untouched: it is counted and notified as
+// unrecognized instead of being guessed. "severity" may follow the level
+// ("High severity"). With no level word, a text that is "info" or
+// "informational", alone or followed by a zero score or a note ("Info (0.0)",
+// "info - banner"), is stored as "info": not one of the four levels, so a
+// threshold holds it back.
+func NormalizeSeverity(s string) string {
+	s = strings.TrimSpace(s)
+	text := strings.ToLower(s)
+	highest, recognized := "", false
+	for _, level := range severityWords {
+		for at := 0; ; {
+			i := strings.Index(text[at:], level)
+			if i < 0 {
+				break
+			}
+			start := at + i
+			at = start + len(level)
+			before, _ := utf8.DecodeLastRuneInString(text[:start])
+			after, _ := utf8.DecodeRuneInString(text[at:])
+			if (start > 0 && isWordRune(before)) || (at < len(text) && isWordRune(after)) {
+				continue // part of a longer word: "highest", "below"
+			}
+			if highest == "" {
+				highest = level
+			}
+			rest := strings.TrimSpace(text[at:])
+			if after, ok := strings.CutPrefix(rest, "severity"); ok {
+				if r, _ := utf8.DecodeRuneInString(after); after == "" || !isWordRune(r) {
+					rest = strings.TrimSpace(after)
+				}
+			}
+			next, _ := utf8.DecodeRuneInString(rest)
+			if rest == "" || unicode.IsPunct(next) || unicode.IsSymbol(next) || unicode.IsDigit(next) || strings.HasPrefix(rest, "cvss") {
+				recognized = true
+			}
+		}
+	}
+	if recognized {
+		return highest
+	}
+	if highest == "" && isInfoSeverity(text) {
+		return notify.SeverityInfo
+	}
+	return s
+}
+
+// isInfoSeverity reports whether the lowercased text starts with "info" or
+// "informational" as the severity itself, not as a word of a sentence.
+func isInfoSeverity(text string) bool {
+	rest, ok := strings.CutPrefix(text, "informational")
+	if !ok {
+		rest, ok = strings.CutPrefix(text, notify.SeverityInfo)
+	}
+	if !ok {
+		return false
+	}
+	note := strings.TrimSpace(rest)
+	spaced := rest != strings.TrimLeft(rest, " ")
+	if after, found := strings.CutPrefix(note, "severity"); found && spaced {
+		spaced = after != strings.TrimLeft(after, " ")
+		note = strings.TrimSpace(after)
+	}
+	// "Info (CVSS 9.8)" contradicts itself: it stays unrecognized, so it is notified.
+	score := strings.TrimLeft(strings.TrimPrefix(strings.TrimLeft(note, "([:,;-–— "), "cvss"), "(:= v")
+	if digits := score[:len(score)-len(strings.TrimLeft(score, "0123456789."))]; strings.ContainsAny(digits, "123456789") {
+		return false
+	}
+	next, _ := utf8.DecodeRuneInString(note)
+	return note == "" || note == "." || note == "!" || strings.ContainsRune("([:,;", next) || unicode.IsDigit(next) ||
+		(spaced && strings.ContainsRune("-–—", next))
+}
+
+func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+
 // AddFinding inserts a finding into the standalone findings table. taskID and
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
 // vulnclass). Returns the new finding id.
 func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
-	name = ResolveFindingName(name, summary, vulnclass)
+	vulnclass, severity, summary, evidence, worker = utf8Clean(vulnclass), utf8Clean(severity), utf8Clean(summary), utf8Clean(evidence), utf8Clean(worker)
+	name = ResolveFindingName(utf8Clean(name), summary, vulnclass)
+	severity = NormalizeSeverity(severity)
 	aidsJSON, _ := json.Marshal(assetIDs)
 	if assetIDs == nil {
 		aidsJSON = []byte("[]")
@@ -588,7 +678,7 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	var intentID int64
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
+		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, jsonbClean(raw)).Scan(&intentID); err != nil {
 		return 0, Activity{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
@@ -688,16 +778,21 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 // cards and vuln-class filter — computed server-side so it stays exact
 // regardless of pagination.
 type FindingStats struct {
-	Total       int                 `json:"total"`
-	Pending     int                 `json:"pending"`
-	Submitted   int                 `json:"submitted"`
-	Accepted    int                 `json:"accepted"`
-	Critical    int                 `json:"critical"`
-	High        int                 `json:"high"`
-	Medium      int                 `json:"medium"`
-	Low         int                 `json:"low"`
-	VulnClasses []string            `json:"vulnclasses"`
-	Tasks       []FindingTaskOption `json:"tasks"` // tasks that have findings (for the "by task" dropdown)
+	Total     int `json:"total"`
+	Pending   int `json:"pending"`
+	Submitted int `json:"submitted"`
+	Accepted  int `json:"accepted"`
+	Critical  int `json:"critical"`
+	High      int `json:"high"`
+	Medium    int `json:"medium"`
+	Low       int `json:"low"`
+	// Info counts the informational findings, which are not one of the levels.
+	Info int `json:"info"`
+	// Unrecognized counts the findings whose severity is none of the four
+	// levels nor "info", so they do not vanish from the totals by level.
+	Unrecognized int                 `json:"unrecognized"`
+	VulnClasses  []string            `json:"vulnclasses"`
+	Tasks        []FindingTaskOption `json:"tasks"` // tasks that have findings (for the "by task" dropdown)
 }
 
 // FindingTaskOption is one entry in the findings page's task filter: a task that
@@ -741,7 +836,8 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		COUNT(*) FILTER (WHERE f.severity = 'critical'),
 		COUNT(*) FILTER (WHERE f.severity = 'high'),
 		COUNT(*) FILTER (WHERE f.severity = 'medium'),
-		COUNT(*) FILTER (WHERE f.severity = 'low')`+from+where, args...).Scan(&st.Total, &st.Pending, &st.Submitted, &st.Accepted, &st.Critical, &st.High, &st.Medium, &st.Low)
+		COUNT(*) FILTER (WHERE f.severity = 'low'),
+		COUNT(*) FILTER (WHERE lower(f.severity) = 'info')`+from+where, args...).Scan(&st.Total, &st.Pending, &st.Submitted, &st.Accepted, &st.Critical, &st.High, &st.Medium, &st.Low, &st.Info)
 	if err != nil {
 		return nil, err
 	}
@@ -782,6 +878,7 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		return nil, err
 	}
 	if strings.TrimSpace(company) != "" {
+		st.countUnrecognized()
 		return st, nil
 	}
 	archived, err := d.archivedTaskAggregates()
@@ -802,6 +899,7 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		st.High += cold.High
 		st.Medium += cold.Medium
 		st.Low += cold.Low
+		st.Info += cold.Info
 		for _, vulnclass := range cold.VulnClasses {
 			if vulnclass != "" {
 				vulnclasses[vulnclass] = true
@@ -813,7 +911,12 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		st.VulnClasses = append(st.VulnClasses, vulnclass)
 	}
 	sort.Strings(st.VulnClasses)
+	st.countUnrecognized()
 	return st, nil
+}
+
+func (st *FindingStats) countUnrecognized() {
+	st.Unrecognized = max(0, st.Total-st.Critical-st.High-st.Medium-st.Low-st.Info)
 }
 
 // GetFinding returns a single finding row (with task_description joined and the
@@ -858,6 +961,10 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 			return err
 		}
 		if nodeID.Valid {
+			// Before the edges go: a goal it proved must not stay met without it.
+			if err := reopenGoalsProvedByNodeTx(context.Background(), tx, nodeID.Int64); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
 				return err
 			}
@@ -1001,6 +1108,7 @@ func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error
 // col and jsonKey MUST be trusted constants (they are interpolated into SQL) — never
 // pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
+	val = utf8Clean(val)
 	var nodeID *int64
 	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
 	if err == sql.ErrNoRows {
@@ -1020,6 +1128,7 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 // SetFindingSeverity updates one finding's severity (+ node payload sync). Returns
 // rows affected (0 when no finding has that id).
 func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
+	severity = NormalizeSeverity(severity)
 	return d.setFindingCol(id, "severity", "severity", severity)
 }
 

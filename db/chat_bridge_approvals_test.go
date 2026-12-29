@@ -54,7 +54,7 @@ func TestChatBridgeApprovalLifecycle(t *testing.T) {
 		}
 	}
 	got, err := d.ChatBridgeApprovalsToPush(ctx, kind, []string{"100"}, false, 10)
-	if err != nil || len(got) != 1 || got[0].PendingID != pending || got[0].ChatID != "100" || got[0].ChatType != "private" || got[0].ToolName != "bash" {
+	if err != nil || len(got) != 1 || got[0].PendingID != pending || got[0].ChatID != "100" || got[0].ChatType != "private" || got[0].TaskID != taskID {
 		t.Fatalf("to push = %+v %v", got, err)
 	}
 
@@ -83,6 +83,10 @@ func TestChatBridgeApprovalLifecycle(t *testing.T) {
 		if a, err := d.UseChatBridgeApproval(ctx, kind, c.chat, c.msg, c.hash, "u", br.ConfigVersion); err != nil || a != nil {
 			t.Fatalf("press %+v = %+v %v", c, a, err)
 		}
+	}
+	// Reading the push does not spend it.
+	if a, err := d.OpenChatBridgeApproval(ctx, kind, "100", "555", "hash-1"); err != nil || a == nil || a.PendingID != pending || a.MessageText != "Approval needed" {
+		t.Fatalf("open = %+v %v", a, err)
 	}
 	// The right press counts once.
 	a, err := d.UseChatBridgeApproval(ctx, kind, "100", "555", "hash-1", "telegram user 7", br.ConfigVersion)

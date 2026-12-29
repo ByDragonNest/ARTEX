@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -278,7 +279,7 @@ func TestRawHTTPToolIncompleteReadReturnsErrorAndStoresIncomplete(t *testing.T) 
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		_, _ = http.ReadRequest(bufio.NewReader(conn))
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")
 	}()
 	rec := &fakeWireRecorder{}
@@ -315,7 +316,7 @@ func TestRaceHTTPToolTruncatedAttemptIsErrorAndReported(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				_, _ = io.ReadAll(c)
+				_, _ = http.ReadRequest(bufio.NewReader(c))
 				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab")
 			}(conn)
 		}
@@ -458,7 +459,12 @@ func TestWirePolicyDialRoutesThroughGlobalProxy(t *testing.T) {
 	}()
 
 	ctx := wireTestContext("7", []string{"127.0.0.1/32"}, nil)
-	ctx = WithWireUpstreamProxy(ctx, "http://"+proxyLn.Addr().String())
+	route, err := egressroute.New("http://"+proxyLn.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intercept.SetEgressRoute(func() egressroute.Route { return route })
+	defer intercept.SetEgressRoute(nil)
 	dial := wirePolicyDial(ctx, "RawHTTP")
 	conn, err := dial(ctx, "tcp", backend.Addr().String())
 	if err != nil {
@@ -484,12 +490,10 @@ func TestWirePolicyDialRoutesThroughGlobalProxy(t *testing.T) {
 }
 
 type toggledWireRuntime struct {
-	rec   WireRecorder
-	proxy string
+	rec WireRecorder
 }
 
 func (r *toggledWireRuntime) Recorder() WireRecorder { return r.rec }
-func (r *toggledWireRuntime) UpstreamProxy() string  { return r.proxy }
 
 func TestWireRuntimeRevokesRecorderMidRun(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))

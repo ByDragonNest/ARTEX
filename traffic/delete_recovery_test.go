@@ -14,7 +14,7 @@ func TestRecoverRejectsInvalidDeleteJournalBeforeChanges(t *testing.T) {
 	}
 	defer tr.Close()
 	const host = "archive.example"
-	insertArchiveRecoveryExchange(t, tr, "kept", host)
+	insertArchiveRecoveryExchange(t, tr, "kept", host, "")
 	parent := filepath.Join(dir, hostDeleteStageParent)
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
@@ -78,8 +78,8 @@ func TestRecoverDeleteStageWithoutLegacyTrees(t *testing.T) {
 	}
 	defer tr.Close()
 	const host = "sqlite-only.example"
-	insertArchiveRecoveryExchange(t, tr, "sqlite-only", host)
-	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 10, 23)
+	insertArchiveRecoveryExchange(t, tr, "sqlite-only", host, "23")
+	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, []string{"23"}, 10, 23, inventoryOf(t, tr, []string{"23"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestRecoverDeleteStageRejectsSymlinks(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(dir, host), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 2, 4)
+			stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, []string{"4"}, 2, 4, inventoryOf(t, tr, []string{"4"}))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -48,17 +48,20 @@ type findingView struct {
 	Q         Quality // proof-strength fields grafted from the standalone row
 }
 
+// findingPayload is what the report reads from a finding node.
+type findingPayload struct {
+	VulnClass string `json:"vulnclass"`
+	Name      string `json:"name"`
+	Severity  string `json:"severity"`
+	Summary   string `json:"summary"`
+	Status    string `json:"status"`
+	Evidence  struct {
+		PoC string `json:"poc"`
+	} `json:"evidence"`
+}
+
 func parseFinding(n *db.Node) findingView {
-	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Severity  string `json:"severity"`
-		Summary   string `json:"summary"`
-		Status    string `json:"status"`
-		Evidence  struct {
-			PoC string `json:"poc"`
-		} `json:"evidence"`
-	}
+	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
 	return findingView{VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC, Status: p.Status}
 }
@@ -121,8 +124,18 @@ func (c *findingCounts) writeSummary(b *strings.Builder) {
 	}
 }
 
+// findingHeading is the raw heading, used to recognize it in a report body;
+// printedHeading is the one written into a document.
 func findingHeading(severity, name string) string {
-	return fmt.Sprintf("[%s] %s", strings.ToUpper(nz(strings.TrimSpace(severity), "unrated")), name)
+	return fmt.Sprintf("[%s] %s", headingSeverity(severity), name)
+}
+
+func printedHeading(severity, name string) string {
+	return fmt.Sprintf("[%s] %s", inline(headingSeverity(severity)), inline(name))
+}
+
+func headingSeverity(severity string) string {
+	return strings.ToUpper(nz(strings.TrimSpace(severity), "unrated"))
 }
 
 // A legacy record's entire summary can also be its derived display name.
@@ -134,7 +147,7 @@ func writeFindingSummary(b *strings.Builder, name, summary string, single bool) 
 	if single {
 		b.WriteString("## Summary\n\n")
 	}
-	fmt.Fprintf(b, "%s\n\n", nz(summary, "_No summary provided._"))
+	fmt.Fprintf(b, "%s\n\n", nz(inertBlock(summary, true, false), "_No summary provided._"))
 }
 
 func reportTime(t time.Time) string {
@@ -147,8 +160,8 @@ func reportTime(t time.Time) string {
 // Markdown renders the report.
 func Markdown(in Input) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Penetration Test Report — %s\n\n", nz(in.Title, "Unnamed task"))
-	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(in.Goal, "(unspecified)"))
+	fmt.Fprintf(&b, "# Penetration Test Report — %s\n\n", nz(inline(in.Title), "Unnamed task"))
+	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(inline(in.Goal), "(unspecified)"))
 	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", reportTime(in.GeneratedAt))
 
 	// A finding triaged as false positive, duplicate or ignored is not a
@@ -194,7 +207,7 @@ func Markdown(in Input) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		fmt.Fprintf(&b, "%s %d", inline(t), in.AssetCounts[t])
 	}
 	b.WriteString("\n\n")
 	if len(fs) > 0 {
@@ -212,9 +225,9 @@ func Markdown(in Input) string {
 				b.WriteString("---\n\n")
 			}
 			name := nz(f.Name, nz(f.VulnClass, "Uncategorized"))
-			fmt.Fprintf(&b, "### %d. %s\n\n", i+1, findingHeading(f.Severity, name))
+			fmt.Fprintf(&b, "### %d. %s\n\n", i+1, printedHeading(f.Severity, name))
 			writeFindingSummary(&b, name, f.Summary, false)
-			fmt.Fprintf(&b, "- **Status**: %s\n\n", nz(f.Status, "Not recorded"))
+			fmt.Fprintf(&b, "- **Status**: %s\n\n", nz(inline(f.Status), "Not recorded"))
 			writeAssessment(&b, f.Q, f.PoC, "####", true)
 			b.WriteString(staleReportNotice(f.Q.ReportStale()))
 			b.WriteString(detailedReport(reportBody(f.Q.Report, name, f.Severity), "**Detailed report:**"))
@@ -224,7 +237,7 @@ func Markdown(in Input) string {
 	if c := in.Coverage; c != nil {
 		fmt.Fprintf(&b, "## Coverage gaps\n\n")
 		if c.Completeness != nil {
-			fmt.Fprintf(&b, "- **Completeness**: %s. %s\n", c.Completeness.State, c.Completeness.Caveat)
+			fmt.Fprintf(&b, "- **Completeness**: %s. %s\n", inline(c.Completeness.State), inline(c.Completeness.Caveat))
 		}
 		fmt.Fprintf(&b, "- Ledger entries: %d, open gaps: %d\n", len(c.Entries), len(c.Gaps))
 		for i, g := range c.Gaps {
@@ -232,7 +245,7 @@ func Markdown(in Input) string {
 				fmt.Fprintf(&b, "- and %d more (see the coverage API)\n", len(c.Gaps)-reportMaxGaps)
 				break
 			}
-			fmt.Fprintf(&b, "- %s\n", g)
+			fmt.Fprintf(&b, "- %s\n", inline(g.String()))
 		}
 		b.WriteString("\n")
 	}

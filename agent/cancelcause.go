@@ -33,6 +33,10 @@ var (
 		"The orchestrating agent called the pause_task tool to pause this task. This Planner/Worker run was actively cancelled; running intents return to frontier(open) and are executed again after resuming")
 	AbortSandboxUnavailable = cause("sandbox_unavailable", "The sandbox runner is unavailable",
 		"The required sandbox runner or Docker backend is unavailable. The task was paused without local execution fallback; running intents return to frontier(open) and can run again after the operator resumes the task")
+	AbortPausedForSafety = cause("paused_for_safety", "The task was paused for safety",
+		"The platform paused the task because it could not confirm that its network access or commands were revoked. Only the operator can resume it, once the processes are confirmed stopped")
+	AbortNetworkRestricted = cause("network_restricted", "The network of the task was restricted",
+		"An operator restricted the network while commands of this task were running without a sandbox, so they were cancelled; running intents return to frontier(open) and run again under the new rules")
 	AbortTaskDeleted = cause("task_deleted", "The task was deleted",
 		"The task is being deleted (DELETE /api/tasks/{id}); the deletion barrier has cancelled the task's running Planner, Worker, and main agent; this run's results will not be used")
 	AbortPausedOnReload = cause("paused_on_reload", "Restored the paused state on startup",
@@ -41,6 +45,8 @@ var (
 		"The planner judged the task goals met and set the task to done, then cancelled the Workers still running; these intents are marked stopped, not failed")
 	AbortSettleDrainTimeout = cause("settle_drain_timeout", "Task timeout wrap-up wait expired",
 		"After the task hit timeout it waited for running Workers to wrap up gracefully, but the 90-second drain grace was still not enough, so a hard cancel was performed; intents are marked exhausted, and facts and assets already written during wrap-up are kept")
+	AbortTaskEnded = cause("task_ended", "The task has ended",
+		"The task reached its end (time or budget used up, or no goal and no work left), so the background work it still had, such as the memory summary, was cancelled")
 
 	// Per-work context.
 	AbortKilledByPlanner = cause("killed_by_planner", "The planner terminated this intent",
@@ -65,6 +71,10 @@ var (
 		"When the user paused the task, the running main agent conversation was cancelled along with it. Activity records already produced are kept; this turn's messages are not automatically replayed after the task resumes")
 	AbortChatTurnFinished = cause("chat_turn_finished", "Turn finished normally; context released",
 		"This conversation turn finished normally, and the server is releasing that turn's context resources. This is not an interruption; if it appears in an interruption message, the cancel and finish events raced")
+	AbortTriggerHeld = cause("trigger_held", "Stopped with the task it works for",
+		"The task whose event started this conversation was paused, so its run was cancelled. The run starts again from the beginning, in a new conversation, once the pause is over")
+	AbortTaskTurnPaused = cause("task_turn_paused", "Stopped with the pause of its task",
+		"The task this conversation works for was paused, so the answer in progress was cancelled. It does not start again: send the message once the task is resumed")
 
 	// Process-level and per-run hard backstop.
 	AbortShutdown = cause("shutdown", "The backend process is shutting down",

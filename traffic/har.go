@@ -66,6 +66,9 @@ type HARLog struct {
 	Truncated       bool       `json:"_truncated,omitempty"`
 	TruncatedReason string     `json:"_truncatedReason,omitempty"`
 	TotalMatched    int        `json:"_totalMatched,omitempty"`
+	// HeaderSecretsRemoved says that the access headers carry no value. Bodies
+	// and addresses may still hold secrets.
+	HeaderSecretsRemoved bool `json:"_headerSecretsRemoved,omitempty"`
 }
 
 type HARCreator struct {
@@ -180,6 +183,7 @@ type HARExportOptions struct {
 	MaxEntries     int
 	MaxTotalBytes  int64 // raw header + body bytes cap
 	MaxJSONBytes   int64 // marshaled JSON cap (defaults to DefaultHARMaxExportJSONBytes)
+	IncludeSecrets bool  // keep the values of cookie, token and key headers
 }
 
 // HARExportMeta reports export counts and whether a cap stopped the export.
@@ -631,7 +635,7 @@ func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
 
 	res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		ex.id, ex.ts, ex.host, ex.method, ex.urlTemplate, ex.rawURL, ex.status, ex.respCT, len(ex.reqBody), len(ex.respBody))
+		ex.id, ex.ts, foldHost(ex.host), ex.method, ex.urlTemplate, ex.rawURL, ex.status, ex.respCT, len(ex.reqBody), len(ex.respBody))
 	if err != nil {
 		return false, fmt.Errorf("writing index: %w", err)
 	}
@@ -757,6 +761,13 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 		reqProto, reqHeaders := parseStoredRequestHead(reqHead)
 		respProto, respStatusText, respHeaders := parseStoredResponseHead(respHead)
 
+		exchangeID := r.id
+		if !opts.IncludeSecrets {
+			removeHARHeaderSecrets(reqHeaders)
+			removeHARHeaderSecrets(respHeaders)
+			exchangeID = redactedHARExchangeID(r.id)
+		}
+
 		harReq := HARRequest{
 			Method:      r.method,
 			URL:         redactURLUserinfo(r.rawURL),
@@ -803,7 +814,7 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 			Response:        harResp,
 			Cache:           HARCache{},
 			Timings:         HARTimings{Send: -1, Wait: -1, Receive: -1},
-			ArtexExchangeID: r.id,
+			ArtexExchangeID: exchangeID,
 		}
 
 		entryJSON, err := json.Marshal(entry)
@@ -834,6 +845,8 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 			Entries:         entries,
 			Truncated:       meta.Truncated,
 			TruncatedReason: meta.TruncatedReason,
+
+			HeaderSecretsRemoved: !opts.IncludeSecrets,
 		},
 	}
 	if meta.Truncated {

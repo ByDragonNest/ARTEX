@@ -122,7 +122,10 @@ func TestFailLoopDetector(t *testing.T) {
 				{id: "3", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerBudgetWrapup, isError: true},
 				{id: "4", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerBudgetWrapup, isError: true},
 				{id: "5", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerBudgetWrapup, isError: true},
-				{id: "6", tool: "Bash", input: `{"command":"ls /nope"}`, output: "missing", isError: true, want: true},
+				{id: "6", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerWrapupRefusal, isError: true},
+				{id: "7", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerWrapupRefusal, isError: true},
+				{id: "8", tool: "Bash", input: `{"command":"ls /nope"}`, output: "Blocked by hook: " + WorkerWrapupRefusal, isError: true},
+				{id: "9", tool: "Bash", input: `{"command":"ls /nope"}`, output: "missing", isError: true, want: true},
 			},
 		},
 	}

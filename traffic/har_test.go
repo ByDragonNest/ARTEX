@@ -191,7 +191,7 @@ func TestHARRoundTripPlainBase64BinaryEmptyAndLargeBlob(t *testing.T) {
 	}
 
 	// Export HAR from src.
-	exported, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{CreatorVersion: "2.3.0"})
+	exported, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{CreatorVersion: "2.3.0", IncludeSecrets: true})
 	if err != nil {
 		t.Fatalf("ExportHAR: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestHARRoundTripPlainBase64BinaryEmptyAndLargeBlob(t *testing.T) {
 		t.Fatalf("dst import = %+v, want 4/0/0", reimpFresh)
 	}
 
-	exportedDst, _, err := dst.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{CreatorVersion: "2.3.0"})
+	exportedDst, _, err := dst.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{CreatorVersion: "2.3.0", IncludeSecrets: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +518,7 @@ VALUES(?,'POST /ping HTTP/1.1\nHost: same.example\n',?,'HTTP/1.1 200 OK\n',?)`, 
 		}
 	}
 
-	exported, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{})
+	exported, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{IncludeSecrets: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +601,7 @@ func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	doc, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{})
+	doc, meta, err := src.ExportHAR(PageQuery{RespMin: -1, RespMax: -1}, HARExportOptions{IncludeSecrets: true})
 	if err != nil {
 		t.Fatalf("ExportHAR near cap: %v", err)
 	}

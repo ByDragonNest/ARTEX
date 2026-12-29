@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ApprovalRequest, HiddenTextWarning } from "@/components/approval-request";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -49,6 +50,7 @@ import type {
   InterceptRisk,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleText } from "@/lib/visible-text";
 
 import { approvalRecordsReducer, initialApprovalRecordsState } from "./_state/approval-records.reducer";
 
@@ -175,18 +177,29 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
           {t("Model decision")}
         </Badge>
       ) : (
-        <span className="truncate">{row.rule_name || t("Rule not recorded or deleted")}</span>
+        <span className="truncate">{visibleText(row.rule_name || t("Rule not recorded or deleted"))}</span>
       )}
       {showReason ? (
-        <p className="truncate text-muted-foreground text-xs" title={reason}>
-          {reason || t("No reason recorded")}
+        <p className="truncate text-muted-foreground text-xs" title={reason && visibleText(reason)}>
+          {visibleText(reason || t("No reason recorded"))}
         </p>
       ) : null}
     </div>
   );
 }
 
-function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
+// `full` drops the height limit, for a request that is still waiting for a decision.
+function CodeBlock({
+  label,
+  text,
+  truncated = false,
+  full = false,
+}: {
+  label: string;
+  text: string;
+  truncated?: boolean;
+  full?: boolean;
+}) {
   async function copy() {
     try {
       await navigator.clipboard.writeText(text);
@@ -198,15 +211,20 @@ function CodeBlock({ label, text, truncated = false }: { label: string; text: st
   return (
     <section className="flex min-w-0 flex-col gap-2" aria-label={label}>
       <div className="flex items-center justify-between gap-2">
-        <h3 className="font-medium text-muted-foreground text-xs">{label}</h3>
+        <h3 className="font-medium text-muted-foreground text-xs">{visibleText(label)}</h3>
         {text ? (
           <Button variant="ghost" size="icon-xs" aria-label={t("Copy {label}", { label })} onClick={() => void copy()}>
             <CopyIcon />
           </Button>
         ) : null}
       </div>
-      <pre className="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/60 p-3 font-mono text-xs leading-6 [overflow-wrap:anywhere]">
-        {text || t("Not recorded")}
+      <pre
+        className={cn(
+          "min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/60 p-3 font-mono text-xs leading-6 [overflow-wrap:anywhere]",
+          !full && "max-h-80",
+        )}
+      >
+        {visibleText(text || t("Not recorded"))}
       </pre>
       {truncated ? (
         <p className="text-muted-foreground text-xs">{t("Content truncated; the above is the saved excerpt.")}</p>
@@ -380,9 +398,11 @@ function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; bus
 }
 
 // AlwaysAllowAction creates an argv allow rule from a pending Bash request.
-// The prefix comes from the server; the request itself stays pending.
+// The prefix comes from the server; the request itself stays pending. The rule
+// is global, so it takes a confirmation, and nothing is offered without a prefix.
 function AlwaysAllowAction({ id, prefix }: { id: number; prefix?: string }) {
   const [busy, setBusy] = React.useState(false);
+  const [confirming, setConfirming] = React.useState(false);
   async function create() {
     setBusy(true);
     try {
@@ -400,9 +420,30 @@ function AlwaysAllowAction({ id, prefix }: { id: number; prefix?: string }) {
   }
   return (
     <div className="flex flex-col gap-1">
-      <Button size="sm" variant="outline" className="self-start" disabled={busy} onClick={() => void create()}>
-        {prefix ? t('Always allow "{prefix} *"', { prefix }) : t("Always allow")}
+      <Button
+        size="sm"
+        variant="outline"
+        className="self-start"
+        disabled={busy || !prefix}
+        onClick={() => setConfirming(true)}
+      >
+        {prefix ? t('Always allow "{prefix} *"', { prefix: visibleText(prefix) }) : t("Always allow")}
       </Button>
+      <AlertDialog open={confirming && Boolean(prefix)} onOpenChange={setConfirming}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('Always allow "{prefix} *"', { prefix: visibleText(prefix ?? "") })}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("This rule applies to all tasks and all clients, not only to this request.")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <HiddenTextWarning value={prefix} />
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void create()}>{t("Create rule")}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <p className="text-muted-foreground text-xs">
         {t(
           "The prefix does not constrain flags, and it does not cover what the program does next (git hooks, npm scripts, docker images).",
@@ -471,11 +512,22 @@ export function ApprovalDetail({
 
   return (
     <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
+      <HiddenTextWarning
+        value={[
+          row.tool_name,
+          current.agent_name,
+          current.rule_name,
+          current.reason,
+          row.tool_input,
+          detail?.always_allow_prefix,
+        ]}
+      />
       <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <CodeBlock
             label={t("{agent} · tool request", { agent: current.agent_name || current.conv_agent_key || t("Agent") })}
             text={JSON.stringify(row.tool_input ?? {}, null, 2)}
+            full={current.status === "pending"}
           />
           {command ? (
             <Collapsible>
@@ -503,9 +555,9 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
-            {current.reason?.replace(/^\[model\]\s*/, "") || t("No approval reason recorded")}
+            {visibleText(current.reason?.replace(/^\[model\]\s*/, "") || t("No approval reason recorded"))}
           </p>
-          {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
+          {audit?.decision_reason ? <p className="text-sm">{visibleText(audit.decision_reason)}</p> : null}
           {audit?.effective_action ? (
             <p className="text-sm">{t("Final action: {action}", { action: actionLabels[audit.effective_action] })}</p>
           ) : null}
@@ -533,7 +585,7 @@ export function ApprovalDetail({
                   {row.risk.reasons.length ? (
                     <ul className="list-disc pl-4">
                       {row.risk.reasons.map((reason) => (
-                        <li key={reason}>{reason}</li>
+                        <li key={reason}>{visibleText(reason)}</li>
                       ))}
                     </ul>
                   ) : null}
@@ -543,7 +595,7 @@ export function ApprovalDetail({
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">{t("Rule snapshot")}</dt>
-                <dd>{audit.rule_name}</dd>
+                <dd>{visibleText(audit.rule_name)}</dd>
               </>
             ) : null}
             {audit?.profile_id ? (
@@ -837,7 +889,7 @@ function ApprovalTable({
                 <TableCell className="hidden text-muted-foreground sm:table-cell">{row.id}</TableCell>
                 <TableCell>
                   <div className="flex min-w-0 flex-col items-start gap-1">
-                    <code className="block max-w-full truncate text-xs">{row.tool_name}</code>
+                    <code className="block max-w-full truncate text-xs">{visibleText(row.tool_name)}</code>
                     <RiskBadge risk={row.risk} />
                   </div>
                 </TableCell>
@@ -847,7 +899,7 @@ function ApprovalTable({
                       <ApprovalOrigin row={row} />
                     </span>
                     <span className="truncate text-muted-foreground text-xs">
-                      {row.agent_name || row.conv_agent_key}
+                      {visibleText(row.agent_name || row.conv_agent_key)}
                     </span>
                   </div>
                 </TableCell>
@@ -855,7 +907,9 @@ function ApprovalTable({
                   <MatchCell row={row} />
                 </TableCell>
                 <TableCell className="hidden xl:table-cell">
-                  <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
+                  <code className="block truncate text-muted-foreground text-xs">
+                    {visibleText(JSON.stringify(row.tool_input) ?? "")}
+                  </code>
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={row.status} />
@@ -1237,7 +1291,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           if (!open && !deciding) dispatch({ type: "batchChanged", patch: { decision: null } });
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="data-[size=default]:max-w-2xl data-[size=default]:sm:max-w-2xl">
           <AlertDialogHeader>
             <AlertDialogTitle>
               {batchDecision === "denied"
@@ -1251,6 +1305,15 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
               {t("Each request is decided on its own; one that cannot be decided stays pending and is listed.")}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {/* The decision covers exactly these rows, so each one is shown in full. */}
+          <ul className="flex max-h-[50vh] min-w-0 flex-col gap-3 overflow-y-auto">
+            {selectedRows.map((row) => (
+              <li key={row.id} className="min-w-0 rounded-lg border p-3">
+                <p className="mb-2 font-medium text-xs">#{row.id}</p>
+                <ApprovalRequest request={row} ruleName={row.rule_name} />
+              </li>
+            ))}
+          </ul>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deciding}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction

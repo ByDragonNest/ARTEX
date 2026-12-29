@@ -61,9 +61,9 @@ func GateRenderedCommand(ctx context.Context, toolName, command string, readings
 		return res
 	}
 	var l targetList
-	l.scan(command)
-	for _, r := range readings {
-		l.scan(r)
+	for _, c := range append([]string{command}, readings...) {
+		l.scan(c)
+		l.scanNames(c)
 	}
 	return gateRendered(ctx, scope, toolName, renderedInput("command", command), l.targets, l.urls, true)
 }
@@ -99,7 +99,7 @@ func gateRendered(ctx context.Context, scope TargetScope, toolName string, input
 		if !scope.Enabled() {
 			return nil, TargetResult{}
 		}
-		c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: urls, workerCommand: workerCommand}
+		c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: urls, workerCommand: workerCommand, panel: !workerCommand}
 		return c.run(targets)
 	}
 	unpinned, res := check()

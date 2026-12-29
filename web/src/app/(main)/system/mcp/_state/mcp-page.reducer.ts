@@ -59,3 +59,55 @@ export function mcpPageReducer(state: MCPPageState, action: MCPPageAction): MCPP
       return { ...state, editor: { ...state.editor, form: { ...state.editor.form, ...action.patch } } };
   }
 }
+
+// Arguments are edited one per line, so that one holding spaces stays one. A text
+// left as it was loaded gives back the stored values, whatever they contain.
+export function argsToText(args: string[] | undefined): string {
+  return (args ?? []).join("\n");
+}
+
+export function parseArgs(text: string, stored?: string[]): string[] {
+  if (stored && text === argsToText(stored)) return stored;
+  return text
+    .split("\n")
+    .map((line) => line.replace(/\r$/, ""))
+    .filter((line) => line.trim() !== "");
+}
+
+export function envToText(env: Record<string, string> | undefined): string {
+  return Object.entries(env ?? {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+// What a changed argument text would not keep as it reads: stored values that are
+// empty or span lines, and lines with spaces at either end.
+export function argsWarnings(text: string, stored?: string[]): { lossy: boolean; padded: boolean } {
+  return {
+    lossy: !!stored && text !== argsToText(stored) && stored.some((a) => a.trim() === "" || /[\r\n]/.test(a)),
+    padded: text.split("\n").some((line) => {
+      const l = line.replace(/\r$/, "");
+      return l.trim() !== "" && l !== l.trim();
+    }),
+  };
+}
+
+// A line without "=" is refused by number instead of being dropped. So is a name
+// with spaces or ":": a header line whose token holds "=" would otherwise be
+// saved as a name, which is shown unmasked.
+export function parseEnv(
+  text: string,
+  stored?: Record<string, string>,
+): { env: Record<string, string> } | { badLine: number } {
+  if (stored && text === envToText(stored)) return { env: stored };
+  const env: Record<string, string> = {};
+  for (const [i, line] of text.split("\n").entries()) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf("=");
+    const key = idx > 0 ? trimmed.slice(0, idx).trim() : "";
+    if (!key || /[\s:]/.test(key)) return { badLine: i + 1 };
+    env[key] = trimmed.slice(idx + 1).trim();
+  }
+  return { env };
+}

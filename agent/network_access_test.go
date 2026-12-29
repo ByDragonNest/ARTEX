@@ -55,8 +55,8 @@ func TestNetworkAccessIntentAndAuthority(t *testing.T) {
 	t.Cleanup(func() { SetSandboxExecutor(previous) })
 	approved := []string{"example.invalid"}
 	var refreshErr error
-	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", NetworkAccessRules: func(context.Context) ([]db.AssetInterceptRule, error) { return nil, nil }, RefreshScope: func(context.Context) ([]string, []string, error) {
-		return approved, []string{"198.51.100.0/24"}, refreshErr
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", NetworkAccessRules: func(context.Context) ([]db.AssetInterceptRule, error) { return nil, nil }, RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+		return sandbox.EgressSpec{Domains: approved, CIDRs: []string{"198.51.100.0/24"}}, refreshErr
 	}})
 	store := &networkScopeRecorder{}
 	for _, host := range []string{"example.invalid", "api.example.invalid", "198.51.100.7"} {
@@ -153,8 +153,8 @@ func TestNetworkAccessUnavailablePolicyDoesNotRequest(t *testing.T) {
 
 func TestNetworkScopeRefreshRebuildsDomainPolicy(t *testing.T) {
 	domain := "old.example"
-	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: []string{domain}, RefreshScope: func(context.Context) ([]string, []string, error) {
-		return []string{domain}, nil, nil
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: []string{domain}, RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+		return sandbox.EgressSpec{Domains: []string{domain}}, nil
 	}})
 	addresses := []netip.Addr{netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("1.1.1.1")}
 	ctx = sandbox.WithResolver(ctx, func(context.Context, string) ([]netip.Addr, error) { return addresses, nil })
@@ -185,50 +185,46 @@ func TestNetworkScopeRefreshRebuildsDomainPolicy(t *testing.T) {
 	}
 }
 
-// Upstream retests use ResolveScope; task contexts can carry both callbacks.
-// Neither path may lose refreshes or fall back after a checked refresh fails.
-func TestNetworkScopeRefreshKeepsUpstreamResolver(t *testing.T) {
-	for _, checked := range []bool{false, true} {
-		t.Run(fmt.Sprint(checked), func(t *testing.T) {
-			cidrs := []string{"198.51.100.7"}
-			var readErr error
-			info := SandboxRunInfo{TaskID: "7", ScopeCIDRs: []string{"198.51.100.8"}, ResolveScope: func() ([]string, []string) { return nil, cidrs }}
-			if checked {
-				info.RefreshScope = func(context.Context) ([]string, []string, error) { return nil, cidrs, readErr }
-			}
-			ctx := WithSandboxRunInfo(t.Context(), info)
-			policy := SandboxEgressPolicy(ctx)
-			for _, current := range []string{"198.51.100.7", "198.51.100.9"} {
-				cidrs = []string{current}
-				fresh, err := CurrentSandboxRunInfo(ctx)
-				if err != nil || len(fresh.ScopeCIDRs) != 1 || fresh.ScopeCIDRs[0] != current {
-					t.Fatalf("refresh: %+v %v", fresh, err)
-				}
-				if _, err := policy.ResolveAndCheck(ctx, current); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := policy.ResolveAndCheck(ctx, "198.51.100.8"); err == nil {
-					t.Fatal("used stale scope")
-				}
-			}
-			if checked {
-				readErr = errors.New("store unavailable")
-				if _, ok := ResolveSandboxRunInfo(ctx); ok {
-					t.Fatal("legacy wrapper hid refresh failure")
-				}
-				if _, err := policy.ResolveAndCheck(ctx, cidrs[0]); err == nil {
-					t.Fatal("fell back to unchecked resolver")
-				}
-			}
-		})
+// A refresh replaces the whole policy, exact domains included, and a failed one
+// never falls back to the last one read.
+func TestNetworkScopeRefreshReplacesPolicy(t *testing.T) {
+	cidrs := []string{"198.51.100.7"}
+	var readErr error
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeCIDRs: []string{"198.51.100.8"},
+		RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+			return sandbox.EgressSpec{CIDRs: cidrs, ExactDomains: []string{"a.example"}}, readErr
+		}})
+	policy := SandboxEgressPolicy(ctx)
+	for _, current := range []string{"198.51.100.7", "198.51.100.9"} {
+		cidrs = []string{current}
+		fresh, err := CurrentSandboxRunInfo(ctx)
+		if err != nil || len(fresh.ScopeCIDRs) != 1 || fresh.ScopeCIDRs[0] != current || len(fresh.ExactDomains) != 1 {
+			t.Fatalf("refresh: %+v %v", fresh, err)
+		}
+		if _, err := policy.ResolveAndCheck(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := policy.ResolveAndCheck(ctx, "198.51.100.8"); err == nil {
+			t.Fatal("used stale scope")
+		}
+	}
+	if !policy.AllowsDomain("a.example") || policy.AllowsDomain("b.a.example") {
+		t.Fatal("the exact domain must open its name only")
+	}
+	readErr = errors.New("store unavailable")
+	if _, ok := ResolveSandboxRunInfo(ctx); ok {
+		t.Fatal("wrapper hid the refresh failure")
+	}
+	if _, err := policy.ResolveAndCheck(ctx, cidrs[0]); err == nil {
+		t.Fatal("fell back to the old policy")
 	}
 }
 
 func TestNetworkScopeReloadForDNSAndHardDenies(t *testing.T) {
 	approved := []string{"old.example"}
 	var refreshErr error
-	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: approved, RefreshScope: func(context.Context) ([]string, []string, error) {
-		return approved, []string{"198.51.100.0/24"}, refreshErr
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: approved, RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+		return sandbox.EgressSpec{Domains: approved, CIDRs: []string{"198.51.100.0/24"}}, refreshErr
 	}})
 	policy := SandboxEgressPolicy(ctx)
 	if !policy.AllowsDomain("old.example") {

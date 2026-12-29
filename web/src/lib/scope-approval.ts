@@ -8,6 +8,9 @@ export type ScopeApproval = {
   value: string;
   label: string;
   inherited: boolean;
+  // As the server reports the row: punycode form and public suffix warning.
+  display?: string;
+  warning?: string;
 };
 
 // hostMask returns the bare address of a single-host CIDR: IPv4 /32 or IPv6 /128.
@@ -350,8 +353,24 @@ function scopeGrantCovers(grants: ScopeNetwork[], pending: TaskScopeRow): boolea
   return pendingNet !== null && grants.some((grant) => networkContains(grant, pendingNet));
 }
 
+// A domain grant opens the name and everything under it, in the sandbox proxy
+// and in the target gate alike.
+function grantDomain(value: string | undefined): string {
+  return (value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(\*\.|\.)+/, "")
+    .replace(/\.+$/, "");
+}
+
+function domainGrantCovers(domains: Set<string>, pending: TaskScopeRow): boolean {
+  if (pending.kind !== "root_domain" && pending.kind !== "subdomain") return false;
+  const labels = grantDomain(pending.domain).split(".");
+  return labels.some((_, i) => domains.has(labels.slice(i).join(".")));
+}
+
 // Egress is granted only by an approved, unexpanded row of THIS task (db/task_scope_egress.go),
-// or by a CIDR frozen there from an approved company grant (egress, as db.TaskEgressGrants
+// or by a domain or CIDR frozen there from an approved company grant (egress, as db.TaskEgressGrants
 // reports it); an approved row inherited from a source task grants nothing, so it must not
 // mask a pending own row. A key approved here still clears identical inherited rows.
 export function pendingScopeApprovals(
@@ -362,16 +381,19 @@ export function pendingScopeApprovals(
   const ownTaskID = Number(taskId);
   const approved = new Set<string>();
   const grants: ScopeNetwork[] = [];
+  const domains = new Set<string>();
   for (const row of rows) {
     if (row.task_id !== ownTaskID || row.approved_by_operator !== true || row.expanded === true) continue;
     const target = scopeApprovalTarget(row);
     if (!target) continue;
     approved.add(`${target.kind}:${target.value}`);
+    if (row.kind === "root_domain" || row.kind === "subdomain") domains.add(grantDomain(row.domain));
     if (row.kind !== "ip" && row.kind !== "cidr") continue;
     const grant = enforceableGrant(row.net ?? "");
     if (grant !== null) grants.push(grant);
   }
   for (const entry of egress) {
+    if (entry.kind === "domain") domains.add(grantDomain(entry.value));
     if (entry.kind !== "cidr") continue;
     const grant = enforceableGrant(entry.value);
     if (grant !== null) grants.push(grant);
@@ -383,7 +405,9 @@ export function pendingScopeApprovals(
     const target = scopeApprovalTarget(row);
     if (!target) continue;
     const key = `${target.kind}:${target.value}`;
-    if (approved.has(key) || scopeGrantCovers(grants, row) || seen.has(key)) continue;
+    if (approved.has(key) || scopeGrantCovers(grants, row) || domainGrantCovers(domains, row) || seen.has(key)) {
+      continue;
+    }
     seen.add(key);
     pending.push({
       key,
@@ -391,7 +415,53 @@ export function pendingScopeApprovals(
       value: target.value,
       label: [row.domain, row.net, row.value, row.company_name].find(Boolean) ?? target.value,
       inherited: row.task_id !== ownTaskID,
+      ...(row.display ? { display: row.display } : {}),
+      ...(row.egress_warning ? { warning: row.egress_warning } : {}),
     });
   }
   return pending;
+}
+
+// confirmedStillPending limits an approval to the entries the operator confirmed
+// that the server still reports as pending: entries added since are left out.
+export function confirmedStillPending(
+  confirmed: ScopeApproval[],
+  rows: TaskScopeRow[],
+  taskId: string,
+  egress: TaskEgressGrant[] = [],
+): ScopeApproval[] {
+  const stillPending = new Set(pendingScopeApprovals(rows, taskId, egress).map((entry) => entry.key));
+  return confirmed.filter((entry) => stillPending.has(entry.key));
+}
+
+export type ScopeView = {
+  rows: TaskScopeRow[] | null;
+  egress: TaskEgressGrant[];
+  // Per company id, what approving the company would freeze for the task.
+  preview: Record<string, TaskEgressGrant[]>;
+  versions: Record<string, string>;
+  failed: boolean;
+};
+
+export const emptyScopeView: ScopeView = { rows: null, egress: [], preview: {}, versions: {}, failed: false };
+
+export function scopeViewLoaded(result: {
+  scope?: TaskScopeRow[];
+  egress?: TaskEgressGrant[];
+  company_preview?: Record<string, TaskEgressGrant[]>;
+  company_preview_version?: Record<string, string>;
+}): ScopeView {
+  return {
+    rows: Array.isArray(result.scope) ? result.scope : [],
+    egress: Array.isArray(result.egress) ? result.egress : [],
+    preview: result.company_preview ?? {},
+    versions: result.company_preview_version ?? {},
+    failed: false,
+  };
+}
+
+// A failed read keeps the last list, flagged as stale: hiding it would read as
+// "nothing is waiting". With no list yet (no asset store) nothing is shown.
+export function scopeViewFailed(view: ScopeView): ScopeView {
+  return { ...view, failed: true };
 }

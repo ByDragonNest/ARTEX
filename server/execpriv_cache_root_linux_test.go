@@ -3,11 +3,17 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -195,29 +201,275 @@ func TestPermissionMigrationInvalidationAsRoot(t *testing.T) {
 	}
 }
 
-func TestPermissionMigrationFailureCannotLeaveCompletionAsRoot(t *testing.T) {
+func TestPermissionMigrationHardLinkIsSkippedAndNotCompletedAsRoot(t *testing.T) {
 	f, file := permissionFixture(t)
-	alias := filepath.Join(f.work, "hardlink")
+	alias := filepath.Join(f.work, "nested", "hardlink")
 	if err := os.Link(f.secret, alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err == nil {
-		t.Fatal("migration accepted a hard link")
-	}
-	entries, err := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed migration retained completion: %v, %v", entries, err)
-	}
-	if err := os.Remove(alias); err != nil {
+	// Files next to the link, and a run directory visited after its own.
+	sibling := filepath.Join(f.work, "nested", "sibling")
+	later := filepath.Join(f.data, "sessions", "later", "file")
+	if err := os.MkdirAll(filepath.Dir(later), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err != nil {
+	// A file where a run directory is expected, listed after the old entry that is
+	// a hard link: it must not repeat that entry's count.
+	task := filepath.Dir(f.work)
+	oldAlias := filepath.Join(task, "alias")
+	if err := os.Link(f.secret, oldAlias); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(task, "i99"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The link is nested: without this the recorded directory is not walked again.
+	if err := os.Chmod(f.work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{sibling, later} {
+		if err := os.WriteFile(p, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertSecretUntouched := func() {
+		t.Helper()
+		fi, err := os.Stat(f.secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 || fi.Sys().(*syscall.Stat_t).Gid != 0 {
+			t.Fatalf("secret changed: mode %v gid %d", fi.Mode(), fi.Sys().(*syscall.Stat_t).Gid)
+		}
+	}
+
+	// Twice: the directory with the link stays uncompleted and is walked again.
+	for range 2 {
+		priv := f.priv
+		if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+			t.Fatalf("a hard link stopped the start: %v", err)
+		}
+		got := priv.SkippedHardLinks
+		wantDirs := []string{"tasks/1", "tasks/1/main"}
+		if got == nil || got.Count != 2 || !slices.Equal(got.Paths, []string{oldAlias, alias}) || !slices.Equal(got.Dirs, wantDirs) {
+			t.Fatalf("skipped = %+v, want %s and %s in %q", got, oldAlias, alias, wantDirs)
+		}
+		assertSecretUntouched()
+		assertSharedPermissionFile(t, file, DefaultExecGID)
+		assertSharedPermissionFile(t, sibling, DefaultExecGID)
+		assertSharedPermissionFile(t, later, DefaultExecGID)
+		// Only the clean run directory is recorded.
+		entries, err := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("completion records: %v, %v", entries, err)
+		}
+	}
+
+	// Restores stay strict.
+	if err := shareRestoredTaskDir(f.priv, filepath.Dir(f.work)); !errors.Is(err, errExecHardLink) {
+		t.Fatalf("restore error = %v, want %v", err, errExecHardLink)
+	}
+	assertSecretUntouched()
+
+	for _, p := range []string{alias, oldAlias} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if priv.SkippedHardLinks != nil {
+		t.Fatalf("skipped = %+v, want none", priv.SkippedHardLinks)
+	}
+	assertSecretUntouched()
+}
+
+func TestPermissionMigrationSharedHardLinkNeedsNothingAsRoot(t *testing.T) {
+	f, file := permissionFixture(t)
+	other := filepath.Join(filepath.Dir(file), "other-name")
+	if err := os.Link(file, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.work, 0o700); err != nil { // Force another walk.
+		t.Fatal(err)
+	}
+	before, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if priv.SkippedHardLinks != nil {
+		t.Fatalf("reported a file that needs no change: %+v", priv.SkippedHardLinks)
+	}
+	if n := completionRecords(t, f.data); n != 1 {
+		t.Fatalf("completion records = %d, want 1", n)
+	}
+	assertSharedPermissionFile(t, other, DefaultExecGID)
+	after, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The change time moves on any chown or chmod, even to the same values.
+	if before.Sys().(*syscall.Stat_t).Ctim != after.Sys().(*syscall.Stat_t).Ctim {
+		t.Fatal("the hard-linked file was touched")
+	}
+}
+
+// completionRecords counts the run directories recorded as migrated.
+func completionRecords(t *testing.T, data string) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(data, execPermissionCacheDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+func TestPermissionMigrationSocketsDoNotStopStartAsRoot(t *testing.T) {
+	f, file := permissionFixture(t)
+	// In the run directory, below it, and as an older entry of the task directory.
+	for _, dir := range []string{f.work, filepath.Dir(file), filepath.Dir(f.work)} {
+		if err := syscall.Mknod(filepath.Join(dir, "sock"), syscall.S_IFSOCK|0o600, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	added := filepath.Join(filepath.Dir(file), "z-added")
+	if err := os.WriteFile(added, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.work, 0o700); err != nil { // Force another walk.
+		t.Fatal(err)
+	}
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+		t.Fatalf("a socket stopped the start: %v", err)
+	}
+	assertSharedPermissionFile(t, added, DefaultExecGID)
+	if priv.SkippedHardLinks != nil {
+		t.Fatalf("sockets reported as hard links: %+v", priv.SkippedHardLinks)
+	}
+	if n := completionRecords(t, f.data); n != 1 {
+		t.Fatalf("completion records = %d, want 1", n)
+	}
+}
+
+func TestPermissionMigrationDeepTreeIsNotCompletedAsRoot(t *testing.T) {
+	f, _ := permissionFixture(t)
+	dir := filepath.Join(f.data, "sessions", "deep")
+	within := ""
+	for level := range 300 {
+		dir = filepath.Join(dir, "d")
+		if level == 200 {
+			within = filepath.Join(dir, "file")
+		}
+	}
+	beyond := filepath.Join(dir, "file")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{within, beyond} {
+		if err := os.WriteFile(p, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+		t.Fatalf("a deep tree stopped the start: %v", err)
+	}
+	assertSharedPermissionFile(t, within, DefaultExecGID)
+	fi, err := os.Stat(beyond)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("walked past %d levels: %v, %v", maxShareDepth, fi, err)
+	}
+	// Only the fixture's run directory is recorded.
+	if n := completionRecords(t, f.data); n != 1 {
+		t.Fatalf("completion records = %d, want 1", n)
+	}
+}
+
+func TestPermissionMigrationToleratesVanishingEntriesAsRoot(t *testing.T) {
+	f, file := permissionFixture(t)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dir := filepath.Join(f.work, "churn")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// Errors are irrelevant: only the walk under test matters.
+			for i := range 20 {
+				sub := filepath.Join(dir, strconv.Itoa(i))
+				_ = os.MkdirAll(sub, 0o700)
+				_ = os.WriteFile(filepath.Join(sub, "file"), nil, 0o600)
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := shareRunDirs(f.data, DefaultExecUID, DefaultExecGID); err != nil {
+			t.Fatalf("a vanishing entry stopped the start: %v", err)
+		}
 	}
 	assertSharedPermissionFile(t, file, DefaultExecGID)
-	fi, err := os.Stat(f.secret)
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("secret permissions changed: %v, %v", fi, err)
+}
+
+// File names are the agent's: they reach the log, quoted, and never the API.
+func TestPermissionMigrationSkippedNameStaysOutOfHealthAsRoot(t *testing.T) {
+	f, _ := permissionFixture(t)
+	if err := os.Link(f.secret, filepath.Join(f.work, "x\n\u202ey")); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(old) })
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.String(); !strings.Contains(got, `x\n\u202ey"`) || strings.Contains(got, "\u202e") {
+		t.Fatalf("name not quoted in the log: %q", got)
+	}
+	body, err := json.Marshal(priv.SkippedHardLinks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"count":1,"dirs":["tasks/1/main"]}`; string(body) != want {
+		t.Fatalf("health field = %s, want %s", body, want)
+	}
+}
+
+// An error that is not the agent's doing still stops the start, also when a hard
+// link was skipped on the way.
+func TestPermissionMigrationOtherErrorStillFailsAsRoot(t *testing.T) {
+	f, _ := permissionFixture(t)
+	if err := os.Link(f.secret, filepath.Join(f.work, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(f.data, "sessions")
+	if err := os.RemoveAll(sessions); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessions, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	priv := f.priv
+	if err := PrepareExecPrivilege(&priv, f.data, "", ""); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("start error = %v, want %v", err, syscall.ENOTDIR)
 	}
 }
 

@@ -3,6 +3,8 @@ package traffic
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/internal/egressroute"
 )
 
 func TestValidateProxyURL(t *testing.T) {
@@ -69,32 +71,28 @@ func TestValidateProxyURLErrorsOmitAddress(t *testing.T) {
 
 func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	tr := &Traffic{}
-	if got := tr.upstream.Load(); got != nil {
-		t.Fatalf("initial upstream = %v, want nil", got)
+	if got := tr.egressRoute().Mode(); got != egressroute.ModeDirect {
+		t.Fatalf("initial route = %v, want direct", got)
 	}
 	if err := tr.SetUpstreamProxy("socks5://user:pass@10.0.0.1:1080"); err != nil {
 		t.Fatalf("SetUpstreamProxy: %v", err)
 	}
-	u := tr.upstream.Load()
-	if u == nil || u.Scheme != "socks5" || u.Host != "10.0.0.1:1080" {
-		t.Fatalf("stored upstream = %v, want socks5://10.0.0.1:1080", u)
-	}
-	if pw, _ := u.User.Password(); u.User.Username() != "user" || pw != "pass" {
-		t.Fatalf("stored upstream lost credentials: %v", u)
+	if got := tr.egressRoute().ProxyURL(); got != "socks5://user:pass@10.0.0.1:1080" {
+		t.Fatalf("stored upstream = %v, want the proxy with its credentials", got)
 	}
 	// Empty clears back to direct.
 	if err := tr.SetUpstreamProxy("  "); err != nil {
 		t.Fatalf("SetUpstreamProxy(clear): %v", err)
 	}
-	if got := tr.upstream.Load(); got != nil {
-		t.Fatalf("after clear upstream = %v, want nil", got)
+	if got := tr.egressRoute().Mode(); got != egressroute.ModeDirect {
+		t.Fatalf("after clear route = %v, want direct", got)
 	}
-	// Invalid value is rejected and does not mutate current state.
+	// An invalid value blocks: it never leaves the recorder dialling directly.
 	if err := tr.SetUpstreamProxy("nope://x"); err == nil {
 		t.Fatal("SetUpstreamProxy(invalid) expected error")
 	}
-	if got := tr.upstream.Load(); got != nil {
-		t.Fatalf("invalid set mutated upstream to %v, want nil", got)
+	if got := tr.egressRoute().Mode(); got != egressroute.ModeBlocked {
+		t.Fatalf("invalid set left route %v, want blocked", got)
 	}
 }
 

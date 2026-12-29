@@ -1,14 +1,18 @@
-import { createTaskSheetReducer, initialCreateTaskSheetState } from "./create-task-sheet.reducer.ts";
+import {
+  createTaskSheetReducer,
+  incompleteCredential,
+  initialCreateTaskSheetState,
+} from "./create-task-sheet.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 const reduce = (actions, state = initialCreateTaskSheetState) => actions.reduce(createTaskSheetReducer, state);
 
-test("defaults to goal mode with web_api profile, coverage enabled, and turbo enabled", () => {
+test("defaults to goal mode with web_api profile, coverage enabled, and turbo disabled", () => {
   assert.equal(initialCreateTaskSheetState.form.taskMode, "goal");
   assert.equal(initialCreateTaskSheetState.form.coverageProfile, "web_api");
   assert.equal(initialCreateTaskSheetState.form.coverageEnabled, true);
-  assert.equal(initialCreateTaskSheetState.form.turbo, true);
+  assert.equal(initialCreateTaskSheetState.form.turbo, false);
 });
 
 test("switching to coverage mode forces coverageEnabled on; disabling coverage resets mode to goal", () => {
@@ -28,13 +32,13 @@ test("switching to coverage mode forces coverageEnabled on; disabling coverage r
 test("taskCreated resets taskMode, coverageProfile, and turbo to defaults", () => {
   const s = reduce([
     { type: "openChanged", open: true },
-    { type: "formFieldChanged", patch: { taskMode: "coverage", coverageProfile: "recon_surface", turbo: false } },
+    { type: "formFieldChanged", patch: { taskMode: "coverage", coverageProfile: "recon_surface", turbo: true } },
     { type: "taskCreated" },
   ]);
   assert.equal(s.open, false);
   assert.equal(s.form.taskMode, "goal");
   assert.equal(s.form.coverageProfile, "web_api");
-  assert.equal(s.form.turbo, true);
+  assert.equal(s.form.turbo, false);
 });
 
 test("android_apk coverage profile can be selected and resets on taskCreated", () => {
@@ -47,4 +51,19 @@ test("android_apk coverage profile can be selected and resets on taskCreated", (
 
   const reset = reduce([{ type: "taskCreated" }], selected);
   assert.equal(reset.form.coverageProfile, "web_api");
+});
+
+test("a started but incomplete test account blocks the form; an empty row does not", () => {
+  const empty = { domain: " ", username: "", password: "", note: "" };
+  const full = { domain: "a.example", username: "u", password: "" };
+  assert.equal(incompleteCredential([empty, full]), null);
+  assert.deepEqual(incompleteCredential([full, { domain: "", username: "u", password: "" }]), {
+    row: 2,
+    field: "domain",
+  });
+  assert.deepEqual(incompleteCredential([{ domain: "a.example", username: " ", password: "p" }]), {
+    row: 1,
+    field: "username",
+  });
+  assert.deepEqual(incompleteCredential([{ ...empty, note: "kept" }]), { row: 1, field: "domain" });
 });

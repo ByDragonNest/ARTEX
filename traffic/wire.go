@@ -116,7 +116,7 @@ func (t *Traffic) RecordWireExchange(w WireExchange) (string, error) {
 	}
 	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,duration_ms,incomplete,wire_error)
 VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`,
-		id, now.Unix(), u.Hostname(), method, db.TemplatePath(u.EscapedPath()), u.String(), status, contentType,
+		id, now.Unix(), foldHost(u.Hostname()), method, db.TemplatePath(u.EscapedPath()), u.String(), status, contentType,
 		len(w.RequestBody), len(w.ResponseBody), storedTaskID, durationMS, incomplete, wireErr)
 	if err != nil {
 		return "", fmt.Errorf("writing index: %w", err)

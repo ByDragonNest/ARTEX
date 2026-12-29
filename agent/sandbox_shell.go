@@ -297,6 +297,11 @@ func listSandboxTmuxSessions(ctx context.Context, sock string, tc *actool.ToolCo
 	return out, nil
 }
 
+const (
+	sandboxExitStatusAttempts = 5
+	sandboxExitStatusWait     = 100 * time.Millisecond
+)
+
 func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.ToolContext, screen bool, maxLines, maxBytes int) (output string, running bool, exitCode *int, truncated bool, err error) {
 	exists, err := hasSandboxTmuxSession(ctx, sock, sid, tc)
 	if err != nil {
@@ -305,17 +310,31 @@ func captureSandboxTmuxPane(ctx context.Context, sock, sid string, tc *actool.To
 	if !exists {
 		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
 	}
-	stResp, err := sandboxShellExec(ctx, []string{
-		"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
-	}, tc, 5000)
-	if err != nil {
-		return "", false, nil, false, err
+	var parts []string
+	var dead bool
+	// tmux can report the pane dead before it has its exit status, so ask again.
+	// A process killed by a signal never gets one.
+	for attempt := 1; ; attempt++ {
+		stResp, err := sandboxShellExec(ctx, []string{
+			"tmux", "-S", sock, "display-message", "-p", "-t", exactPaneTarget(sid), "#{pane_dead}\t#{pane_dead_status}",
+		}, tc, 5000)
+		if err != nil {
+			return "", false, nil, false, err
+		}
+		if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
+			return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
+		}
+		parts = strings.SplitN(strings.TrimSpace(stResp.Stdout), "\t", 2)
+		dead = parts[0] == "1"
+		if !dead || len(parts) > 1 || attempt == sandboxExitStatusAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", false, nil, false, ctx.Err()
+		case <-time.After(sandboxExitStatusWait):
+		}
 	}
-	if stResp.ExitCode != 0 || strings.TrimSpace(stResp.Stdout) == "" {
-		return "", false, nil, false, fmt.Errorf("session not found: %s", sid)
-	}
-	parts := strings.SplitN(strings.TrimSpace(stResp.Stdout), "\t", 2)
-	dead := len(parts) > 0 && parts[0] == "1"
 	running = !dead
 	if dead && len(parts) > 1 && parts[1] != "" {
 		if n, parseErr := strconv.Atoi(parts[1]); parseErr == nil {

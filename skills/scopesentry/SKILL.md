@@ -86,6 +86,9 @@ When the user or context **already has a project constraint**, include `filter.p
 
 ### 3.2 Create a scan task
 
+**The scan runs on ScopeSentry's nodes, from other IP addresses, outside ARTEX's scope and pacing. Create it only for targets you are authorized to test.**
+**Every creation of a scan or a project waits for a person's approval in ARTEX: do not repeat the call while it waits, or after it was refused.**
+
 1. `list_nodes` to get online node names
 2. `list_scan_templates` or `create_scan_template` to get the template **ObjectID**
 3. `create_scan_task`: `name` and `node` are required; `template` takes the template ID (not the template name)

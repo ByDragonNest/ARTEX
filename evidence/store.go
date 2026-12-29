@@ -126,6 +126,10 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 			if err != nil {
 				return err
 			}
+			// An export never carries the content of someone else's exchange.
+			if err = s.markInvalid(ctx, tx, list); err != nil {
+				return err
+			}
 			f.TrafficBindings = list.Bindings
 			f.TrafficCount = len(list.Bindings)
 			f.EvidenceVersion = list.Version
@@ -133,8 +137,12 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 			if err = tx.QueryRow(`SELECT report FROM findings WHERE id=$1`, f.ID).Scan(&f.Report); err != nil {
 				return err
 			}
-			for _, b := range list.Bindings {
-				snapshots = append(snapshots, b.Snapshot)
+			for i := range list.Bindings {
+				if b := &list.Bindings[i]; b.Foreign {
+					b.Withhold()
+				} else {
+					snapshots = append(snapshots, b.Snapshot)
+				}
 			}
 		}
 		if copyBodies {
@@ -144,10 +152,22 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 	})
 }
 
-func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
+// prepare copies the referenced exchanges, refusing any that is not a complete
+// one of owners.
+func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef, owners []string) ([]db.PreparedTrafficEvidence, error) {
 	refs, err := db.NormalizeTrafficRefs(refs)
 	if err != nil {
 		return nil, err
+	}
+	verified := map[string]string{}
+	for _, ref := range refs {
+		owner, complete, _, err := s.Traffic.ExchangeOwner(ctx, ref.TrafficID)
+		if err != nil {
+			return nil, err
+		}
+		if verified[ref.TrafficID] = owner; !complete || owner == "" || owner == "0" || !slices.Contains(owners, owner) {
+			return nil, fmt.Errorf("traffic %s is not valid proof of this finding: only a complete exchange captured by the finding's task, or by a retest of this finding, can be bound", ref.TrafficID)
+		}
 	}
 	out := make([]db.PreparedTrafficEvidence, 0, len(refs))
 	if len(refs) == 0 {
@@ -174,7 +194,7 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		// downstream consumer (archive, API responses) all see the same text.
 		v = v.Normalize()
 		v.ID = db.TrafficSnapshotID(v)
-		out = append(out, db.PreparedTrafficEvidence{Ref: byID[e.ID], Snapshot: v})
+		out = append(out, db.PreparedTrafficEvidence{Ref: byID[e.ID], Snapshot: v, Owner: verified[e.ID]})
 		return nil
 	})
 	if err != nil {
@@ -199,15 +219,166 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 	return out, nil
 }
 
-// TrafficExists reports whether a bound snapshot's source exchange is still in
-// the live capture this store binds from. prove_goal uses it through the
-// planner's finding recorder; a missing capture store is an error, so the
-// proof is refused rather than accepted.
-func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, error) {
+// TrafficOwnedBy is the db.ProofChecker of this store's live capture.
+// prove_goal uses it through the planner's finding recorder; a missing capture
+// store is an error, so the proof is refused rather than accepted.
+func (s *Store) TrafficOwnedBy(ctx context.Context, trafficID string, owners []string) (bool, error) {
 	if s == nil {
 		return false, errors.New("evidence store unavailable")
 	}
-	return s.Traffic.ExchangeExists(ctx, trafficID)
+	return s.Traffic.ExchangeOwnedBy(ctx, trafficID, owners)
+}
+
+const (
+	foreignOrigin    = "not a complete exchange of this finding's task or of its retests"
+	incompleteOrigin = "incomplete exchange: it proves nothing"
+	uncheckedOrigin  = "origin can no longer be checked: bound before its owner was saved, and the capture no longer tells"
+)
+
+type querier interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// MarkInvalid sets Invalid (and Foreign) on the bindings of list that are not
+// proof of their finding, and Unchecked on those whose origin can no longer be told. A binding
+// whose owner was saved stays good whatever happens to the capture.
+func (s *Store) MarkInvalid(ctx context.Context, list *db.FindingTraffic) error {
+	if len(list.Bindings) == 0 {
+		return nil
+	}
+	return s.markInvalid(ctx, s.DB, list)
+}
+
+func (s *Store) markInvalid(ctx context.Context, q querier, list *db.FindingTraffic) error {
+	var taskID int64
+	var owners []string
+	for i := range list.Bindings {
+		b := &list.Bindings[i]
+		owner, incomplete := b.ProofOwner, false
+		if owner == nil {
+			if owners == nil {
+				if err := q.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, list.FindingID).Scan(&taskID); err != nil {
+					return err
+				}
+				var err error
+				if owners, err = db.FindingProofOwners(ctx, q, taskID, list.FindingID); err != nil {
+					return err
+				}
+			}
+			var err error
+			if owner, incomplete, err = s.liveOrigin(ctx, q, list.FindingID, owners, taskID, b.Snapshot.SourceTrafficID); err != nil {
+				return err
+			}
+		}
+		switch {
+		case incomplete:
+			b.Invalid = incompleteOrigin
+		case owner == nil:
+			b.Unchecked = uncheckedOrigin
+		case *owner == "":
+			b.Invalid, b.Foreign = foreignOrigin, true
+		}
+	}
+	return nil
+}
+
+// liveOrigin looks up in the capture a binding made before its owner was saved.
+// It returns the owner to save, "" when the exchange is someone else's, or nil
+// when nothing is to be saved: the capture can no longer tell, or the exchange
+// is the finding's but incomplete.
+func (s *Store) liveOrigin(ctx context.Context, q querier, findingID int64, owners []string, taskID int64, trafficID string) (*string, bool, error) {
+	if s.Traffic == nil {
+		return nil, false, nil
+	}
+	owner, complete, found, err := s.Traffic.ExchangeOwner(ctx, trafficID)
+	if err != nil || !found || owner == "" || owner == "0" {
+		return nil, false, err
+	}
+	if slices.Contains(owners, owner) {
+		if complete {
+			return &owner, false, nil
+		}
+		return nil, true, nil
+	}
+	foreign := ""
+	chat, retest := strings.CutPrefix(owner, "retest-")
+	if !retest {
+		if taskID == 0 {
+			return nil, false, nil // the finding's task is gone: its id is not known
+		}
+		return &foreign, false, nil
+	}
+	// A retest capture is someone else's only when its chat is the retest of
+	// another finding: a deleted chat or a lost retest record cannot tell.
+	var another bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM finding_retests WHERE conversation_id::text=$2 AND finding_id<>$1)`, findingID, chat).Scan(&another)
+	if err != nil || !another {
+		return nil, false, err
+	}
+	return &foreign, false, nil
+}
+
+// SaveProofOwners is the startup pass over the bindings made before the owner
+// was saved. It can run again: what the capture can no longer tell stays as it
+// is. A verified finding holding foreign proof keeps its status and gets a
+// warning in its verification note.
+func (s *Store) SaveProofOwners(ctx context.Context) error {
+	if s.Traffic == nil {
+		return nil
+	}
+	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		type legacy struct {
+			id, findingID, taskID int64
+			trafficID             string
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT b.id,b.finding_id,COALESCE(f.task_id,0),s.source_traffic_id
+			FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id
+			JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.proof_owner IS NULL ORDER BY b.id`)
+		if err != nil {
+			return err
+		}
+		var pending []legacy
+		for rows.Next() {
+			var l legacy
+			if err := rows.Scan(&l.id, &l.findingID, &l.taskID, &l.trafficID); err != nil {
+				rows.Close()
+				return err
+			}
+			pending = append(pending, l)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		ownersOf := map[int64][]string{} // read once per finding
+		for _, l := range pending {
+			owners, ok := ownersOf[l.findingID]
+			if !ok {
+				if owners, err = db.FindingProofOwners(ctx, tx, l.taskID, l.findingID); err != nil {
+					return err
+				}
+				ownersOf[l.findingID] = owners
+			}
+			owner, _, err := s.liveOrigin(ctx, tx, l.findingID, owners, l.taskID, l.trafficID)
+			if err != nil {
+				return err
+			}
+			if owner == nil {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE finding_traffic_bindings SET proof_owner=$2 WHERE id=$1`, l.id, *owner); err != nil {
+				return err
+			}
+		}
+		const warning = "warning: proof traffic bound to this finding is " + foreignOrigin + "; status left as it was"
+		_, err = tx.ExecContext(ctx, `UPDATE findings f SET verification_note=concat_ws('; ', NULLIF(f.verification_note,''), $1::text)
+			WHERE f.verification_status=$2 AND position($1::text in f.verification_note)=0
+			AND EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.finding_id=f.id AND b.proof_owner='' AND b.role IN ('proof','verification'))`,
+			warning, db.VerificationVerified)
+		return err
+	})
 }
 
 // TrafficExistsForTask reports whether trafficID exists in the live capture and
@@ -224,7 +395,11 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		owners, err := db.FindingProofOwners(ctx, tx, in.TaskID, 0)
+		if err != nil {
+			return err
+		}
+		prepared, err := s.prepare(ctx, refs, owners)
 		if err != nil {
 			return err
 		}
@@ -239,7 +414,15 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		var taskID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil {
+			return err
+		}
+		owners, err := db.FindingProofOwners(ctx, tx, taskID, findingID)
+		if err != nil {
+			return err
+		}
+		prepared, err := s.prepare(ctx, refs, owners)
 		if err != nil {
 			return err
 		}

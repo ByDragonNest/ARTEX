@@ -79,6 +79,29 @@ func (i *Interceptor) lookupAllowed(ctx context.Context, scope TargetScope, host
 	return nil
 }
 
+// ActivePinIDs returns the ids of the active approvals of scope that cover the
+// host and port of rawURL. It only reads: no lookup, no request, no log row, and
+// it decides nothing about a connection.
+func (i *Interceptor) ActivePinIDs(scope TargetScope, rawURL string) ([]int64, error) {
+	t, ok := NormalizeTarget(rawURL)
+	if !ok || i.targets == nil {
+		return nil, nil
+	}
+	ref, err := scope.ref()
+	if err != nil {
+		return nil, err
+	}
+	pins, err := i.targets.ScopePins(ref)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for _, p := range pinsFor(pins, t.Host, t.Port) {
+		ids = append(ids, p.ID)
+	}
+	return ids, nil
+}
+
 // targetNotApproved: a name the panel would resolve on its own is not
 // approved for the scope (LookupAllowed).
 const targetNotApproved = "TARGET_NOT_APPROVED"

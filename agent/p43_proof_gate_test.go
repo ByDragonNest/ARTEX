@@ -89,7 +89,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The exchange is in the capture, so only the host mismatch refuses it.
-	planner.SetTrafficProofChecker(func(_ context.Context, tid string) (bool, error) {
+	planner.SetTrafficProofChecker(func(_ context.Context, tid string, _ []string) (bool, error) {
 		return tid == "ex-wrong-host", nil
 	})
 	if isErr, msg := prove(goalHTTP, rec.NodeID); !isErr || !strings.Contains(msg, "does not match any asset") {
@@ -97,7 +97,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 	}
 
 	// 3. Fail-closed when traffic capture verification errors.
-	planner.SetTrafficProofChecker(func(context.Context, string) (bool, error) {
+	planner.SetTrafficProofChecker(func(context.Context, string, []string) (bool, error) {
 		return false, errors.New("capture index unavailable")
 	})
 	if isErr, msg := prove(goalHTTP, rec.NodeID); !isErr || !strings.Contains(msg, "fail-closed") {
@@ -106,7 +106,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 
 	// 4. Late bind_finding_traffic with real captured exchange matching asset host -> closes goalHTTP.
 	captured := map[string]bool{"ex-real-match": true}
-	planner.SetTrafficProofChecker(func(_ context.Context, tid string) (bool, error) {
+	planner.SetTrafficProofChecker(func(_ context.Context, tid string, _ []string) (bool, error) {
 		return captured[tid], nil
 	})
 	err = d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {

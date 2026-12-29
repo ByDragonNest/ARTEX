@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -180,8 +181,6 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"parallel :::+ separator", "parallel :::+ nmap"},
 		{"chroot without command", "chroot /"},
 		{"busybox list mode", "busybox --list"},
-		{"unparsable single quote", "nmap 'unterminated"},
-		{"unparsable subst", "nmap $("},
 		{"empty command", ""},
 	}
 
@@ -206,6 +205,8 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"shell opaque option before -c", "bash $OPT -c 'nmap -p 80 x'"},
 		{"eval opaque leading arg", "eval $CMD nmap"},
 		{"opaque command token", "$CMD -p 80 x"},
+		{"unparsable single quote", "nmap 'unterminated"},
+		{"unparsable subst", "nmap $("},
 		{"watch opaque command", `watch "$CMD"`},
 		{"watch -x opaque command", `watch -x "$CMD"`},
 		{"watch opaque arg in sh -c mode", `watch echo "$VAR"`},
@@ -284,11 +285,14 @@ func TestArgvAllowRemainsStrict(t *testing.T) {
 }
 
 func TestArgvCompoundMalformedInputDoesNotPanic(t *testing.T) {
-	inputs := [][]byte{
+	noCommand := [][]byte{
 		nil,
 		[]byte(``),
 		[]byte(`not json`),
 		[]byte(`{}`),
+		bashInput(""),
+	}
+	unparsable := [][]byte{
 		bashInput(`whois 'unterminated`),
 		bashInput(`whois $(`),
 		bashInput(`if then fi; (( (`),
@@ -296,9 +300,21 @@ func TestArgvCompoundMalformedInputDoesNotPanic(t *testing.T) {
 		bashInput(`eval "((("`),
 	}
 	for _, action := range []string{"deny", "ask", "allow"} {
-		for _, in := range inputs {
+		for _, in := range noCommand {
 			if dec, ok := matchSingleArgvRule(action, `["whois"]`, "Bash", in); ok {
-				t.Errorf("%s matched malformed input %q: %+v", action, string(in), dec)
+				t.Errorf("%s matched input without a command %q: %+v", action, string(in), dec)
+			}
+		}
+		// A command that does not parse asks for deny and ask rules, and
+		// never satisfies an allow rule.
+		for _, in := range unparsable {
+			dec, ok := matchSingleArgvRule(action, `["whois"]`, "Bash", in)
+			if action == "allow" {
+				if ok {
+					t.Errorf("allow matched unparsable input %q: %+v", string(in), dec)
+				}
+			} else if !ok || dec.Action != "ask" || !strings.Contains(dec.Message, "cannot be parsed") {
+				t.Errorf("%s on unparsable input %q: got (%+v, %v), want ask", action, string(in), dec, ok)
 			}
 		}
 	}

@@ -146,7 +146,7 @@ func (t *Traffic) replayRecorded(scheme, host string) bool {
 	if scheme != "https" {
 		return true
 	}
-	return !t.tunneling(hostOnly(host))
+	return !t.tunneling(host, "") // a replay has no task, so no exception either
 }
 
 func replayInvalid(format string, args ...any) error {

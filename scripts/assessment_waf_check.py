@@ -320,9 +320,10 @@ def reported_request_id(detail):
 
 
 def manifest_activities(manifest):
-    # Only the current snapshot contract is eligible for task attribution.
-    # Its raw activity rows have exploration_id, but no per-row task_id.
-    if not isinstance(manifest, dict) or archive_id(manifest.get("format_version")) != 3:
+    # Only the snapshot contracts with these activity rows are eligible for task
+    # attribution: 4 adds tables beside them. A row has exploration_id, but no
+    # per-row task_id.
+    if not isinstance(manifest, dict) or archive_id(manifest.get("format_version")) not in (3, 4):
         raise ValueError("unsupported task manifest format")
     task = archive_id(manifest.get("task_id"))
     exploration = archive_id(manifest.get("exploration_id"))

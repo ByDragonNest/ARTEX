@@ -135,6 +135,9 @@ func (t *Traffic) DiffBlind(ctx context.Context, req BlindDiffRequest) (BlindDif
 
 	byID := map[string]blindSample{}
 	var limitations []string
+	if err := t.Visible(ctx, allIDs...); err != nil {
+		return BlindDiffResult{}, err
+	}
 	err := t.ReadEvidence(ctx, allIDs, func(e EvidenceExchange) error {
 		_, _, respHeaders := parseStoredResponseHead(e.RespHead)
 		body, berr := identityResponseBody(e.Response, findHeaderValue(respHeaders, "Content-Encoding"))
@@ -621,7 +624,7 @@ func clipSnippet(s string, pos, n int) string {
 }
 
 func (t *Traffic) blindDiffTool() actool.CoreTool {
-	return actool.Build(actool.Spec{
+	return t.buildScoped(actool.Spec{
 		Name: "traffic_blind_diff",
 		Description: "Run deterministic boolean-blind, time-based blind, and XSS reflection context oracles across already-recorded " +
 			"HTTP exchanges. Compares baseline_ids vs probe_ids (and optional false_ids) across HTTP status, byte length, " +

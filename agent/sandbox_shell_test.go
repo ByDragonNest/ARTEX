@@ -459,3 +459,28 @@ func mustJSONStr(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+// tmux can mark a pane dead before it has the exit status: the read asks again
+// instead of reporting an exit without a code.
+func TestSandboxShellWaitsForTheExitStatus(t *testing.T) {
+	prev := CurrentSandboxExecutor()
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
+	states := 0
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired, Runner: &fakeShellRunner{
+		fn: func(_ string, req sandbox.ExecRequest) (sandbox.ExecResponse, error) {
+			if slices.Contains(req.Argv, "display-message") {
+				states++
+				if states == 1 {
+					return sandbox.ExecResponse{Stdout: "1\t\n"}, nil
+				}
+				return sandbox.ExecResponse{Stdout: "1\t7\n"}, nil
+			}
+			return sandbox.ExecResponse{}, nil
+		},
+	}})
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "42", TaskDir: "/data/tasks/42"})
+	_, running, code, _, err := captureSandboxTmuxPane(ctx, "/tmp/sock", "s1", nil, false, 10, 1024)
+	if err != nil || running || code == nil || *code != 7 {
+		t.Fatalf("running=%v code=%v err=%v", running, code, err)
+	}
+}

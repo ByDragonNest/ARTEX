@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,7 +144,9 @@ func loadChatMention(pg *db.DB, ref chatMentionRef) (any, error) {
 		if err != nil || f == nil {
 			return nil, err
 		}
-		assets, err := pg.Assets().GetByIDs(f.AssetIDs)
+		// As the finding's task may read them; an asset the operator names
+		// himself (below) is read whole.
+		assets, err := pg.FindingAssetsForModel(context.Background(), f.ID)
 		if err != nil {
 			return nil, err
 		}

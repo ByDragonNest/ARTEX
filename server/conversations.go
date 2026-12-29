@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
 )
 
@@ -81,7 +83,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		Title        string `json:"title"`
 		LLMProfileID *int64 `json:"llm_profile_id"`
 		TargetGate   bool   `json:"target_gate"` // approval gate for asset targets, opt-in
-		Turbo        *bool  `json:"turbo"`       // Turbo mode (default true when omitted)
+		Turbo        *bool  `json:"turbo"`       // Turbo mode (off when omitted)
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
@@ -118,8 +120,8 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("Title must be at most %d characters", maxConversationTitleRunes))
 		return
 	}
-	turbo := req.Turbo == nil || *req.Turbo
-	c, err := pg.CreateConversationWithOptions(req.AgentKey, title, req.LLMProfileID, req.TargetGate, turbo)
+	turbo := req.Turbo != nil && *req.Turbo
+	c, err := pg.CreateConversationBy(req.AgentKey, title, req.LLMProfileID, req.TargetGate, turbo, s.approver(r), clientIP(r, s.trustedProxies))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -204,7 +206,8 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Title = &title
 	}
-	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned, TargetGate: req.TargetGate, Turbo: req.Turbo})
+	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned, TargetGate: req.TargetGate, Turbo: req.Turbo,
+		ChangedBy: s.approver(r), ClientIP: clientIP(r, s.trustedProxies)})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -455,6 +458,14 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	}
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
+	turn, err := s.beginTaskTurn(c)
+	if err != nil {
+		s.chatMu.Lock()
+		delete(s.chatBusy, busyKey)
+		s.chatMu.Unlock()
+		writeErr(w, 409, err.Error())
+		return
+	}
 
 	// persist + float the human turn; auto-title the thread from the first message.
 	// Worker is the agent key (not "user") so the transcript stays a single lane
@@ -484,16 +495,21 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
+	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, turn, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
 // runConversation runs ONE agent turn on a conversation in a background goroutine
 // (each conversation is independent → parallel). Steps stream to
 // conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
-// busyKey clears when the run ends (best-effort in-flight marker).
-func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
+// busyKey clears when the run ends (best-effort in-flight marker). turn, if any,
+// ends it together with the tasks it works for.
+func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, turn *triggerRun, userMessage ...string) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	unlink := func() bool { return true }
+	if turn != nil {
+		unlink = context.AfterFunc(turn.ctx, func() { cancel(context.Cause(turn.ctx)) })
+	}
 	// Only the human-message handler supplies this field, before adding the
 	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
 	if len(userMessage) == 1 {
@@ -502,7 +518,9 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 	s.conversationWG.Add(1)
 	go func() {
 		defer s.conversationWG.Done()
-		s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+		defer s.endTaskTurn(turn)
+		defer unlink()
+		_ = s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 	}()
 }
 
@@ -511,14 +529,21 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
 func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, sourceTaskIDs []int64) {
+	_ = s.runConversationUntil(context.Background(), c, msg, busyKey, sourceTaskIDs)
+}
+
+// runConversationUntil is runConversationSync for a turn that also ends with
+// stop. It returns what interrupted the turn, nil if it came to its own end.
+func (s *Server) runConversationUntil(stop context.Context, c *db.Conversation, msg, busyKey string, sourceTaskIDs []int64) error {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	defer context.AfterFunc(stop, func() { cancel(context.Cause(stop)) })()
 	// A triggered chat turn acts on behalf of the task(s) that fired it. Attach
 	// them as a server-owned value (never from tool arguments) so finding tools
 	// can scope writes to the originating task; no source task = no task context.
 	ctx = agent.WithSourceTasks(ctx, sourceTaskIDs)
 	s.conversationWG.Add(1)
 	defer s.conversationWG.Done()
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	return s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -533,9 +558,14 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	return ctx, cancel
 }
 
-func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) (interrupted error) {
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
+		// Turbo a trigger or retest chat was born with ends with its run. Before
+		// the chat is free again, so that no later turn starts with it.
+		if err := s.m.pg.EndInheritedTurbo(c.ID); err != nil {
+			log.Printf("[conv %d] end inherited Turbo: %v", c.ID, err)
+		}
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
@@ -584,7 +614,34 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		}
 	}
 	if ctx.Err() != nil {
-		return
+		// Stopped before the agent started, which is what says why otherwise.
+		cause := context.Cause(ctx)
+		if _, short, detail, ok := agent.AbortReason(ctx); ok && (errors.Is(cause, agent.AbortTaskTurnPaused) || errors.Is(cause, agent.AbortTaskDeleted)) {
+			_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true, Summary: short, Detail: detail})
+		}
+		return cause
+	}
+	// A chat a trigger started works for its tasks at every turn, not only the
+	// first one (D-21).
+	if len(agent.SourceTasksFrom(ctx)) == 0 && len(c.SourceTaskIDs) > 0 {
+		ctx = agent.WithSourceTasks(ctx, c.SourceTaskIDs)
+	}
+	// A turn that works for tasks reads only their companies; so does one whose
+	// tasks cannot be told.
+	if v, err := s.m.caller(ctx); err != nil || v.bound() {
+		ctx = agent.WithCompanyTasks(ctx, v.tasks)
+	}
+	// Who this turn's requests are recorded for: the retest, or the one task
+	// whose trigger started the chat. Server state only.
+	if c.AgentKey == db.FindingRetestAgentKey {
+		ctx = agent.WithTrafficTask(ctx, "retest-"+strconv.FormatInt(c.ID, 10))
+	} else if ids := agent.SourceTasksFrom(ctx); len(ids) == 1 {
+		ctx = agent.WithTrafficTask(ctx, strconv.FormatInt(ids[0], 10))
+	}
+	// The reporter's calls show in the usage of the one task whose trigger started
+	// the chat. They stay outside its budget and are never stopped by it.
+	if ids := agent.SourceTasksFrom(ctx); c.AgentKey == "reporter" && len(ids) == 1 {
+		ctx = llmrec.WithSideAccount(ctx, strconv.FormatInt(ids[0], 10), "reporter")
 	}
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
@@ -620,7 +677,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	})
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.
-	if _, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
+	_, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit)
+	interrupted = context.Cause(ctx) // now: a stop from here on interrupts nothing
+	if err != nil {
 		finishReason = err.Error()
 		if ctx.Err() == nil {
 			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
@@ -630,6 +689,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
+	return interrupted
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing policy (see the
@@ -673,9 +733,19 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	// A conversation triggered by a gated task is gated (the flag only, never pins).
-	gated := false
+	// Turbo follows the source task; a fire without one (interval) has it off.
+	gated, turbo := false, false
 	if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && taskID > 0 {
-		gated = t.targetGate.Load()
+		gated, turbo = t.targetGate.Load(), t.turbo.Load()
+	}
+	// Which other tasks' events this one may share a chat with (D-21). A read
+	// error leaves it alone.
+	var visible []int64
+	if taskID > 0 {
+		var err error
+		if visible, err = s.m.pg.VisibleTaskIDs(context.Background(), taskID); err != nil {
+			log.Printf("[trigger] task %d visibility: %v", taskID, err)
+		}
 	}
 	s.queueMu.Lock()
 	s.triggerCfg[agentKey] = cfg
@@ -683,8 +753,8 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	if taskID > 0 {
 		sourceTaskIDs = []int64{taskID}
 	}
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable, sourceTaskIDs: sourceTaskIDs, targetGate: gated})
-	s.pumpLocked(agentKey)
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable, sourceTaskIDs: sourceTaskIDs, visible: visible, targetGate: gated, turbo: turbo})
+	s.settleQueueLocked(agentKey)
 	s.queueMu.Unlock()
 }
 
@@ -693,6 +763,7 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 // launched run re-pumps on completion (runAndPump) to fill the freed slot. Caller
 // holds queueMu.
 func (s *Server) pumpLocked(agentKey string) {
+	s.takeHeldLocked(agentKey) // fires of paused tasks; also at shutdown, so that they are saved
 	if s.ctx.Err() != nil {
 		return
 	}
@@ -706,33 +777,62 @@ func (s *Server) pumpLocked(agentKey string) {
 		}
 	}
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
-		item := s.nextTriggerRun(agentKey, cfg)
+		run := &triggerRun{item: s.nextTriggerRun(agentKey, cfg)}
+		run.ctx, run.cancel = context.WithCancelCause(context.Background())
+		run.item.run = run
+		if s.triggerRuns == nil {
+			s.triggerRuns = map[*triggerRun]struct{}{}
+		}
+		s.triggerRuns[run] = struct{}{}
 		s.triggerActive[agentKey]++
-		go s.runAndPump(agentKey, item)
+		go s.runAndPump(agentKey, run)
 	}
 }
 
-// runAndPump runs one fire to completion, then decrements the active counter and
-// re-pumps to fill the freed slot (cleaning up the agent's maps when fully idle).
-func (s *Server) runAndPump(agentKey string, item triggeredRun) {
-	s.runTriggeredRun(item)
-	s.queueMu.Lock()
-	s.triggerActive[agentKey]--
+// settleQueueLocked pumps an agent's queue and cleans up its maps when it is
+// fully idle. Caller holds queueMu.
+func (s *Server) settleQueueLocked(agentKey string) {
+	s.pumpLocked(agentKey)
 	if s.triggerActive[agentKey] <= 0 && len(s.triggerQ[agentKey]) == 0 {
 		delete(s.triggerActive, agentKey)
 		delete(s.triggerQ, agentKey)
 		delete(s.triggerCfg, agentKey)
-	} else {
-		s.pumpLocked(agentKey)
 	}
+}
+
+// runAndPump runs one fire to completion, then decrements the active counter and
+// re-pumps to fill the freed slot. The fires of a run that its task stopped are
+// set aside until they may start again.
+func (s *Server) runAndPump(agentKey string, run *triggerRun) {
+	again := s.runTriggeredRun(run.item)
+	run.cancel(nil)
+	s.queueMu.Lock()
+	delete(s.triggerRuns, run)
+	stopped := run.stopped
+	if again {
+		s.triggerHeld = append(run.fires(), s.triggerHeld...)
+	}
+	s.triggerActive[agentKey]--
+	s.settleQueueLocked(agentKey)
 	s.queueMu.Unlock()
+	if stopped {
+		s.releaseHeldTriggers() // those of the other tasks of a merged run
+		s.saveHeldTriggers()
+	}
+}
+
+// shareChat reports two fires whose events may be written into one chat: each
+// task sees the other. A fire without a task carries no task data.
+func shareChat(a, b triggeredRun) bool {
+	return a.taskID <= 0 || b.taskID <= 0 || a.taskID == b.taskID ||
+		slices.Contains(a.visible, b.taskID) && slices.Contains(b.visible, a.taskID)
 }
 
 // nextTriggerRun pops the next run from the agent's queue per the merge mode:
 //
 //	parallel / none → one head item, no merge
 //	by_task         → head + all queued same-task mergeable fires merged into one
-//	all             → the ENTIRE queue merged into one run (regardless of task/type)
+//	all             → the queued fires of mutually visible tasks merged into one run
 //
 // Caller holds queueMu.
 func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredRun {
@@ -742,8 +842,17 @@ func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredR
 		return q[0]
 	}
 	if cfg.mergeMode == "all" {
-		s.triggerQ[agentKey] = q[:0:0]
-		return mergeAllRuns(q)
+		// Everything queued that may share one chat; the rest waits its turn.
+		group, rest := []triggeredRun{q[0]}, q[:0:0]
+		for _, it := range q[1:] {
+			if !slices.ContainsFunc(group, func(other triggeredRun) bool { return !shareChat(it, other) }) {
+				group = append(group, it)
+			} else {
+				rest = append(rest, it)
+			}
+		}
+		s.triggerQ[agentKey] = rest
+		return mergeAllRuns(group)
 	}
 	// by_task: head + same-task mergeable fires.
 	head := q[0]
@@ -817,6 +926,8 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		mergeable:     true,
 		sourceTaskIDs: triggerSourceTasks(items),
 		targetGate:    anyTriggerGated(items),
+		turbo:         allTriggerTurbo(items),
+		parts:         items,
 		// taskDesc/taskGoal left empty: header already embedded above.
 	}
 }
@@ -845,6 +956,17 @@ func anyTriggerGated(items []triggeredRun) bool {
 		}
 	}
 	return false
+}
+
+// allTriggerTurbo reports whether every fire of a merged run came from a Turbo
+// task: one fire without it turns Turbo off for the whole run.
+func allTriggerTurbo(items []triggeredRun) bool {
+	for _, it := range items {
+		if !it.turbo {
+			return false
+		}
+	}
+	return len(items) > 0
 }
 
 // mergeAllRuns folds the ENTIRE queued burst into one run (merge_mode='all'),
@@ -887,24 +1009,44 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		mergeable:     true,
 		sourceTaskIDs: triggerSourceTasks(items),
 		targetGate:    anyTriggerGated(items),
+		turbo:         allTriggerTurbo(items),
+		parts:         items,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
 }
 
 // runTriggeredRun creates the conversation for one queued fire, records the human
 // turn, and runs it synchronously (blocks until the run ends). recover keeps a
-// panic from killing the drain loop and wedging the agent's queue.
-func (s *Server) runTriggeredRun(item triggeredRun) {
+// panic from killing the drain loop and wedging the agent's queue. It reports
+// whether the pause or the deletion of a task cut the run short, so that its fires
+// have to start again; not so when it had ended, or an operator had stopped it.
+func (s *Server) runTriggeredRun(item triggeredRun) (again bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
 		}
 	}()
+	stop := context.Background()
+	if item.run != nil {
+		stop = item.run.ctx
+	}
+	if stop.Err() != nil {
+		return true // its task was paused before the chat existed
+	}
 	pg := s.m.pg
-	c, err := pg.CreateConversationGated(item.agentKey, firstLine(item.title, 60), nil, item.targetGate)
+	// The source tasks are read again as the chat is written: a fire may wait in
+	// the queue long enough for one to be switched off, deleted or archived, or
+	// for the gate of one to be switched on.
+	gated := item.targetGate
+	for _, id := range item.sourceTaskIDs {
+		if t, ok := s.m.Task(strconv.FormatInt(id, 10)); ok && t.targetGate.Load() {
+			gated = true
+		}
+	}
+	c, err := pg.CreateTriggeredConversation(item.agentKey, firstLine(item.title, 60), gated, item.turbo, item.sourceTaskIDs)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
-		return
+		return false
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
@@ -914,7 +1056,66 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey, item.sourceTaskIDs)
+	s.queueMu.Lock()
+	if s.triggerConvs == nil {
+		s.triggerConvs = map[int64]string{}
+	}
+	s.triggerConvs[c.ID] = item.agentKey
+	if item.run != nil {
+		item.run.conv = c.ID
+	}
+	s.queueMu.Unlock()
+	defer func() {
+		s.queueMu.Lock()
+		delete(s.triggerConvs, c.ID)
+		s.queueMu.Unlock()
+	}()
+	cause := s.runConversationUntil(stop, c, msg, busyKey, item.sourceTaskIDs)
+	return errors.Is(cause, agent.AbortTriggerHeld) || errors.Is(cause, agent.AbortTaskDeleted)
+}
+
+// stalledTrigger is an agent whose trigger runs all wait for an approval while
+// other fires are queued behind them.
+type stalledTrigger struct {
+	AgentKey       string `json:"agent_key"`
+	ConversationID int64  `json:"conversation_id"`
+	Queued         int    `json:"queued"`
+}
+
+func (s *Server) stalledTriggers(pending []db.InterceptPending) []stalledTrigger {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	// agent -> its running chats with a call blocked on a request
+	waiting := map[string]map[int64]bool{}
+	out := []stalledTrigger{}
+	for _, p := range pending {
+		if p.ConversationID == nil || !s.m.interceptor.Waiting(p.ID) {
+			continue
+		}
+		agentKey, ok := s.triggerConvs[*p.ConversationID]
+		if !ok {
+			continue
+		}
+		if waiting[agentKey] == nil {
+			waiting[agentKey] = map[int64]bool{}
+		}
+		waiting[agentKey][*p.ConversationID] = true
+	}
+	for agentKey, convs := range waiting {
+		queued := len(s.triggerQ[agentKey])
+		if queued == 0 || len(convs) < s.triggerActive[agentKey] {
+			continue
+		}
+		var first int64
+		for id := range convs {
+			if first == 0 || id < first {
+				first = id
+			}
+		}
+		out = append(out, stalledTrigger{AgentKey: agentKey, ConversationID: first, Queued: queued})
+	}
+	slices.SortFunc(out, func(a, b stalledTrigger) int { return strings.Compare(a.AgentKey, b.AgentKey) })
+	return out
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

@@ -91,7 +91,8 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			emitted := false
 			var held []llm.StreamEvent // message_start events not yet passed on
 			var failed error
-			for ev, err := range m.Prov.Stream(ctx, req) {
+			mctx := memberContext(ctx, i, order)
+			for ev, err := range m.Prov.Stream(mctx, req) {
 				if err != nil && !emitted && shouldFailover(ctx, err) {
 					failed = err
 					break // safe window: nothing reached the caller yet
@@ -156,14 +157,15 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 		// not leak to the next member on failover.
 		memberReq := req
 		compatTried := false
-		msg, sr, usage, err := m.Prov.Complete(ctx, memberReq)
+		mctx := memberContext(ctx, i, order)
+		msg, sr, usage, err := m.Prov.Complete(mctx, memberReq)
 		total.Add(usage)
 		if err != nil && ctx.Err() == nil && memberReq.Thinking != "between_tools" &&
 			!llmpolicy.IsThinkingCompatibilityRetried(err) && llmpolicy.IsThinkingBetweenToolsError(err) {
 			compatTried = true
 			compatReq := memberReq
 			compatReq.Thinking = "between_tools"
-			msg, sr, usage, err = m.Prov.Complete(ctx, compatReq)
+			msg, sr, usage, err = m.Prov.Complete(mctx, compatReq)
 			total.Add(usage)
 		}
 		if err != nil && (compatTried || memberReq.Thinking == "between_tools") && llmpolicy.IsThinkingBetweenToolsError(err) {
@@ -199,6 +201,14 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	}
 	slog.Error("[llmpool] failover chain exhausted, all profiles failed", "profiles", len(order), "last_err", trimErr(lastErr))
 	return llm.Message{}, "", total, fmt.Errorf("%w: %w", ErrExhausted, lastErr)
+}
+
+// memberContext marks a call to order[i] that has a next member to switch to.
+func memberContext(ctx context.Context, i int, order []*Member) context.Context {
+	if i+1 < len(order) {
+		return llmpolicy.WithFallback(ctx)
+	}
+	return ctx
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window

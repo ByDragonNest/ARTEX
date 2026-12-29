@@ -1,7 +1,10 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"errors"
 	"strings"
 )
 
@@ -14,6 +17,29 @@ type egressExecer interface {
 type ScopeEgress struct {
 	Kind  string `json:"kind"` // domain|cidr
 	Value string `json:"value"`
+	// Warning is PublicSuffixWarning of a company domain, shown before approval.
+	Warning string `json:"warning,omitempty"`
+}
+
+func companyEgressEntry(kind, value string) ScopeEgress {
+	e := ScopeEgress{Kind: kind, Value: value}
+	if kind == "domain" {
+		e.Warning = PublicSuffixWarning(value)
+	}
+	return e
+}
+
+// ErrCompanyPreviewChanged refuses a company approval whose entries are no
+// longer the ones the operator was shown.
+var ErrCompanyPreviewChanged = errors.New("the company rules changed since they were listed; nothing was saved")
+
+// CompanyEgressVersion identifies a list returned by CompanyEgressPreview.
+func CompanyEgressVersion(entries []ScopeEgress) string {
+	h := sha256.New()
+	for _, e := range entries {
+		h.Write([]byte(e.Kind + "\x00" + e.Value + "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // snapshotCompanyEgressSQL freezes the domains and CIDRs a company grant covers
@@ -25,7 +51,11 @@ type ScopeEgress struct {
 const snapshotCompanyEgressSQL = `
 INSERT INTO task_scope_egress(task_id, kind, value, company_id)
 SELECT $1, e.kind, e.value, e.company_id
-FROM (
+` + companyEgressSource + `
+ON CONFLICT DO NOTHING`
+
+// companyEgressSource selects what an approval of the companies $2 freezes.
+const companyEgressSource = `FROM (
     SELECT 'domain' AS kind, lower(trim(cs.domain)) AS value, cs.company_id
     FROM company_scope cs
     JOIN unnest($2::bigint[]) AS ids(id) ON ids.id = cs.company_id
@@ -38,8 +68,34 @@ FROM (
     WHERE cs.kind IN ('ip', 'cidr') AND cs.net IS NOT NULL
       AND cs.approved_by_operator = TRUE
 ) e
-WHERE e.value <> ''
-ON CONFLICT DO NOTHING`
+WHERE e.value <> ''`
+
+// CompanyEgressPreview returns what approving the company on a task would freeze
+// now, so an operator can read it before approving.
+func (d *DB) CompanyEgressPreview(companyID int64) ([]ScopeEgress, error) {
+	return companyEgressPreview(d, companyID)
+}
+
+func companyEgressPreview(q interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, companyID int64) ([]ScopeEgress, error) {
+	// $1 is unused here; it keeps the placeholders of the shared source.
+	rows, err := q.Query(`SELECT DISTINCT e.kind, e.value `+companyEgressSource+` AND $1::bigint = 0 ORDER BY 1, 2`,
+		int64(0), []int64{companyID})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ScopeEgress{}
+	for rows.Next() {
+		var kind, value string
+		if err := rows.Scan(&kind, &value); err != nil {
+			return nil, err
+		}
+		out = append(out, companyEgressEntry(kind, value))
+	}
+	return out, rows.Err()
+}
 
 // snapshotCompanyEgress records the current inventory of every given company as
 // task egress. Call it only from an operator-approval path.
@@ -64,11 +120,11 @@ ORDER BY kind, value`, taskID, companyID)
 	defer rows.Close()
 	var out []ScopeEgress
 	for rows.Next() {
-		var e ScopeEgress
-		if err := rows.Scan(&e.Kind, &e.Value); err != nil {
+		var kind, value string
+		if err := rows.Scan(&kind, &value); err != nil {
 			return nil, err
 		}
-		out = append(out, e)
+		out = append(out, companyEgressEntry(kind, value))
 	}
 	return out, rows.Err()
 }

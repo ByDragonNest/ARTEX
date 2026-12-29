@@ -103,6 +103,8 @@ func (s *Server) recoverRemoteArchiveJournal(name string) error {
 	}
 	var j remoteArchiveJournal
 	if err := json.Unmarshal(raw, &j); err != nil {
+		// The file does not say which task it belongs to: warn everyone.
+		s.archiveRecovery.notice(fmt.Sprintf("damaged archive file %s: %v", name, err))
 		return err
 	}
 	if j.ArchiveID <= 0 {

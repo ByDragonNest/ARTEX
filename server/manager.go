@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/jepa"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
@@ -83,16 +85,31 @@ type Task struct {
 	TargetGuard          *guard.Guard           `json:"-"` // planner and main-agent hooks: target gate only
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
-	// Protected by Server.concMu until a local pause finishes cleanup and persistence.
-	localPauseIncomplete bool
-	llmMu                sync.RWMutex
+	// Pause state, guarded by lifecycleMu (see task_pause.go). Stopping holds
+	// from the pause until every process is confirmed gone; stopMu serializes
+	// the attempts, so none is in flight once Stopping is cleared.
+	PauseOwner string `json:"-"`
+	Stopping   bool   `json:"-"`
+	StopError  string `json:"-"`
+	stopSeq    int
+	// unsaved: the pause is in force but could not be written yet.
+	unsaved bool
+	stopMu  sync.Mutex
+	// cancelRetests: a pause still owes the cancellation of the task's retests.
+	// retestSandboxes are those still to be confirmed gone. retestMu guards the
+	// list and serialises the cancellation.
+	cancelRetests   atomic.Bool
+	retestSandboxes []int64
+	retestMu        sync.Mutex
+	stopCancel      atomic.Pointer[context.CancelFunc]
+	llmMu           sync.RWMutex
 	// targetGate is the task's opt-in to the approval gate for asset targets.
 	// Atomic: it is switched through the API while tool calls read it.
 	targetGate atomic.Bool
 	// turbo is the task's Turbo mode: its approval requests are accepted
 	// automatically while it is on. Atomic and separate from targetGate, which
 	// it never changes; the database flag is the one a decision is checked
-	// against (db.ResolveTargetRequestTurbo, db.ResolveInterceptTurbo).
+	// against (db.ResolveInterceptTurbo).
 	turbo       atomic.Bool
 	interceptor *intercept.Interceptor // owner of the target gate, handed to the scope
 
@@ -108,6 +125,13 @@ type Task struct {
 	// planning round that sees it change clears the recovery state its own
 	// failure may have written after the reset did (Engine.plannerLoop).
 	planResets atomic.Uint64
+	// operatorSignals counts the operator's messages and decisions; planWaiting
+	// reports a planner waiting after a failed round (planner_backoff.go).
+	operatorSignals atomic.Uint64
+	planWaiting     atomic.Bool
+
+	// constraints is the wait after a failed read of the task constraints.
+	constraints constraintWait
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -119,6 +143,11 @@ type taskLifecycleState struct {
 	PinnedAt       int64
 	Status         string
 	Paused         bool
+	PauseOwner     string
+	Stopping       bool
+	StopError      string
+	StopSeq        int
+	Unsaved        bool
 	Queued         bool
 	QueuedAt       int64
 	QueueMode      string
@@ -147,6 +176,11 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		PinnedAt:       t.PinnedAt,
 		Status:         t.Status,
 		Paused:         t.Paused,
+		PauseOwner:     t.PauseOwner,
+		Stopping:       t.Stopping,
+		StopError:      t.StopError,
+		StopSeq:        t.stopSeq,
+		Unsaved:        t.unsaved,
 		Queued:         t.Queued,
 		QueuedAt:       t.QueuedAt,
 		QueueMode:      t.QueueMode,
@@ -172,6 +206,8 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
 	t.Paused = state.Paused
+	t.PauseOwner, t.Stopping, t.StopError, t.stopSeq = state.PauseOwner, state.Stopping, state.StopError, state.StopSeq
+	t.unsaved = state.Unsaved
 	t.Queued = state.Queued
 	t.QueuedAt = state.QueuedAt
 	t.QueueMode = state.QueueMode
@@ -266,10 +302,13 @@ type DeleteTaskOptions struct {
 
 // DeleteTaskResult makes destructive cleanup auditable to API callers.
 type DeleteTaskResult struct {
-	Deleted           string `json:"deleted"`
-	AssetsDeleted     int64  `json:"assets_deleted"`
-	AssetsDetached    int64  `json:"assets_detached"`
-	TrafficDeleted    int64  `json:"traffic_deleted"`
+	Deleted        string `json:"deleted"`
+	AssetsDeleted  int64  `json:"assets_deleted"`
+	AssetsDetached int64  `json:"assets_detached"`
+	TrafficDeleted int64  `json:"traffic_deleted"`
+	// TrafficUnassigned counts the exchanges of the task's hosts that carry no
+	// task id: the deletion cannot tell whose they are, so it keeps them.
+	TrafficUnassigned int64  `json:"traffic_unassigned,omitempty"`
 	FilesDeleted      bool   `json:"files_deleted"`
 	FindingsDeleted   int64  `json:"findings_deleted"`
 	LLMRecordsDeleted int64  `json:"llm_records_deleted"`
@@ -288,6 +327,8 @@ type Manager struct {
 	jepa        *jepaLink              // world model, nil while it is off (jepa.go); set once by NewManager
 	stagnation  *stagnationLink        // traffic stagnation detector (stagnation.go); set once by NewManager
 	engine      atomic.Pointer[Engine] // running engine, set by NewEngine
+
+	lastConcurrency atomic.Pointer[concurrencyCap] // last value ConcurrencyLimit read
 
 	taskUserAgents config.TaskUserAgents // existing tasks verified at startup
 
@@ -325,11 +366,20 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// proxyExceptions are the internal networks reached without globalProxy,
+	// one CIDR per entry, as stored.
+	proxyExceptions []string
+	onRouteChange   func() // see OnEgressRouteChange
+	routeBumped     func() // see onRouteBump
+	routeGen        atomic.Uint64
 	// globalProxyMu serializes each global proxy write from its store write
 	// through its apply (in memory, recorder, browser MCP), so the stored
 	// value, the active pool entry and what is applied all come from the same
 	// write. Never held with mu by the caller: apply takes mu itself.
 	globalProxyMu sync.Mutex
+
+	// egress is the runner's state and the policy revision (egress_policy.go).
+	egress egressControl
 
 	// onTerminal is notified after a task transitions into a terminal status
 	// (SetTaskStatus / won SetTaskStatusGuarded). Guarded by mu.
@@ -367,8 +417,11 @@ const (
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = pgdb.GlobalProxySetting
-	settingWorkers     = "workers"
-	settingLLMRecord   = "llm_record"
+	// settingProxyExceptions lists the internal networks the global proxy is
+	// not used for, one CIDR per line.
+	settingProxyExceptions = "global_proxy_exceptions"
+	settingWorkers         = "workers"
+	settingLLMRecord       = "llm_record"
 	// LLM failover (round-robin). Off by default — when on, an agent on the "globally
 	// active profile" switches to the next profile automatically when the current one is
 	// unavailable (out of credit/dead key/rate limit/service error).
@@ -406,20 +459,43 @@ const (
 	defaultConcurrencyLimit = 5
 )
 
+// concurrencyCap is one successful read of the concurrency settings.
+type concurrencyCap struct {
+	enabled bool
+	limit   int
+}
+
 // ConcurrencyLimit returns whether the simultaneous-running-task cap is enabled and
-// its limit (default 5 when enabled but unset). limit is always >=1 when enabled.
+// its limit (default 5 when enabled but unset). When the settings cannot be read the
+// last value read holds: an error must not turn the cap off and start every queued
+// task. Before any read succeeded it returns (true, 0), so nothing starts.
 func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
-	on, _, _ := m.pg.GetSetting(settingConcurrencyOn)
-	if strings.TrimSpace(on) != "true" {
-		return false, 0
+	c, err := m.readConcurrency()
+	if err == nil {
+		m.lastConcurrency.Store(&c)
+		return c.enabled, c.limit
 	}
-	limit = defaultConcurrencyLimit
-	if v, ok, _ := m.pg.GetSetting(settingConcurrencyLimit); ok {
+	if last := m.lastConcurrency.Load(); last != nil {
+		log.Printf("[concurrency] cannot read the settings, keeping the last value read: %v", err)
+		return last.enabled, last.limit
+	}
+	log.Printf("[concurrency] cannot read the settings, no task starts until they are read: %v", err)
+	return true, 0
+}
+
+func (m *Manager) readConcurrency() (concurrencyCap, error) {
+	on, _, err := m.pg.GetSetting(settingConcurrencyOn)
+	if err != nil || strings.TrimSpace(on) != "true" {
+		return concurrencyCap{}, err
+	}
+	c := concurrencyCap{enabled: true, limit: defaultConcurrencyLimit}
+	v, ok, err := m.pg.GetSetting(settingConcurrencyLimit)
+	if ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 {
-			limit = n
+			c.limit = n
 		}
 	}
-	return true, limit
+	return c, err
 }
 
 // SetConcurrency persists the running-task concurrency cap. limit<1 is clamped to 1.
@@ -430,7 +506,15 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 	if err := m.pg.SetSetting(settingConcurrencyLimit, strconv.Itoa(limit)); err != nil {
 		return err
 	}
-	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
+	if err := m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled)); err != nil {
+		return err
+	}
+	c := concurrencyCap{enabled: enabled}
+	if enabled {
+		c.limit = limit
+	}
+	m.lastConcurrency.Store(&c)
+	return nil
 }
 
 // Workers returns the configured concurrent work-agent count (default 3). Read
@@ -524,6 +608,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
+	// A run that a restart cut short never ended its inherited Turbo.
+	if err := pg.EndInheritedTurbo(0); err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("end inherited Turbo: %w", err)
+	}
 	egress.SetProfile(startupNoiseProfile(pg))
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)
@@ -549,11 +638,19 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		_ = pg.Close()
 		return nil, err
 	}
+	if _, err := m.egressRoute(); err != nil {
+		// Neither the stored value nor anything quoting it is logged: it can
+		// carry the proxy credentials.
+		log.Printf("[proxy] global proxy %q or its exceptions invalid, target traffic is stopped; fix them in Settings (shown without credentials, empty when it cannot be parsed): %v", proxyWithoutCredentials(m.globalProxy), err)
+	}
+	// Every panel connection to a target takes its route from here.
+	intercept.SetEgressRoute(m.EgressRoute)
 	// Behind any proxy in the path (the recording proxy, the global egress proxy,
 	// or a custom tool's own proxy) the proxy chooses the address, so a target
 	// approval is name-only.
 	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" })
 	m.interceptor.SetToolProxyCheck(m.toolUsesProxy)
+	m.interceptor.SetDeferredToolCheck(m.toolIsDeferred)
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
 	// Platform endpoints exempt only for worker commands (e.g. configured ADB
@@ -592,13 +689,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			tr.SetScopeResolver(m.trafficScope) // what each agent call may read (D-21)
+			m.traffic.SetPassthroughExceptions(m.passthroughException)
 			m.reloadRewriteRules() // in place before the proxy accepts a connection
 			m.reloadTamperHooks()  // opt-in behind ARTEX_TAMPER_HOOKS_ENABLED=1
-			if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-				// Neither the stored value nor err (which quotes it) is logged: both
-				// can carry the proxy credentials.
-				log.Printf("[proxy] global proxy %q invalid, ignored; set it again in Settings (shown without credentials, empty when it cannot be parsed)", proxyWithoutCredentials(m.globalProxy))
-			}
+			m.traffic.SetEgressRoute(m.EgressRoute())
 			if scfg, ok := traffic.SOCKS5ConfigFromEnv(); ok {
 				scfg.DialContext = m.interceptor.DialSOCKS5
 				scfg.ResolveUDP4 = m.interceptor.ResolveUDP4
@@ -657,7 +752,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// Only the recording proxy is a proxy of the probes: the global proxy is
+	// applied by their dialer, after the target is checked and pinned.
+	m.enrich = enrich.New(m.assets, m.recorderAddr, 4)
 	// Panel-side asset probes are agent-triggered: while the sandbox is required,
 	// they leave through the task's sandbox egress policy, as WebFetch and custom
 	// HTTP tools do, instead of the recording proxy that has no destination check.
@@ -821,54 +918,47 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 // doesn't wipe a saved key/proxy; pass a pointer to "" to clear). Callers must
 // rebuild agents (applyLLM) afterwards so the settings take effect.
 func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, keenableKey, proxy *string) error {
-	backend = strings.TrimSpace(backend)
-	if backend == "" {
-		backend = defaultWebSearchBackend
-	}
-	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
+	values := webSearchValues(&on, &backend, braveKey, tavilyKey, keenableKey, proxy)
+	if err := m.pg.SetSettingsAtomic(context.Background(), values); err != nil {
 		return err
 	}
-	if err := m.pg.SetSetting(settingWebSearchBackend, backend); err != nil {
-		return err
+	m.applyWebSearch(values)
+	return nil
+}
+
+// webSearchValues is the stored form of the web-search fields that are given.
+func webSearchValues(on *bool, backend, braveKey, tavilyKey, keenableKey, proxy *string) map[string]string {
+	values := map[string]string{}
+	if on != nil {
+		values[settingWebSearchOn] = strconv.FormatBool(*on)
 	}
-	m.mu.Lock()
-	m.webSearchOn = on
-	m.webSearchBackend = backend
-	m.mu.Unlock()
-	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.braveKey = *braveKey
-		m.mu.Unlock()
+	if backend != nil {
+		values[settingWebSearchBackend] = cmp.Or(strings.TrimSpace(*backend), defaultWebSearchBackend)
 	}
-	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
-			return err
+	for key, v := range map[string]*string{settingBraveKey: braveKey, settingTavilyKey: tavilyKey, settingKeenableKey: keenableKey} {
+		if v != nil {
+			values[key] = *v
 		}
-		m.mu.Lock()
-		m.tavilyKey = *tavilyKey
-		m.mu.Unlock()
-	}
-	if keenableKey != nil {
-		if err := m.pg.SetSetting(settingKeenableKey, *keenableKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.keenableKey = *keenableKey
-		m.mu.Unlock()
 	}
 	if proxy != nil {
-		p := strings.TrimSpace(*proxy)
-		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.webSearchProxy = p
-		m.mu.Unlock()
+		values[settingWebSearchProxy] = strings.TrimSpace(*proxy)
 	}
-	return nil
+	return values
+}
+
+// applyWebSearch applies in memory the web-search values that were saved.
+func (m *Manager) applyWebSearch(values map[string]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if v, ok := values[settingWebSearchOn]; ok {
+		m.webSearchOn = v == "true"
+	}
+	for key, dst := range map[string]*string{settingWebSearchBackend: &m.webSearchBackend, settingBraveKey: &m.braveKey,
+		settingTavilyKey: &m.tavilyKey, settingKeenableKey: &m.keenableKey, settingWebSearchProxy: &m.webSearchProxy} {
+		if v, ok := values[key]; ok {
+			*dst = v
+		}
+	}
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
@@ -910,7 +1000,9 @@ func (m *Manager) syncBrowserMCPProxy() (synced bool, err error) {
 	env := decodeStrMap(srv.Env)
 	delete(env, "NODE_EXTRA_CA_CERTS")
 	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
+		// "<-loopback>": localhost and link-local addresses go to the proxy too,
+		// which refuses them.
+		args = append(args, "--proxy-server", proxy, "--proxy-bypass", "<-loopback>")
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
@@ -1012,12 +1104,124 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 func (m *Manager) ProxyAddr() string {
+	if addr := m.recorderAddr(); addr != "" {
+		return addr
+	}
+	if m.EgressRoute().Mode() == egressroute.ModeBlocked {
+		return blockedProxyAddr
+	}
+	return m.GlobalProxy()
+}
+
+// blockedProxyAddr is what gets a proxy address while the global proxy setting
+// is unusable: a closed port, so that a client honouring it (Bash outside the
+// sandbox, the browser MCP) fails instead of leaving directly.
+const blockedProxyAddr = "http://127.0.0.1:1"
+
+// recorderAddr is the recording proxy's address while capture is on, else "".
+func (m *Manager) recorderAddr() string {
 	if m.traffic != nil && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
 	}
+	return ""
+}
+
+// EgressRoute is the one source of the route of target traffic: direct, through
+// the global proxy, or blocked while its setting is unusable. It decides the
+// way out only, never whether a target is allowed.
+func (m *Manager) EgressRoute() egressroute.Route {
+	route, _ := m.egressRoute()
+	return route
+}
+
+func (m *Manager) egressRoute() (egressroute.Route, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.globalProxy
+	return egressroute.New(m.globalProxy, m.proxyExceptions)
+}
+
+// ProxyExceptions returns the stored proxy exceptions, one CIDR per line.
+func (m *Manager) ProxyExceptions() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return strings.Join(m.proxyExceptions, "\n")
+}
+
+// SetProxyExceptions validates, saves and applies the internal networks reached
+// without the global proxy. Only the settings API calls it. Callers rebuild
+// agents afterwards, as for SetGlobalProxy.
+func (m *Manager) SetProxyExceptions(raw string) error {
+	nets, err := egressroute.ParseExceptions(splitExceptions(raw))
+	if err != nil {
+		return err
+	}
+	lines := make([]string, len(nets))
+	for i, p := range nets {
+		lines[i] = p.String()
+	}
+	m.globalProxyMu.Lock()
+	defer m.globalProxyMu.Unlock()
+	if err := m.pg.SetSetting(settingProxyExceptions, strings.Join(lines, "\n")); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	changed := !slices.Equal(m.proxyExceptions, lines)
+	m.proxyExceptions = lines
+	m.mu.Unlock()
+	if changed {
+		log.Printf("[settings] global proxy exceptions changed: %d network(s) %v", len(lines), lines)
+		m.applyEgressRoute()
+		_, _ = m.syncBrowserMCPProxy() // logs its own failure
+		m.stopOnRouteChange()
+	}
+	return nil
+}
+
+func splitExceptions(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == '\r' })
+}
+
+// applyEgressRoute hands a changed route to the recording proxy and closes the
+// connections and tunnels opened on the old one.
+func (m *Manager) applyEgressRoute() {
+	if m.traffic != nil {
+		m.traffic.SetEgressRoute(m.EgressRoute())
+	}
+	intercept.CloseEgressConns()
+	m.routeGen.Add(1)
+	m.mu.RLock()
+	bumped := m.routeBumped
+	m.mu.RUnlock()
+	if bumped != nil {
+		bumped()
+	}
+}
+
+// onRouteBump installs what must stop as soon as the route changes, before the
+// browser sync and the agent rebuild that follow. It must not block.
+func (m *Manager) onRouteBump(stop func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.routeBumped = stop
+}
+
+// stopOnRouteChange runs after the browser MCP row has the new route, so that
+// what is started again does not take the old one.
+func (m *Manager) stopOnRouteChange() {
+	m.mu.RLock()
+	stop := m.onRouteChange
+	m.mu.RUnlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+// OnEgressRouteChange installs what else must stop when the route changes: the
+// shared browser, which keeps the proxy it was launched with.
+func (m *Manager) OnEgressRouteChange(stop func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onRouteChange = stop
 }
 
 // toolUsesProxy reports whether a custom tool's own configuration sends its
@@ -1048,6 +1252,16 @@ func (m *Manager) toolUsesProxy(key string) bool {
 		return true
 	}
 	return spec.UseRecordingProxy && m.ProxyAddr() != ""
+}
+
+// toolIsDeferred reports whether a custom tool is offered through
+// ExecuteExtraTool. A failed read counts as yes: the call then meets the rules.
+func (m *Manager) toolIsDeferred(key string) bool {
+	if m.pg == nil {
+		return false
+	}
+	t, err := m.pg.GetTool(key)
+	return err != nil || t != nil && !t.System && t.Deferred
 }
 
 // ProxyCACert returns the CA cert path agents must trust to verify HTTPS through
@@ -1089,12 +1303,17 @@ func (m *Manager) loadGlobalProxy(g globalProxyReader) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", settingGlobalProxy, err)
 	}
+	exceptions, _, err := g.GetSetting(settingProxyExceptions)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", settingProxyExceptions, err)
+	}
 	m.mu.Lock()
 	if ok {
 		m.globalProxy = strings.TrimSpace(v)
 	} else {
 		m.globalProxy = ""
 	}
+	m.proxyExceptions = splitExceptions(exceptions)
 	m.mu.Unlock()
 	return nil
 }
@@ -1147,25 +1366,32 @@ type globalProxyApply struct {
 }
 
 // applyGlobalProxy applies a global proxy that is already saved: in memory,
-// then the recorder's upstream (an in-memory swap: existing upstream
-// connections and tunnels keep their proxy, new ones take this one), then
-// the browser MCP. The caller holds globalProxyMu.
+// then the recorder's route, closing the connections and tunnels of the old
+// one, then the browser MCP. The caller holds globalProxyMu.
 func (m *Manager) applyGlobalProxy(raw string) globalProxyApply {
 	st := globalProxyApply{Saved: true, Recorder: applySkipped, BrowserSync: applyOK, Agents: applySkipped}
 	m.mu.Lock()
+	changed := m.globalProxy != raw
 	m.globalProxy = raw
 	m.mu.Unlock()
 	if m.traffic != nil {
 		st.Recorder = applyOK
-		if err := m.traffic.SetUpstreamProxy(raw); err != nil {
+		if m.EgressRoute().Mode() == egressroute.ModeBlocked {
 			st.Recorder = applyFailed
 		}
+	}
+	if changed {
+		log.Printf("[settings] global proxy changed, route now %s", m.EgressRoute().Mode())
+		m.applyEgressRoute()
 	}
 	switch synced, err := m.syncBrowserMCPProxy(); {
 	case err != nil:
 		st.BrowserSync = applyFailed
 	case !synced:
 		st.BrowserSync = applySkipped
+	}
+	if changed {
+		m.stopOnRouteChange()
 	}
 	return st
 }
@@ -1211,6 +1437,9 @@ func (m *Manager) Close() error {
 	if m.stagnation != nil {
 		m.stagnation.stop()
 	}
+	// The route source stays installed: work still running must not turn
+	// direct, and another Manager may have installed its own.
+	m.enrich.Close()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1260,7 +1489,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageProfile:     pt.CoverageProfile,
 		CoverageRiskClasses: append([]string(nil), pt.CoverageRiskClasses...),
 		FirstRunAt:          unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1),
+		PauseOwner: pt.EndReason,
+		Store:      store, Guard: guard.NewWithInterceptor(ic), TargetGuard: guard.NewTargetOnly(ic), notify: make(chan struct{}, 1),
 		interceptor: ic,
 	}
 	t.targetGate.Store(pt.TargetGate)
@@ -1331,15 +1561,16 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	if err != nil || id <= 0 {
 		return nil, nil
 	}
-	updated, err := m.pg.UpdateTask(id, patch)
-	if err != nil || updated == nil {
-		return nil, err
+	// A non-nil task with an error was stored: it is applied, then reported.
+	updated, updateErr := m.pg.UpdateTask(id, patch)
+	if updated == nil {
+		return nil, updateErr
 	}
 	m.mu.RLock()
 	task := m.tasks[taskID]
 	m.mu.RUnlock()
 	if task == nil {
-		return nil, nil
+		return nil, updateErr
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
@@ -1358,7 +1589,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 			log.Printf("[target-gate] close requests for task %s: %v", taskID, err)
 		}
 	}
-	return task, nil
+	return task, updateErr
 }
 
 // CreateTask creates a task + its exploration and makes it active.
@@ -1387,6 +1618,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	m.tasks[t.ID] = t
 	m.active = t.ID
 	m.mu.Unlock()
+	m.markFresh(t.ID)
 	return t, nil
 }
 
@@ -1506,12 +1738,12 @@ func (m *Manager) SetTasksCategory(taskIDs []string, categoryID *int64) (map[str
 // one manager-level critical section. This closes the gap where a task could
 // commit its company scope immediately before registration and miss the
 // post-delete in-memory sweep.
-func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, error) {
+func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, []int64, error) {
 	m.companyMu.Lock()
 	defer m.companyMu.Unlock()
-	assetsDeleted, err := m.pg.Companies().DeleteCompanyWithAssets(id, deleteAssets)
+	assetsDeleted, tasks, err := m.pg.Companies().DeleteCompanyWithAssetsTasks(id, deleteAssets)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	m.mu.Lock()
 	for _, task := range m.tasks {
@@ -1526,7 +1758,7 @@ func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, e
 		})
 	}
 	m.mu.Unlock()
-	return assetsDeleted, nil
+	return assetsDeleted, tasks, nil
 }
 
 // ReplaceTaskLLMProfiles resets a task's ordered provider chain and mirrors the
@@ -1699,6 +1931,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Status = status
 			state.Paused = false
+			state.PauseOwner, state.StopError, state.Unsaved = "", "", false
 			state.Queued = queued
 			state.QueueMode = committedMode
 			state.QueuedAt = 0
@@ -1724,12 +1957,17 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 }
 
 // ApplyTaskPause atomically removes a task from the admission queue and records
-// the user pause. paused_at is stamped so the admission that follows can credit
+// the pause with its owner ("" = operator). paused_at is stamped so the admission that follows can credit
 // the paused interval back onto deadline_at — the timeout budget must not burn
 // while the task is parked (#1). queue_mode is intentionally retained so resuming a never-run
 // bootstrap task still performs goal decomposition, but the next enqueue receives
 // a new queued_at timestamp and therefore moves to the FIFO tail.
 func (m *Manager) ApplyTaskPause(id string) error {
+	return m.applyTaskPauseAs(id, "")
+}
+
+// applyTaskPauseAs is ApplyTaskPause with the owner of the pause.
+func (m *Manager) applyTaskPauseAs(id, by string) error {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1738,10 +1976,10 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	}
 	var mode string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL, paused_at=now()
+		SET paused=true, queued=false, queued_at=NULL, paused_at=now(), end_reason=$2
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
+		RETURNING COALESCE(queue_mode,'')`, n, by).Scan(&mode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s is unavailable for pause", id)
 	}
@@ -1752,12 +1990,35 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = true
+			state.PauseOwner, state.Unsaved = by, false
 			state.Queued = false
 			state.QueuedAt = 0
 			state.QueueMode = mode
 		})
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+// SetTaskPauseOwner hands an already paused task to another owner.
+func (m *Manager) SetTaskPauseOwner(id, owner string) error {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return err
+	}
+	res, err := m.pg.Exec(`UPDATE tasks SET end_reason=$2
+		WHERE id=$1 AND deleted_at IS NULL AND paused AND status NOT IN ('done','failed','timeout')`, n, owner)
+	if err != nil {
+		return err
+	}
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		return fmt.Errorf("task %s is not paused", id)
+	}
+	if t, ok := m.Task(id); ok {
+		t.updateLifecycle(func(state *taskLifecycleState) { state.PauseOwner = owner })
+	}
 	return nil
 }
 
@@ -1948,9 +2209,10 @@ func (m *Manager) extractLessons(taskID int64) {
 	}
 }
 
-// DeleteTask removes a task and optionally its related global data. Traffic has
-// no task-id column, so related exchanges are resolved by exact hosts from the
-// task's asset rows. Files are staged before the database operation; traffic is
+// DeleteTask removes a task and optionally its related global data. Related
+// exchanges are those captured by the task or its retests on the exact hosts of
+// the task's asset rows; another task's traffic on the same host stays. Files
+// are staged before the database operation; traffic is
 // staged while PostgreSQL excludes asset/anchor writers. Both are restored on a
 // database failure and purged only after its commit.
 func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
@@ -1980,15 +2242,22 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	var trafficStage *traffic.HostDeleteStage
 	var prepare func(pgdb.TaskDeletePreparation) error
 	if opts.DeleteTraffic && m.traffic != nil {
+		// Read before the deletion removes the findings that name the retests.
+		retests, err := m.pg.RetestTrafficIDs(context.Background(), n)
+		if err != nil {
+			return result, rollbackTaskDelete(err, nil, fileStage)
+		}
+		owners := append([]string{strconv.FormatInt(n, 10)}, retests...)
 		prepare = func(p pgdb.TaskDeletePreparation) error {
 			if len(p.TrafficHosts) == 0 {
 				return nil
 			}
-			trafficStage, err = m.traffic.StageDeleteHostsExact(p.TrafficHosts)
+			trafficStage, err = m.traffic.StageDeleteHostsExactForTask(p.TrafficHosts, owners)
 			if err != nil {
 				return err
 			}
 			result.TrafficDeleted = trafficStage.Deleted()
+			result.TrafficUnassigned = trafficStage.Unassigned()
 			return nil
 		}
 	}
@@ -2017,6 +2286,11 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	if fileStage != nil {
 		if err := fileStage.commit(); err != nil {
 			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize task file deletion: %w", err))
+		}
+	}
+	if opts.DeleteTraffic && m.traffic != nil {
+		if err := m.traffic.DeleteTaskPassthroughWindows(id); err != nil {
+			finalizeErrs = append(finalizeErrs, fmt.Errorf("delete passthrough windows: %w", err))
 		}
 	}
 	m.forgetTask(id, n)
@@ -2422,9 +2696,10 @@ func (t *Task) NotifyDoneWithResult(intentID, resultActivityID int64) {
 
 // NotifyFinding records that a worker reported a finding on intentID (summary),
 // then wakes the planner — so the round spells out which intent found what.
-func (t *Task) NotifyFinding(intentID int64, summary string) {
+// findingNodeID lets quiet mode check whether the finding can close a goal.
+func (t *Task) NotifyFinding(intentID, findingNodeID int64, summary string) {
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, FindingNodeID: findingNodeID, Detail: summary})
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -2455,10 +2730,27 @@ func (t *Task) hasPendingOOB() bool {
 	return false
 }
 
+// pendingFindings returns the finding nodes of the queued finding triggers.
+func (t *Task) pendingFindings() []int64 {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	var ids []int64
+	for _, ev := range t.pendingTriggers {
+		if ev.Kind == "finding" {
+			ids = append(ids, ev.FindingNodeID)
+		}
+	}
+	return ids
+}
+
 // drainTriggersIfNoOOB atomically clears pending triggers and returns true
 // unless an asynchronous oob_callback trigger is queued, in which case all
 // pending triggers are preserved and it returns false.
-func (t *Task) drainTriggersIfNoOOB() bool {
+func (t *Task) drainTriggersIfNoOOB() bool { return t.drainTriggersIfNoOOBKeeping(nil) }
+
+// drainTriggersIfNoOOBKeeping is drainTriggersIfNoOOB leaving queued the
+// triggers keep accepts.
+func (t *Task) drainTriggersIfNoOOBKeeping(keep func(agent.TriggerEvent) bool) bool {
 	t.trigMu.Lock()
 	defer t.trigMu.Unlock()
 	for _, ev := range t.pendingTriggers {
@@ -2466,7 +2758,13 @@ func (t *Task) drainTriggersIfNoOOB() bool {
 			return false
 		}
 	}
-	t.pendingTriggers = nil
+	var kept []agent.TriggerEvent
+	for _, ev := range t.pendingTriggers {
+		if keep != nil && keep(ev) {
+			kept = append(kept, ev)
+		}
+	}
+	t.pendingTriggers = kept
 	return true
 }
 
@@ -2513,6 +2811,7 @@ func (t *Task) NotifyGoalDeleted(text string) {
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
 	t.trigMu.Unlock()
+	t.operatorSpoke()
 	t.Notify()
 }
 
@@ -2527,6 +2826,7 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
 	t.trigMu.Unlock()
+	t.operatorSpoke()
 	t.Notify()
 }
 
@@ -2546,6 +2846,25 @@ func (t *Task) NotifyGoalWaived(text, reason string) {
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_waived", Detail: text + " — operator sign-off reason: " + reason})
 	t.trigMu.Unlock()
+	t.operatorSpoke()
+	t.Notify()
+}
+
+// NotifyGoalReopened records that the operator reopened a met goal and which
+// proofs they rejected, then wakes the planner.
+func (t *Task) NotifyGoalReopened(text string, rejected []int64) {
+	ids := make([]string, len(rejected))
+	for i, id := range rejected {
+		ids[i] = "#" + strconv.FormatInt(id, 10)
+	}
+	detail := strings.TrimSpace(text) + " — rejected: " + strings.Join(ids, ", ")
+	if len(ids) == 0 {
+		detail = strings.TrimSpace(text) + " — no proof was on record"
+	}
+	t.trigMu.Lock()
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_reopened", Detail: detail})
+	t.trigMu.Unlock()
+	t.operatorSpoke()
 	t.Notify()
 }
 
@@ -2559,6 +2878,7 @@ func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 		t.trigMu.Lock()
 		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
 		t.trigMu.Unlock()
+		t.operatorSpoke()
 	}
 	t.Notify()
 }
@@ -2570,6 +2890,14 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
+}
+
+// requeueTriggers puts back the triggers of a planning round that never ran,
+// ahead of those that arrived since.
+func (t *Task) requeueTriggers(evs []agent.TriggerEvent) {
+	t.trigMu.Lock()
+	defer t.trigMu.Unlock()
+	t.pendingTriggers = capTriggers(append(append([]agent.TriggerEvent(nil), evs...), t.pendingTriggers...), maxQueuedTriggers)
 }
 
 // ExtendTaskTimeout adds addSeconds to the task's timeout budget and updates its

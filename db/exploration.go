@@ -93,6 +93,26 @@ func jsonbClean(b []byte) []byte {
 	return out
 }
 
+// HasNUL reports whether a JSON document carries a NUL character, the one
+// storage drops from free text (jsonbClean).
+func HasNUL(raw []byte) bool { return len(jsonbClean(raw)) != len(raw) }
+
+// CleanNULJSON returns raw without the NUL bytes of its strings.
+func CleanNULJSON(raw []byte) []byte { return jsonbClean(raw) }
+
+// ErrNULIdentity refuses a NUL in a field that names something. Dropping the
+// byte would turn exa\x00mple.com into another host.
+var ErrNULIdentity = errors.New("value contains a NUL byte")
+
+func rejectNUL(field string, values ...string) error {
+	for _, v := range values {
+		if strings.IndexByte(v, 0) >= 0 {
+			return fmt.Errorf("%w: %s", ErrNULIdentity, field)
+		}
+	}
+	return nil
+}
+
 // Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
 type Node struct {
 	FindingID     int64           `json:"finding_id,omitempty"` // populated by finding-aware reads; never inferred from ID
@@ -202,6 +222,8 @@ func (d *DB) TokenDailyAll(days int) ([]DailyTokenBucket, error) {
 type ExplorationStore struct {
 	db    *DB
 	expID int64
+	// onlySources, when not nil, bounds the direct sources (OnlySources).
+	onlySources []int64
 }
 
 // CreateExploration creates a new exploration root and returns its id.
@@ -242,7 +264,7 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
+		s.expID, kind, string(jsonbClean(raw)), priority, state, utf8Clean(origin)).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, a := range anchors {
@@ -352,6 +374,204 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	return err
 }
 
+// ActivityToolCall returns the tool of a tool_result activity of this
+// exploration and the input it was called with ("" when the call was not
+// recorded, or cannot be told from another one under the same id).
+func (s *ExplorationStore) ActivityToolCall(activityID int64) (tool, input string, err error) {
+	return s.activityToolCall(context.Background(), s.db, activityID)
+}
+
+func (s *ExplorationStore) activityToolCall(ctx context.Context, q rowQuerier, activityID int64) (tool, input string, err error) {
+	err = q.QueryRowContext(ctx, `SELECT COALESCE(r.tool,''), COALESCE((SELECT CASE WHEN `+callAloneSQL+` AND NOT EXISTS (
+      SELECT 1 FROM activity n
+      WHERE n.exploration_id=u.exploration_id AND n.tool_use_id=u.tool_use_id AND n.kind='tool_result'
+        AND n.worker IS NOT DISTINCT FROM u.worker AND n.id>u.id AND n.id<r.id) THEN u.detail END
+  FROM activity u
+  WHERE u.exploration_id=r.exploration_id AND u.kind='tool_use' AND u.tool_use_id=r.tool_use_id
+    AND u.worker IS NOT DISTINCT FROM r.worker AND u.id<r.id
+  ORDER BY u.id DESC LIMIT 1),'')
+FROM activity r WHERE r.exploration_id=$1 AND r.id=$2`, s.expID, activityID).Scan(&tool, &input)
+	return
+}
+
+// ToolKind returns what the tools table holds for a tool; found is false when
+// it has no row.
+func (s *ExplorationStore) ToolKind(key string) (system bool, kind string, found bool, err error) {
+	err = s.db.QueryRow(`SELECT system, COALESCE(kind,'') FROM tools WHERE key=$1`, key).Scan(&system, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", false, nil
+	}
+	return system, kind, err == nil, err
+}
+
+// GoalProof is what a met goal says about its proof. It lives in the goal's
+// payload under "proof"; a met goal without one predates it.
+type GoalProof struct {
+	EvidenceID string `json:"evidence_id,omitempty"`
+	Kind       string `json:"kind"` // finding | fact | legacy
+	Note       string `json:"note,omitempty"`
+}
+
+// ErrGoalNotOpen: the goal is settled, waived or gone, or the operator rejected
+// this proof of it.
+var ErrGoalNotOpen = errors.New("goal is not open to this proof")
+
+// ProveGoal links the evidence nodes to an open goal and marks it met, all or
+// nothing. A finding among them that is no longer a valid one refuses the write.
+func (s *ExplorationStore) ProveGoal(ctx context.Context, goalID int64, proof GoalProof, evidenceIDs ...int64) error {
+	raw, err := json.Marshal(map[string]any{"proof": proof})
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Findings first, as a status change locks the finding before the goal: the
+	// lock keeps the status until commit, and the change then reopens the goal.
+	for _, id := range evidenceIDs {
+		var status string
+		err := tx.QueryRowContext(ctx, `SELECT status FROM findings WHERE node_id=$1 FOR SHARE`, id).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if FindingStatusInvalidatesGoal(status) {
+			return fmt.Errorf("finding %d is now %q", id, status)
+		}
+	}
+	// The goal row is locked before its rejected proofs are read, so a reopen
+	// cannot add one in between.
+	var payload []byte
+	err = tx.QueryRowContext(ctx, `SELECT payload FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='goal' AND state='open' FOR UPDATE`, goalID, s.expID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrGoalNotOpen
+	}
+	if err != nil {
+		return err
+	}
+	rejected, err := RejectedProofs(payload)
+	if err != nil {
+		return err
+	}
+	for _, id := range evidenceIDs {
+		refused, err := s.proofRejected(ctx, tx, rejected, id, nil)
+		if err != nil {
+			return err
+		}
+		if refused {
+			return ErrGoalNotOpen
+		}
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+SET state='met', blocked_reason=NULL, payload = payload || $1::jsonb, content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, string(jsonbClean(raw)), goalID, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrGoalNotOpen
+	}
+	for _, id := range evidenceIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, id, RelProves, goalID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReopenGoal is the operator taking back a met goal. The proofs they rejected
+// are unlinked and remembered, so none of them closes the goal again. It returns
+// the goal text and the proofs rejected now.
+func (s *ExplorationStore) ReopenGoal(ctx context.Context, goalID int64) (text string, rejected []int64, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer tx.Rollback()
+	var cited string
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(payload->>'text',''), COALESCE(payload->'proof'->>'evidence_id','')
+FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal' AND state='met' FOR UPDATE`, goalID, s.expID).Scan(&text, &cited)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, ErrGoalNotMet
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if id, err := strconv.ParseInt(cited, 10, 64); err == nil {
+		rejected = []int64{id}
+	} else {
+		// A goal without a recorded proof: what is linked to it, and behind a
+		// capability what the capability cites.
+		// The capability itself is no proof: what it cites is.
+		rows, err := tx.QueryContext(ctx, `WITH linked AS (
+  SELECT n.id, n.payload FROM exploration_edges e JOIN exploration_nodes n ON n.id=e.src_id
+  WHERE e.exploration_id=$1 AND e.dst_id=$2 AND e.rel=$3)
+SELECT id FROM linked WHERE COALESCE(payload->>'subtype','') <> $4
+UNION
+SELECT p::bigint FROM linked, jsonb_array_elements_text(
+  CASE WHEN payload->>'subtype'=$4 THEN COALESCE(payload->'proving_ids','[]'::jsonb) ELSE '[]'::jsonb END) p
+ORDER BY 1`, s.expID, goalID, RelProves, FactSubtypeCapability)
+		if err != nil {
+			return "", nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return "", nil, err
+			}
+			rejected = append(rejected, id)
+		}
+		if err := rows.Err(); err != nil {
+			return "", nil, err
+		}
+	}
+	entries := make([]RejectedProof, 0, len(rejected))
+	for _, id := range rejected {
+		_, entry, err := s.proofOf(ctx, tx, id)
+		if err != nil {
+			return "", nil, err
+		}
+		entries = append(entries, entry)
+	}
+	add, err := json.Marshal(entries)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+SET state='open', blocked_reason=NULL, content_version=content_version+1,
+    payload = (payload - 'proof') || jsonb_build_object('rejected_proofs', COALESCE(payload->'rejected_proofs','[]'::jsonb) || $1::jsonb)
+WHERE id=$2 AND exploration_id=$3`, string(add), goalID, s.expID); err != nil {
+		return "", nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND dst_id=$2 AND rel=$3`, s.expID, goalID, RelProves); err != nil {
+		return "", nil, err
+	}
+	return text, rejected, tx.Commit()
+}
+
+// ErrGoalNotMet: only a met goal can be reopened.
+var ErrGoalNotMet = errors.New("goal is not met")
+
+// GoalTaskID returns the live task a goal node belongs to, 0 when there is none.
+func (d *DB) GoalTaskID(goalID int64) (int64, error) {
+	var id int64
+	err := d.QueryRow(`SELECT t.id FROM tasks t JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
+WHERE n.id=$1 AND n.kind='goal' AND t.deleted_at IS NULL`, goalID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
 // scoped to kind='goal' AND state='open' so it can never mutate an intent/fact by
 // id and can never overwrite the sign-off fields of a waived goal (the payload is
@@ -363,7 +583,9 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, string(raw), id, s.expID)
+	// What the operator rejected stays with the goal through an edit.
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1::jsonb || jsonb_strip_nulls(jsonb_build_object('rejected_proofs', payload->'rejected_proofs'))
+WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'`, string(jsonbClean(raw)), id, s.expID)
 	if err != nil {
 		return err
 	}
@@ -404,7 +626,7 @@ func (s *ExplorationStore) WaiveGoal(id int64, reason, actor string) (string, er
 	err = s.db.QueryRow(`UPDATE exploration_nodes
 		SET payload = payload || $1::jsonb, state='abandoned', content_version=content_version+1
 		WHERE id=$2 AND exploration_id=$3 AND kind='goal' AND state='open'
-		RETURNING COALESCE(payload->>'text', '')`, string(raw), id, s.expID).Scan(&waivedText)
+		RETURNING COALESCE(payload->>'text', '')`, string(jsonbClean(raw)), id, s.expID).Scan(&waivedText)
 	if err == sql.ErrNoRows {
 		return "", fmt.Errorf("open goal does not exist")
 	}
@@ -482,12 +704,12 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 	return n > 0, nil
 }
 
-// ReopenBlockedIntents flips EVERY 'blocked' intent in this exploration back to 'open'
+// ReopenBlockedIntents flips EVERY 'blocked' or budget-cut intent in this exploration back to 'open'
 // (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+WHERE exploration_id=$1 AND kind='intent' AND (state='blocked' OR (state='exhausted' AND blocked_reason IN ($2,$3)))`, s.expID, IntentCutByBudget, IntentCutLast)
 	if err != nil {
 		return 0, err
 	}
@@ -700,6 +922,18 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 
+	// Lock what is about to go before looking for goals it proves: a ProveGoal in
+	// flight either commits first, and is seen, or fails on the deleted node.
+	// Findings first, the order ProveGoal and DeleteFinding lock in.
+	for _, q := range []string{
+		`SELECT 1 FROM findings WHERE node_id = ANY($1::bigint[]) ORDER BY id FOR UPDATE`,
+		`SELECT 1 FROM exploration_nodes WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE`,
+	} {
+		if _, err := tx.Exec(q, ids); err != nil {
+			return out, err
+		}
+	}
+
 	// Each deleted intent: token rollup (preserving irreversible metering), then
 	// clear activity. The rollup row's node_id is NULL, so the node_id-based
 	// deletion below does not hit it.
@@ -748,6 +982,10 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	// verify row counts to guard against concurrent changes.
 	var removed int64
 	for _, nid := range ids {
+		// A goal this node proved must not stay met without it.
+		if err := reopenGoalsProvedByNodeTx(context.Background(), tx, nid); err != nil {
+			return out, err
+		}
 		res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
 		if err != nil {
 			return out, err
@@ -1445,6 +1683,70 @@ func (s *ExplorationStore) SettleIntentClaim(id int64, token, state string) erro
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, unclaim_token=NULL
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, state, id, s.expID, token, terminal)
 	return s.settleIntentClaimResult(id, token, res, err)
+}
+
+// IntentPausedOperatorHandoff is the blocked_reason of an intent its worker
+// paused to ask the operator, as opposed to one a person paused. Every other
+// state change clears it.
+const IntentPausedOperatorHandoff = "operator_handoff"
+
+// SettleIntentHandoff is SettleIntentClaim for that pause.
+func (s *ExplorationStore) SettleIntentHandoff(id int64, token string) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='paused', blocked_reason=$1, content_version=content_version+1, completed_at=NULL, unclaim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, IntentPausedOperatorHandoff, id, s.expID, token)
+	return s.settleIntentClaimResult(id, token, res, err)
+}
+
+// HasIntentAwaitingOperator reports whether a worker's question is unanswered.
+func (s *ExplorationStore) HasIntentAwaitingOperator() (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='paused' AND blocked_reason=$2)`, s.expID, IntentPausedOperatorHandoff).Scan(&exists)
+	return exists, err
+}
+
+// IntentCutByBudget is the blocked_reason of an exhausted intent whose worker the
+// run budget cut short, as opposed to one that reached its own turn or time cap
+// and wrapped up. IntentCutLast is the same when no goal was open at that moment,
+// so no goal can be reached without the work it left. Every other state change, a
+// rerun included, clears them.
+const (
+	IntentCutByBudget = "budget_cut"
+	IntentCutLast     = "budget_cut_last"
+)
+
+// CutByBudget reports whether the run budget cut this intent short.
+func (n *Node) CutByBudget() bool {
+	return n.Kind == KindIntent && n.State == "exhausted" && (n.BlockedReason == IntentCutByBudget || n.BlockedReason == IntentCutLast)
+}
+
+// SettleIntentCut is SettleIntentClaim for that end.
+func (s *ExplorationStore) SettleIntentCut(id int64, token string) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='exhausted', content_version=content_version+1, completed_at=now(), unclaim_token=NULL,
+    blocked_reason=CASE WHEN EXISTS(SELECT 1 FROM exploration_nodes g WHERE g.exploration_id=$3 AND g.kind='goal' AND g.state='open') THEN $1 ELSE $5 END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, IntentCutByBudget, id, s.expID, token, IntentCutLast)
+	return s.settleIntentClaimResult(id, token, res, err)
+}
+
+// RestoreIntentCut puts back the end of a cut intent whose rerun was not
+// admitted, with the reason it had.
+func (s *ExplorationStore) RestoreIntentCut(id int64, reason string) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='exhausted', blocked_reason=$1, content_version=content_version+1, completed_at=now()
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
+	return err
+}
+
+// HasCutIntent reports whether an intent the run budget cut short with no goal
+// open is still unfinished. One cut while a goal was open does not count: the
+// goals were closed without it.
+func (s *ExplorationStore) HasCutIntent() (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='exhausted' AND blocked_reason=$2)`, s.expID, IntentCutLast).Scan(&exists)
+	return exists, err
 }
 
 // SettleIntentClaimBlocked is the fenced counterpart of SetIntentBlockedReason:
@@ -2885,6 +3187,6 @@ func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass,
 
 // UpdateNodePayload updates a node's JSON payload and bumps content_version.
 func (s *ExplorationStore) UpdateNodePayload(id int64, raw json.RawMessage) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(jsonbClean(raw)), id, s.expID)
 	return err
 }

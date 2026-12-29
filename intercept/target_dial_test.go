@@ -124,6 +124,10 @@ func TestPinnedDialGateOffIsPlainDial(t *testing.T) {
 	srv, hits, port := pinnedServer(t, "plain")
 	rec.route("app.example.com:"+port, srv.Listener.Addr().String())
 	g.res.set("app.example.com", "203.0.113.7")
+	// With the gate off the name is still resolved, to apply the fixed bans,
+	// and the checked address is what gets dialled.
+	stubPanelLookup(t, map[string]string{"app.example.com": "203.0.113.7"})
+	rec.route("203.0.113.7:"+port, srv.Listener.Addr().String())
 
 	conn, err := PinnedDialer("WebFetch", false)(context.Background(), "tcp", srv.Listener.Addr().String())
 	if err != nil {
@@ -138,8 +142,8 @@ func TestPinnedDialGateOffIsPlainDial(t *testing.T) {
 			t.Fatalf("%s: %q, %v", name, body, err)
 		}
 	}
-	if got := rec.calls(); len(got) != 2 || got[0] != "app.example.com:"+port || got[1] != got[0] {
-		t.Fatalf("dialled %v, want the address as received", got)
+	if got := rec.calls(); len(got) != 2 || got[0] != "203.0.113.7:"+port || got[1] != got[0] {
+		t.Fatalf("dialled %v, want the checked address", got)
 	}
 	if hits.Load() != 2 || g.store.reads != 0 || len(g.store.logged) != 0 || g.res.total() != 0 {
 		t.Fatalf("hits=%d, %d store reads, %d rows, %d lookups; want none but the hits", hits.Load(), g.store.reads, len(g.store.logged), g.res.total())
@@ -258,6 +262,10 @@ func TestPinnedDialDerivedExemptionDialsByName(t *testing.T) {
 	srv, hits, port := pinnedServer(t, "gateway")
 	rec.route("llm.example:"+port, srv.Listener.Addr().String())
 	g.res.set("llm.example", "10.0.0.5")
+	// A derived exemption asks the gate's resolver nothing; the panel's own
+	// lookup for the fixed bans gives the address dialled.
+	stubPanelLookup(t, map[string]string{"llm.example": "10.0.0.5"})
+	rec.route("10.0.0.5:"+port, srv.Listener.Addr().String())
 	proxy := srv.Listener.Addr().String()
 	g.ic.SetDerivedExemptions(func() []string { return []string{"https://llm.example:" + port, "http://" + proxy} })
 
@@ -268,8 +276,8 @@ func TestPinnedDialDerivedExemptionDialsByName(t *testing.T) {
 		}
 		conn.Close()
 	}
-	if got := rec.calls(); !slices.Equal(got, []string{"llm.example:" + port, proxy}) || g.res.total() != 0 || hits.Load() != 0 {
-		t.Fatalf("dialled %v, %d lookups; want the addresses as received and no lookup", got, g.res.total())
+	if got := rec.calls(); !slices.Equal(got, []string{"10.0.0.5:" + port, proxy}) || g.res.total() != 0 || hits.Load() != 0 {
+		t.Fatalf("dialled %v, %d lookups; want the checked addresses and no gate lookup", got, g.res.total())
 	}
 }
 

@@ -363,7 +363,10 @@ func (g *gateDB) rule(action, marker string) db.InterceptRule {
 // judge turns the fallback judge on with a fixed verdict.
 func (g *gateDB) judge(action string) {
 	g.t.Helper()
-	cfg := g.ic.GetJudgeConfig()
+	cfg, err := g.ic.ReadJudgeConfig()
+	if err != nil {
+		g.t.Fatal(err)
+	}
 	on := cfg
 	on.Enabled, on.Mode = true, intercept.JudgeModeFreeform
 	if err := g.ic.SetJudgeConfig(on); err != nil {
@@ -531,9 +534,9 @@ func TestGateOffLeavesEveryBranchUnchanged(t *testing.T) {
 	for name, ctx := range off {
 		before := len(g.rows())
 		// 1. A tool outside the enabled set: passes, nothing is written.
-		// Monitor and ExecuteExtraTool are in the default set now, so use read-only
-		// tools and an MCP name (inner names are not in the set).
-		for _, c := range []struct{ tool, input string }{{"list_assets", curl(deny)}, {"mcp__scan__run", `{"target":"203.0.113.7","note":"` + deny + `"}`}} {
+		// Monitor and ExecuteExtraTool are in the default set now, and the latter
+		// covers MCP tools called by their own name, so use read-only tools.
+		for _, c := range []struct{ tool, input string }{{"list_assets", curl(deny)}, {"list_untested_assets", `{"target":"203.0.113.7","note":"` + deny + `"}`}} {
 			if block, msg := pre(guard, ctx, c.tool, c.input); block {
 				t.Fatalf("%s: %s blocked: %s", name, c.tool, msg)
 			}
@@ -553,6 +556,10 @@ func TestGateOffLeavesEveryBranchUnchanged(t *testing.T) {
 		if !block || msg != systemBlockMessage("deny by the guard test") {
 			t.Fatalf("%s: deny: block=%v msg=%q", name, block, msg)
 		}
+		block, msg = pre(guard, ctx, "mcp__scan__run", `{"target":"203.0.113.7","note":"`+deny+`"}`)
+		if !block || msg != systemBlockMessage("deny by the guard test") {
+			t.Fatalf("%s: deny on an MCP tool: block=%v msg=%q", name, block, msg)
+		}
 		// 4. allow: passes, one allowed row.
 		if block, msg := pre(guard, ctx, "Bash", curl(allow)); block {
 			t.Fatalf("%s: allow: blocked: %s", name, msg)
@@ -561,9 +568,14 @@ func TestGateOffLeavesEveryBranchUnchanged(t *testing.T) {
 			continue // its rows carry no task id
 		}
 		rows := g.rows()[before:]
-		if len(rows) != 2 || rows[0].status != "denied" || rows[0].decidedBy != "rule" || rows[1].status != "allowed" || rows[1].decidedBy != "rule" ||
-			rows[0].source != "rule" || rows[0].targetKey != "" || rows[1].targetKey != "" {
-			t.Fatalf("%s: rows = %+v, want one denied and one allowed rule row", name, rows)
+		want := []string{"denied", "denied", "allowed"}
+		if len(rows) != len(want) {
+			t.Fatalf("%s: rows = %+v, want two denied and one allowed rule row", name, rows)
+		}
+		for i, row := range rows {
+			if row.status != want[i] || row.decidedBy != "rule" || row.targetKey != "" || row.status == "denied" && row.source != "rule" {
+				t.Fatalf("%s: row %d = %+v, want one %s by a rule", name, i, row, want[i])
+			}
 		}
 		// 5. ask: one classic pending row; the decision of the human decides.
 		for _, allowed := range []bool{true, false} {

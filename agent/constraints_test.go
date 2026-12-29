@@ -9,7 +9,7 @@ import (
 )
 
 func TestConstraintBlockEmpty(t *testing.T) {
-	if got := constraintBlock(nil); got != "" {
+	if got, err := constraintBlock(nil); got != "" || err != nil {
 		t.Fatalf("nil store: %q", got)
 	}
 	d := testDB(t)
@@ -20,13 +20,13 @@ func TestConstraintBlockEmpty(t *testing.T) {
 	}
 	defer d.DeleteTask(task.ID)
 	ts := d.Exploration(task.ExplorationID)
-	if got := constraintBlock(ts); got != "" {
+	if got, err := constraintBlock(ts); got != "" || err != nil {
 		t.Fatalf("empty constraints: %q", got)
 	}
 	if _, err = ts.AddConstraint("allow", " \t ", "human"); err != nil {
 		t.Fatal(err)
 	}
-	if got := constraintBlock(ts); got != "" {
+	if got, err := constraintBlock(ts); got != "" || err != nil {
 		t.Fatalf("blank constraint: %q", got)
 	}
 }
@@ -77,7 +77,7 @@ func TestConstraintBlockReachesPlannerAndWorker(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					block := constraintBlock(ts)
+					block, err := constraintBlock(ts)
 					_, allowed, ok := strings.Cut(block, "Allowed operations:\n")
 					if !ok {
 						t.Fatal("allow section missing")

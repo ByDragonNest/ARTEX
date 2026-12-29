@@ -37,6 +37,22 @@ func (i *Interceptor) MatchPersistence(toolName string, input []byte) (Decision,
 // matchBuiltinHumanApproval implements the common built-in approval contract
 // for persistence tools and finding-status changes.
 func (i *Interceptor) matchBuiltinHumanApproval(toolName string, input []byte) (Decision, bool) {
+	d, ok := i.builtinApprovalRule(toolName, input)
+	if ok {
+		i.noteApproval(&d, toolName, input)
+	}
+	return d, ok
+}
+
+// AsksApproval reports whether a built-in rule holds this call, without raising
+// a card. A tool that compares what it writes with its card uses it to refuse a
+// call whose card it cannot find.
+func (i *Interceptor) AsksApproval(toolName string, input []byte) bool {
+	_, ok := i.builtinApprovalRule(toolName, input)
+	return ok
+}
+
+func (i *Interceptor) builtinApprovalRule(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
 	if err != nil {
 		return storeUnreadableDecision(), true

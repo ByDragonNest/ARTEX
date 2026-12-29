@@ -11,23 +11,56 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
-// triageClient builds the advisory triage client from the configured profile, or
-// nil when triage is off. The profile's base_url must serve the decision-model
-// contract at <base_url>/systemone; the model is the profile's model. Built per
-// agent run (cheap: one settings read + one profile read), so toggling the setting
-// takes effect on the next run without an agent rebuild.
-//
-// Fail-open by design: an unreadable setting, a missing profile or a profile with
-// no base_url/model returns nil, and report_finding behaves exactly as before.
-func (s *Server) triageClient() agent.TriageClient {
+// triageClient is the advisory triage client agents keep. It reads the profile
+// and the threshold at every check: an agent bundle lives as long as its task,
+// and a profile switched off must stop receiving finding text at once.
+func (s *Server) triageClient() agent.TriageClient { return liveTriageClient{s} }
+
+type liveTriageClient struct{ s *Server }
+
+// Off reports that the duplicate check is not set up, so nothing is asked.
+func (c liveTriageClient) Off() bool { return c.s.triageProfileID() <= 0 }
+
+func (c liveTriageClient) Duplicate(ctx context.Context, cand agent.TriageCandidate, existing []agent.TriageCandidate) (agent.DuplicateAnswer, error) {
+	p := c.s.triageProfile()
+	client := c.s.triageClientFor(p)
+	c.s.applyTriageThreshold()
+	// Building the client resolves the endpoint and may take a while: read the
+	// setting and the profile again right before sending.
+	if client == nil || !sameTriageEndpoint(p, c.s.triageProfile()) {
+		return agent.DuplicateAnswer{}, nil
+	}
+	return client.Duplicate(ctx, cand, existing)
+}
+
+// triageProfile reads the configured profile, nil when triage is off.
+func (s *Server) triageProfile() *db.LLMProfile {
 	id := s.triageProfileID()
 	if id <= 0 {
 		return nil
 	}
 	p, err := s.m.pg.ProfileByID(id)
-	if err != nil || p == nil {
+	if err != nil {
+		return nil
+	}
+	return p
+}
+
+func sameTriageEndpoint(a, b *db.LLMProfile) bool {
+	return b != nil && a.ID == b.ID && a.BaseURL == b.BaseURL && a.Model == b.Model && a.APIKey == b.APIKey
+}
+
+// triageClientFor builds the client of one profile, or nil when triage is off.
+// The profile's base_url must serve the decision-model contract at
+// <base_url>/systemone; the model is the profile's model.
+//
+// Fail-open by design: an unreadable setting, a missing profile or a profile with
+// no base_url/model returns nil, and report_finding behaves exactly as before.
+func (s *Server) triageClientFor(p *db.LLMProfile) agent.TriageClient {
+	if p == nil {
 		return nil
 	}
 	if strings.TrimSpace(p.BaseURL) == "" || strings.TrimSpace(p.Model) == "" {
@@ -37,7 +70,6 @@ func (s *Server) triageClient() agent.TriageClient {
 	if client == nil {
 		return nil
 	}
-	slog.Info("[triage] initialized triage client", "profile_id", id)
 	return &agent.SystemOneClient{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model, HTTP: client}
 }
 
@@ -61,7 +93,8 @@ func (s *Server) triageHTTPClient(baseURL string) *http.Client {
 	} else {
 		tr = &http.Transport{}
 	}
-	tr.Proxy = nil // a proxy fetches the target itself and would bypass the dial guard
+	tr.DisableKeepAlives = true // one client per check: keep no idle connection behind
+	tr.Proxy = nil              // a proxy fetches the target itself and would bypass the dial guard
 	tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: g.blockDial}).DialContext
 	return &http.Client{
 		Transport: tr,

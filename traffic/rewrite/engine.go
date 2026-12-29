@@ -245,20 +245,28 @@ func nulInHead(_ string, body []byte) bool {
 	return bytes.IndexByte(body[:min(len(body), 512)], 0) >= 0
 }
 
+// matchHost reports whether the rule's host matcher takes h (lower case).
+func (r *compiledRule) matchHost(h string) bool {
+	if r.hostGlob {
+		return len(h) != len(r.host) && strings.HasSuffix(h, r.host)
+	}
+	return r.host == "" || h == r.host
+}
+
+// MatchesHost reports whether any rule of the snapshot can apply to host
+// (lower case). A rule without a host matcher applies to every host.
+func (s *Set) MatchesHost(host string) bool {
+	takes := func(r *compiledRule) bool { return r.matchHost(host) }
+	return s != nil && (slices.ContainsFunc(s.request, takes) || slices.ContainsFunc(s.response, takes))
+}
+
 // matchHead evaluates the matchers that need no body, cheapest first.
 func (r *compiledRule) matchHead(st *state) bool {
 	if r.methods != nil && !r.methods[strings.ToUpper(st.req.Method)] {
 		return false
 	}
-	if r.host != "" {
-		h := strings.ToLower(st.req.URL.Hostname())
-		if r.hostGlob {
-			if len(h) == len(r.host) || !strings.HasSuffix(h, r.host) {
-				return false
-			}
-		} else if h != r.host {
-			return false
-		}
+	if !r.matchHost(strings.ToLower(st.req.URL.Hostname())) {
+		return false
 	}
 	if r.status != nil && !slices.ContainsFunc(r.status, func(s statusRange) bool { return st.resp.Status >= s.lo && st.resp.Status < s.hi }) {
 		return false

@@ -97,8 +97,13 @@ type Transport interface {
 	// Send delivers a plain-text reply to a chat. Transports truncate text
 	// that exceeds the chat app's message limit.
 	Send(ctx context.Context, cfg map[string]any, chatID, text string) error
+	// FitsButtons reports whether SendButtons delivers text whole. A button
+	// that approves something is offered only under a text that does; a
+	// transport that cannot guarantee it returns false.
+	FitsButtons(text string) bool
 	// SendButtons sends a plain-text message with rows of buttons and
-	// returns the id of the message.
+	// returns the id of the message. It fails instead of cutting a text that
+	// does not fit.
 	SendButtons(ctx context.Context, cfg map[string]any, chatID, text string, rows [][]Button) (string, error)
 	// EditText replaces the text of a message the bot sent and removes its
 	// buttons.

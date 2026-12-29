@@ -105,6 +105,14 @@ func TestResumePlanningPausedTaskTakesFullResume(t *testing.T) {
 func TestResumePlanningQueuedTaskKeepsAdmissionBarrier(t *testing.T) {
 	g := newGateServer(t)
 	defer restoreConcurrencySetting(t, g.m)()
+	// New runs a queue pass in the background, which may come after the enqueue
+	// below. With the limit on and no LLM it leaves the task queued.
+	if err := g.m.SetConcurrency(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	// The background pass may have read the limit before it was turned on and
+	// still hold the lock; this one returns after it.
+	g.s.reconcileConcurrency()
 	task := g.newTask(t, db.TaskCreateOptions{})
 	t.Cleanup(func() { g.s.engine.StopTask(task.ID) })
 	if err := g.m.SetTaskStatus(task.ID, "running"); err != nil {
@@ -166,10 +174,9 @@ func TestResumePlanningTerminalTaskConflict(t *testing.T) {
 	}
 }
 
-// A pause whose persistent write fails is compensated with Engine.Resume. That
-// automatic resume lifts the Engine pause but must keep needs_attention: only
-// an operator resume clears it. Needs PostgreSQL (ARTEX_PG_DSN); skipped
-// without it.
+// A pause whose persistent write fails keeps the task stopped until the write
+// succeeds, and keeps needs_attention: only an operator resume clears it. Needs
+// PostgreSQL (ARTEX_PG_DSN); skipped without it.
 func TestFailedPauseKeepsNeedsAttention(t *testing.T) {
 	g := newGateServer(t)
 	task := g.newTask(t, db.TaskCreateOptions{})
@@ -177,20 +184,22 @@ func TestFailedPauseKeepsNeedsAttention(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedNeedsAttention(t, g, task)
-	// The row is already paused in PostgreSQL but not in memory, so
-	// ApplyTaskPause fails after the Engine pause was installed.
-	if _, err := g.m.pg.Exec(`UPDATE tasks SET paused=true WHERE exploration_id=$1`, task.ExpID); err != nil {
+	// The write matches no row, so it fails after the Engine pause was installed.
+	if _, err := g.m.pg.Exec(`UPDATE tasks SET deleted_at=now() WHERE exploration_id=$1`, task.ExpID); err != nil {
 		t.Fatal(err)
 	}
 
 	if code, body := g.do(t, "POST", "/api/tasks/"+task.ID+"/control", `{"action":"pause"}`); code == 200 {
 		t.Fatalf("pause: %d %v, want the persistent write to fail", code, body)
 	}
-	if g.s.engine.IsPaused(task.ID) {
-		t.Fatal("the failed pause was not compensated: Engine still paused")
+	if !g.s.engine.IsPaused(task.ID) || !task.lifecycleSnapshot().incomplete() {
+		t.Fatal("the failed pause let the task go on")
 	}
 	if n := planningRows(t, g, task); n != 1 {
 		t.Fatalf("planner_progress rows=%d after a failed pause, want 1 (needs_attention kept)", n)
+	}
+	if _, err := g.m.pg.Exec(`UPDATE tasks SET deleted_at=NULL WHERE exploration_id=$1`, task.ExpID); err != nil {
+		t.Fatal(err)
 	}
 }
 

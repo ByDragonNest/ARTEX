@@ -214,26 +214,19 @@ func ValidateExecRequest(req *ExecRequest) error {
 	if joinedLen(req.ScopeDomains) > MaxScopeBytes || joinedLen(req.ScopeCIDRs) > MaxScopeBytes {
 		return fmt.Errorf("%w: scope lists longer than %d bytes", ErrBadRequest, MaxScopeBytes)
 	}
-	if len(req.DenyRules) > MaxDenyRules {
-		return fmt.Errorf("%w: at most %d deny rules are allowed (got %d)", ErrBadRequest, MaxDenyRules, len(req.DenyRules))
+	if err := validateDenyRules(req.DenyRules); err != nil {
+		return err
 	}
-	for i, r := range req.DenyRules {
-		// Same parser the policy builds from, so a request cannot pass the door
-		// with a rule SetDeny would refuse (unknown kind, bad IP/CIDR syntax, a
-		// pattern no host name can contain). Failing here keeps that error
-		// attributed to the caller instead of surfacing as a runner failure.
-		if _, err := parseDenyRule(r); err != nil {
-			return fmt.Errorf("%w: deny_rules[%d]: %v", ErrBadRequest, i, err)
+	if req.Egress != nil {
+		if len(req.ScopeDomains) > 0 || len(req.ScopeCIDRs) > 0 || len(req.droppedScope) > 0 {
+			return fmt.Errorf("%w: scope_domains and scope_cidrs must be empty with egress", ErrBadRequest)
 		}
-	}
-	if len(req.DenyRules) > 0 {
-		raw, err := json.Marshal(req.DenyRules)
+		spec := *req.Egress
+		dropped, err := normalizeEgress(&spec)
 		if err != nil {
-			return fmt.Errorf("%w: deny_rules could not be serialized: %v", ErrBadRequest, err)
+			return err
 		}
-		if n := len("ARTEX_DENY_RULES=") + len(raw); n > MaxDenyEnvBytes {
-			return fmt.Errorf("%w: deny_rules serialize to %d bytes; ARTEX_DENY_RULES must stay below %d bytes (Linux MAX_ARG_STRLEN)", ErrBadRequest, n, MaxDenyEnvBytes)
-		}
+		req.Egress, req.droppedScope = &spec, dropped
 	}
 	if err := validateCapture(req.Capture); err != nil {
 		return err
@@ -362,6 +355,33 @@ func validateCapture(c *ExecCapture) error {
 	}
 	if n == 0 || strings.TrimSpace(string(rest)) != "" {
 		return fmt.Errorf("%w: capture CA is not PEM certificates", ErrBadRequest)
+	}
+	return nil
+}
+
+// validateDenyRules checks a block rule list with the parser the policy builds
+// from.
+func validateDenyRules(rules []DenyRule) error {
+	if len(rules) > MaxDenyRules {
+		return fmt.Errorf("%w: at most %d deny rules are allowed (got %d)", ErrBadRequest, MaxDenyRules, len(rules))
+	}
+	for i, r := range rules {
+		// Same parser the policy builds from, so a request cannot pass the door
+		// with a rule SetDeny would refuse (unknown kind, bad IP/CIDR syntax, a
+		// pattern no host name can contain). Failing here keeps that error
+		// attributed to the caller instead of surfacing as a runner failure.
+		if _, err := parseDenyRule(r); err != nil {
+			return fmt.Errorf("%w: deny_rules[%d]: %v", ErrBadRequest, i, err)
+		}
+	}
+	if len(rules) > 0 {
+		raw, err := json.Marshal(rules)
+		if err != nil {
+			return fmt.Errorf("%w: deny_rules could not be serialized: %v", ErrBadRequest, err)
+		}
+		if n := len("ARTEX_DENY_RULES=") + len(raw); n > MaxDenyEnvBytes {
+			return fmt.Errorf("%w: deny_rules serialize to %d bytes; ARTEX_DENY_RULES must stay below %d bytes (Linux MAX_ARG_STRLEN)", ErrBadRequest, n, MaxDenyEnvBytes)
+		}
 	}
 	return nil
 }

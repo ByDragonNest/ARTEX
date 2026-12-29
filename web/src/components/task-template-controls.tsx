@@ -44,8 +44,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { templatePermits } from "@/lib/intercept-safety";
 import type { AssetInterceptRuleInput, TaskTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleText } from "@/lib/visible-text";
 
 export type TaskTemplateDrafts = {
   newDraft: TemplateDraft | null;
@@ -422,6 +424,13 @@ export function TaskTemplateControls({
     dispatch({ type: "confirmClosed" });
   };
 
+  const overwrites = (template: TaskTemplate) =>
+    (description.trim() !== "" || goal.trim() !== "") &&
+    (description !== template.description || goal !== template.goal);
+  const pendingPermits = pendingTemplate
+    ? templatePermits(interceptRules ?? [], pendingTemplate.intercept_rules ?? [])
+    : [];
+
   const chooseTemplate = (template: TaskTemplate | null) => {
     if (!template) {
       dispatch({ type: "inputValueChanged", value: "" });
@@ -429,9 +438,8 @@ export function TaskTemplateControls({
       return;
     }
     dispatch({ type: "inputValueChanged", value: template.name });
-    const hasContent = description.trim() !== "" || goal.trim() !== "";
-    const changesContent = description !== template.description || goal !== template.goal;
-    if (hasContent && changesContent) {
+    // A permit opens the task's network, also on an empty form.
+    if (overwrites(template) || templatePermits(interceptRules ?? [], template.intercept_rules ?? []).length > 0) {
       dispatch({ type: "confirmRequested", template });
       return;
     }
@@ -533,14 +541,36 @@ export function TaskTemplateControls({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('Use template "{name}"?', { name: pendingTemplate?.name ?? "" })}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("The description and goal already filled in will be overwritten by the template.")}
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                {pendingTemplate && overwrites(pendingTemplate) && (
+                  <p>{t("The description and goal already filled in will be overwritten by the template.")}</p>
+                )}
+                <p>
+                  {t(
+                    "The template's rules are added to the rules already in the form, including those of an earlier template; none is removed.",
+                  )}
+                </p>
+                {pendingPermits.length > 0 && (
+                  <div role="alert" className="text-amber-600 dark:text-amber-400">
+                    <p>{t("These rules open the task's network:")}</p>
+                    <ul className="max-h-40 list-disc overflow-y-auto pl-5">
+                      {pendingPermits.map((permit) => (
+                        <li key={permit.pattern} className="break-all font-mono text-xs">
+                          {visibleText(permit.pattern)}
+                          {!permit.enabled && ` (${t("stays switched off")})`}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={() => pendingTemplate && applyTemplate(pendingTemplate)}>
-              {t("Overwrite and use")}
+              {pendingTemplate && overwrites(pendingTemplate) ? t("Overwrite and use") : t("Use template")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

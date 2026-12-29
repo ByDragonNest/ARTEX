@@ -9,27 +9,33 @@ import (
 // CommandRecord is a paired tool_use + tool_result from the activity table
 // (any tool, not just Bash). Command holds the raw tool input (JSON).
 type CommandRecord struct {
-	ID        int64     `json:"id"`
-	ExpID     int64     `json:"exploration_id"`
-	Worker    string    `json:"worker"`
-	Tool      string    `json:"tool"`
-	Command   string    `json:"command"`
-	Output    string    `json:"output"`
-	IsError   bool      `json:"is_error"`
-	CreatedAt time.Time `json:"created_at"`
+	ID    int64 `json:"id"`
+	ExpID int64 `json:"exploration_id"`
+	// TaskID is the task of the exploration; nil for one that belongs to no task.
+	TaskID  *int64 `json:"task_id,omitempty"`
+	Worker  string `json:"worker"`
+	Tool    string `json:"tool"`
+	Command string `json:"command"`
+	Output  string `json:"output"`
+	IsError bool   `json:"is_error"`
+	// OutputAmbiguous: a result exists under this call's id, but it cannot be
+	// told whether it is this call's. Output and IsError are then left empty.
+	OutputAmbiguous bool      `json:"output_ambiguous,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // commandFilter builds the WHERE clause shared by the tool-execution list and
 // its per-tool tally, so the summary always describes exactly the rows the table
 // pages through. Returns the clause, its args, and the next placeholder index.
-func commandFilter(expID *int64, q string) (string, []any, int) {
+// taskID is a task id, not an exploration id; an unknown task matches nothing.
+func commandFilter(taskID *int64, q string) (string, []any, int) {
 	where := `WHERE u.kind = 'tool_use'`
 	args := []any{}
 	argN := 1
 
-	if expID != nil {
-		where += fmt.Sprintf(` AND u.exploration_id = $%d`, argN)
-		args = append(args, *expID)
+	if taskID != nil {
+		where += fmt.Sprintf(` AND u.exploration_id = (SELECT exploration_id FROM tasks WHERE id = $%d)`, argN)
+		args = append(args, *taskID)
 		argN++
 	}
 	if q != "" {
@@ -39,6 +45,34 @@ func commandFilter(expID *int64, q string) (string, []any, int) {
 	}
 	return where, args, argN
 }
+
+// callAloneSQL holds for a tool_use u that was issued while no other call of the
+// same worker under its id was waiting for a result. A tool_use_id is not unique:
+// two calls open under one id cannot be told apart when a result comes.
+const callAloneSQL = `(SELECT p.kind FROM activity p
+    WHERE p.exploration_id = u.exploration_id AND p.tool_use_id = u.tool_use_id AND p.kind IN ('tool_use', 'tool_result')
+      AND p.worker IS NOT DISTINCT FROM u.worker AND p.id < u.id
+    ORDER BY p.id DESC LIMIT 1) IS DISTINCT FROM 'tool_use'`
+
+// commandResultJoin pairs the call u with its own result r: the first one of the
+// same exploration and worker after the call, if no other call under that id was
+// open or made in between. Otherwise nothing is attributed and r.ambiguous is set.
+const commandResultJoin = `
+LEFT JOIN LATERAL (
+  SELECT CASE WHEN s.sole THEN x.detail END AS detail, CASE WHEN s.sole THEN x.is_error END AS is_error,
+         NOT s.sole AS ambiguous
+  FROM (
+    SELECT r.id, r.detail, r.is_error FROM activity r
+    WHERE r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+      AND r.worker IS NOT DISTINCT FROM u.worker AND r.id > u.id
+    ORDER BY r.id LIMIT 1
+  ) x
+  CROSS JOIN LATERAL (SELECT NOT EXISTS (
+      SELECT 1 FROM activity n
+      WHERE n.exploration_id = u.exploration_id AND n.tool_use_id = u.tool_use_id AND n.kind = 'tool_use'
+        AND n.worker IS NOT DISTINCT FROM u.worker AND n.id > u.id AND n.id < x.id)
+    AND ` + callAloneSQL + ` AS sole) s
+) r ON true`
 
 // ToolStat is one tool's execution tally for the usage summary.
 type ToolStat struct {
@@ -50,14 +84,14 @@ type ToolStat struct {
 // ToolStats counts executions grouped by tool under the same filters
 // ListCommands takes. Unpaginated on purpose: the tally describes the whole
 // filtered set, not the page currently on screen.
-func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
-	where, args, _ := commandFilter(expID, q)
+func (d *DB) ToolStats(taskID *int64, q string) ([]ToolStat, error) {
+	where, args, _ := commandFilter(taskID, q)
 
 	rows, err := d.Query(`
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+`+commandResultJoin+`
 `+where+`
 GROUP BY 1
 ORDER BY total DESC, tool ASC`, args...)
@@ -80,7 +114,7 @@ ORDER BY total DESC, tool ASC`, args...)
 // ListCommands returns tool executions (tool_use + paired tool_result) across all
 // explorations, with optional filtering and pagination. Covers every tool, not
 // just Bash; q matches the tool name or its input.
-func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
+func (d *DB) ListCommands(taskID *int64, q string, page, size int) ([]CommandRecord, int, error) {
 	if size <= 0 {
 		size = 50
 	}
@@ -89,7 +123,7 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 	}
 	offset := page * size
 
-	where, args, argN := commandFilter(expID, q)
+	where, args, argN := commandFilter(taskID, q)
 
 	// count
 	var total int
@@ -101,9 +135,10 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 	// data query: join tool_use with its tool_result
 	dataQ := `
 SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALESCE(u.detail,''),
-       COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
+       COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at, t.id, COALESCE(r.ambiguous, false)
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN tasks t ON t.exploration_id = u.exploration_id
+` + commandResultJoin + `
 ` + where + `
 ORDER BY u.id DESC
 LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
@@ -118,7 +153,7 @@ LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
 	out := []CommandRecord{}
 	for rows.Next() {
 		var c CommandRecord
-		if err := rows.Scan(&c.ID, &c.ExpID, &c.Worker, &c.Tool, &c.Command, &c.Output, &c.IsError, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.ExpID, &c.Worker, &c.Tool, &c.Command, &c.Output, &c.IsError, &c.CreatedAt, &c.TaskID, &c.OutputAmbiguous); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, c)

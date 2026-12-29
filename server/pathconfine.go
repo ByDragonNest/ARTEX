@@ -243,6 +243,18 @@ func loadSkillsConfined(dir string) (*skill.Registry, error) {
 
 	for _, e := range entries {
 		name := e.Name()
+		// Dot entries are never skills: a leftover copy would shadow the real one
+		// with the same name. skill.LoadDir does read them, so stage without them.
+		if strings.HasPrefix(name, ".") {
+			p := filepath.Join(realRoot, name)
+			if e.IsDir() {
+				p = filepath.Join(p, "SKILL.md")
+			}
+			if _, serr := os.Lstat(p); serr == nil && (e.IsDir() || strings.HasSuffix(name, ".md")) {
+				hasUnsafe = true
+			}
+			continue
+		}
 		switch {
 		case e.IsDir():
 			// os.ReadDir reports e.IsDir() == false for symlinks, so <realRoot>/<name>

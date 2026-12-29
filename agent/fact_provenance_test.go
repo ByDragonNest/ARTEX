@@ -226,7 +226,7 @@ func TestProveGoalRefusesTargetResponseFact(t *testing.T) {
 		[]int64{seedFindingAsset(t, d, task, "https://prov.example.test/api/users")})
 
 	tsx := NewToolSet(s, "planner")
-	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-prov-1", nil })
+	tsx.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) { return id == "ex-prov-1", nil })
 	prove := func(goal, ev int64) actool.Result {
 		return callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(ev, 10)+`,"reason":"x"}`)
 	}
@@ -265,7 +265,7 @@ func TestProveGoalRefusesFalsePositiveFinding(t *testing.T) {
 	ok := seedProvenFinding(t, d, task, "ex-triage-1", "https://triage.example.test/admin",
 		[]int64{seedFindingAsset(t, d, task, "https://triage.example.test/admin")}).NodeID
 	tsx := NewToolSet(s, "planner")
-	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-triage-1", nil })
+	tsx.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) { return id == "ex-triage-1", nil })
 	prove := func(ev int64) actool.Result {
 		return callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(ev, 10)+`,"reason":"x"}`)
 	}
@@ -302,7 +302,7 @@ func TestProveGoalAllowsRiskAcceptedFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	tsx := NewToolSet(s, "planner")
-	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-risk-1", nil })
+	tsx.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) { return id == "ex-risk-1", nil })
 	res := callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(rec.NodeID, 10)+`,"reason":"accepted risk real finding"}`)
 	if res.IsError || nodeState(t, s, goal) != "met" || !tsx.GoalMet {
 		t.Fatalf("risk_accepted finding: IsError=%v state=%q GoalMet=%v %q", res.IsError, nodeState(t, s, goal), tsx.GoalMet, res.Flatten())

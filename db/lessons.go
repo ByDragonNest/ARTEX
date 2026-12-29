@@ -181,10 +181,12 @@ func extractLessonsForTaskQ(ctx context.Context, q sqlExecQuerier, taskID int64)
 	}
 	rows, err := q.QueryContext(ctx, `
 		SELECT f.id, f.vulnclass, f.name, f.summary, f.severity, f.status,
-		       COALESCE(r.id,0), COALESCE(r.verdict,'')
+		       COALESCE(r.id,0),
+		       -- A fixed verdict the operator did not confirm teaches nothing.
+		       CASE WHEN r.verdict='fixed' AND r.decision IS DISTINCT FROM 'confirmed' THEN '' ELSE COALESCE(r.verdict,'') END
 		FROM findings f
 		LEFT JOIN LATERAL (
-			SELECT id, verdict FROM finding_retests
+			SELECT id, verdict, decision FROM finding_retests
 			WHERE finding_id=f.id AND status='completed' AND verdict<>''
 			ORDER BY id DESC LIMIT 1
 		) r ON true
@@ -418,13 +420,27 @@ func retireLessonsIfEmptyQ(ctx context.Context, q sqlExecQuerier, ids []int64) e
 	return err
 }
 
+// lessonEvidenceOwner is the task an evidence row e comes from, NULL when its
+// source is gone or is a fixed retest the operator did not confirm.
+const lessonEvidenceOwner = `CASE e.source_kind
+	WHEN 'finding' THEN (SELECT task_id FROM findings WHERE id=e.source_id)
+	WHEN 'retest' THEN (SELECT f.task_id FROM finding_retests r JOIN findings f ON f.id=r.finding_id
+		WHERE r.id=e.source_id AND (r.verdict<>'fixed' OR r.decision='confirmed'))
+END`
+
 // TaskLessons selects lessons visible to one task. A lesson with no company is
-// visible only to a task that also has no company. A task with one or more
-// companies sees only lessons of those companies. Category NULL still matches
-// any category inside that company filter. Scope matches rank first, then
-// positive before negative before caution, then support.
+// visible only to a task that has its own live evidence in it, and shows that
+// evidence only. A task with one or more companies sees only lessons of those
+// companies; all their evidence counts, even once its task is gone, but only
+// that of the tasks it sees (VisibleTaskIDs) is shown. Category
+// NULL still matches any category inside that company filter. Scope matches
+// rank first, then positive before negative before caution, then support.
 func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
 	categoryID, companyIDs, err := taskLessonScope(ctx, d, taskID)
+	if err != nil {
+		return nil, err
+	}
+	visible, err := d.VisibleTaskIDs(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -437,17 +453,21 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 	rows, err := d.QueryContext(ctx, `
 		SELECT l.id, l.kind, l.cue, l.action,
 		       COALESCE(l.category_id,0), COALESCE(l.company_id,0), l.status,
-		       (SELECT COUNT(*) FROM rsi_lesson_evidence e
-		        WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL) AS support,
-		       COALESCE((
-		           SELECT jsonb_agg(e.source_kind || ':' || e.source_id::text ||
+		       CASE WHEN l.company_id IS NULL THEN jsonb_array_length(v.evidence) ELSE v.support END AS shown_support, v.evidence
+		FROM rsi_lessons l
+		CROSS JOIN LATERAL (
+		    SELECT COUNT(*) AS support,
+		           COALESCE(jsonb_agg(e.source_kind || ':' || e.source_id::text ||
 		                  CASE WHEN e.detail <> '' THEN ' (' || e.detail || ')' ELSE '' END
 		                  ORDER BY e.source_kind, e.source_id)
-		           FROM rsi_lesson_evidence e
-		           WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
-		       ), '[]'::jsonb)
-		FROM rsi_lessons l
-		WHERE l.status <> 'retired'
+		               FILTER (WHERE `+lessonEvidenceOwner+` = ANY(CASE WHEN l.company_id IS NULL THEN ARRAY[$5::bigint] ELSE $6::bigint[] END)), '[]'::jsonb) AS evidence
+		    FROM rsi_lesson_evidence e
+		    WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
+		      AND NOT (e.source_kind='retest' AND EXISTS(SELECT 1 FROM finding_retests r
+		               WHERE r.id=e.source_id AND r.verdict='fixed' AND r.decision IS DISTINCT FROM 'confirmed'))
+		) v
+		WHERE l.status <> 'retired' AND v.support > 0
+		  AND (l.company_id IS NOT NULL OR jsonb_array_length(v.evidence) > 0)
 		  AND (
 		        ($3::bool AND l.company_id IS NULL)
 		        OR l.company_id = ANY($1::bigint[])
@@ -456,8 +476,8 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		ORDER BY (l.company_id IS NOT NULL AND l.company_id = ANY($1::bigint[])) DESC,
 		         (l.category_id IS NOT NULL AND l.category_id=$2) DESC,
 		         CASE l.kind WHEN 'positive' THEN 0 WHEN 'negative' THEN 1 ELSE 2 END,
-		         support DESC, l.id DESC
-		LIMIT $4`, companyIDs, categoryID, unscoped, limit)
+		         shown_support DESC, l.id DESC
+		LIMIT $4`, companyIDs, categoryID, unscoped, limit, taskID, visible)
 	if err != nil {
 		return nil, err
 	}

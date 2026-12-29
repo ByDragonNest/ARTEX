@@ -3,7 +3,6 @@
 import * as React from "react";
 
 import {
-  CheckIcon,
   ChevronDown,
   ChevronRight,
   CrosshairIcon,
@@ -14,16 +13,17 @@ import {
   Terminal,
   UserIcon,
   Wrench,
-  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import {
+  canAllow,
   type InterceptDecision,
   initialInterceptCardState,
   interceptCardReducer,
 } from "@/components/_state/intercept-card.reducer";
 import { ApprovalDetail } from "@/components/approval-records";
+import { ApprovalLoadError, ApprovalRequest, InterceptDecisionButtons } from "@/components/approval-request";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,6 +33,7 @@ import { ApiError, api } from "@/lib/api";
 import { reportsBashExit127 } from "@/lib/bash-exit-status";
 import { formatBytes } from "@/lib/format";
 import type { Activity } from "@/lib/types";
+import { visibleText } from "@/lib/visible-text";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
 const workerColors = ["bg-sky-600", "bg-violet-600", "bg-teal-600", "bg-pink-600", "bg-orange-600"];
@@ -96,6 +97,12 @@ function groupSteps(steps: Activity[], chat: boolean): Group[] {
     if (s.kind === "usage" || s.kind === "native_http_response_id") continue;
     if (s.kind === "round") {
       out.push({ type: "round", key: s.seq, label: s.summary || t("New round") }); // planner round boundary
+      continue;
+    }
+    if (s.kind === "turbo_changed") {
+      // The server's summary ends with the new value.
+      const label = s.summary?.endsWith("true") ? t("Turbo mode turned on") : t("Turbo mode turned off");
+      out.push({ type: "round", key: s.seq, label });
       continue;
     }
     if (s.kind === "intercept_request") {
@@ -250,6 +257,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
 
   async function decide(decision: "allowed" | "denied") {
     if (step.inherited || !pendingId || deciding) return;
+    if (decision === "allowed" && !canAllow(state, pendingId)) return;
     dispatch({ type: "request/started", key: "decide" });
     try {
       await api.interceptDecide(pendingId, decision);
@@ -267,6 +275,9 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
 
   const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
 
+  // While a decision is open the whole request is on the card, never a preview.
+  const request = !step.inherited && !decided ? pending : null;
+
   const row = pending
     ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" }
     : null;
@@ -280,11 +291,13 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
             <div className="flex items-center gap-1.5 font-medium">
               <span className="text-amber-700 dark:text-amber-400">{t("Approval request")}</span>
               <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
-                {toolName}
+                {visibleText(pending?.tool_name ?? toolName)}
               </code>
               {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
             </div>
-            {inputStr && <p className="font-mono text-muted-foreground truncate">{inputStr}</p>}
+            {inputStr && !request && (
+              <p className="font-mono text-muted-foreground truncate">{visibleText(inputStr)}</p>
+            )}
           </div>
         </div>
 
@@ -304,29 +317,27 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
             {decided === "allowed" ? t("Allowed") : decided === "timeout" ? t("Timed out") : t("Denied")}
           </span>
         ) : (
-          <div className="flex shrink-0 gap-1.5">
-            <Button
-              size="sm"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => decide("allowed")}
-            >
-              <CheckIcon className="h-3 w-3" />
-              {t("Allow")}
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => decide("denied")}
-            >
-              <XIcon className="h-3 w-3" />
-              {t("Deny")}
-            </Button>
-          </div>
+          <InterceptDecisionButtons
+            allowDisabled={deciding || !canAllow(state, pendingId)}
+            denyDisabled={deciding || !pendingId}
+            onAllow={() => void decide("allowed")}
+            onDeny={() => void decide("denied")}
+          />
         )}
       </div>
+      {request ? (
+        <div className="mt-2 min-w-0">
+          <ApprovalRequest request={request} />
+        </div>
+      ) : null}
+      {statusError && !decided ? (
+        <div className="mt-2">
+          <ApprovalLoadError error={statusError} onRetry={() => dispatch({ type: "retryRequested" })} />
+        </div>
+      ) : null}
+      {pendingId && !pending && !statusError && !step.inherited ? (
+        <p className="mt-2 text-muted-foreground">{t("Loading approval details…")}</p>
+      ) : null}
       {pendingId ? (
         <Collapsible
           open={expanded}
@@ -355,12 +366,12 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
                 onResolved={onResolved}
               />
             ) : statusError ? (
-              <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
-                <span>{statusError}</span>
-                <Button variant="outline" size="sm" onClick={() => dispatch({ type: "retryRequested" })}>
-                  {t("Retry details")}
-                </Button>
-              </div>
+              // While undecided the error is already shown above the panel.
+              decided && (
+                <div className="p-3">
+                  <ApprovalLoadError error={statusError} onRetry={() => dispatch({ type: "retryRequested" })} />
+                </div>
+              )
             ) : (
               <p className="p-3 text-muted-foreground">{t("Loading approval details…")}</p>
             )}
@@ -739,7 +750,7 @@ function ExecView({
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
 }) {
-  const showWorker = new Set(activity.map((a) => a.worker)).size > 1;
+  const showWorker = new Set(activity.filter((a) => a.kind !== "turbo_changed").map((a) => a.worker)).size > 1;
   // default detail fetcher: the task-scoped activity endpoint. The chat page passes
   // its own (conversation-scoped) fetcher instead.
   const getDetail = React.useCallback(

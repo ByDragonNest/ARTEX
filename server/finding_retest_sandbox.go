@@ -38,15 +38,20 @@ func (s *Server) retestSandboxContext(ctx context.Context, r *db.FindingRetest) 
 	var info agent.SandboxRunInfo
 	if f.TaskID != nil {
 		srcTaskID := strconv.FormatInt(*f.TaskID, 10)
-		info, err = taskSandboxRunInfoChecked(s.m.pg, s.m.dir, srcTaskID)
-		if err != nil {
+		if _, err = taskSandboxRunInfoChecked(s.m.pg, s.m.dir, srcTaskID); err != nil {
 			return ctx, cleanup, fmt.Errorf("load retest egress scope: %w", err)
 		}
-		pg, dir := s.m.pg, s.m.dir
-		info.ResolveScope = func() ([]string, []string) {
-			fresh := taskSandboxRunInfo(pg, dir, srcTaskID)
-			return fresh.ScopeDomains, fresh.ScopeCIDRs
+		// Live: scope and block rules are read again before every command.
+		info = s.m.sandboxRunInfo(s.m.pg, s.m.dir, srcTaskID)
+	} else {
+		// Nothing is granted, but revision, boot and route are read again before
+		// every command, the revision first.
+		info.RefreshScope = func(context.Context) (sandbox.EgressSpec, error) {
+			rev, boot := s.m.runnerPolicyStamp()
+			return sandbox.EgressSpec{Revision: rev, Boot: boot, Route: s.m.routeSpec()}, nil
 		}
+		info.Revision, info.Boot = s.m.runnerPolicyStamp()
+		info.Route = s.m.routeSpec()
 	}
 	info.TaskID = "retest-" + strconv.FormatInt(*r.ConversationID, 10)
 	info.TaskDir = filepath.Join(s.m.dir, "tasks", info.TaskID)

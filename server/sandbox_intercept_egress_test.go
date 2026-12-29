@@ -56,8 +56,8 @@ func TestSandboxEgressFromTaskAllowRules(t *testing.T) {
 			t.Fatalf("%s reached ScopeCIDRs=%v", unwanted, info.ScopeCIDRs)
 		}
 	}
-	if !scopeHas(info.ScopeDomains, allowedDom) {
-		t.Fatalf("allow rule %s missing from ScopeDomains=%v", allowedDom, info.ScopeDomains)
+	if !scopeHas(info.ExactDomains, allowedDom) || scopeHas(info.ScopeDomains, allowedDom) {
+		t.Fatalf("allow rule %s must be exact: exact=%v suffix=%v", allowedDom, info.ExactDomains, info.ScopeDomains)
 	}
 
 	// The egress policy reads the bare address as a host prefix: the private

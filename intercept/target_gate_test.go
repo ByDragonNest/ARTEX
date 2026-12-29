@@ -808,6 +808,12 @@ func TestStoredExemptionVoidOnPrivateOrLoopback(t *testing.T) {
 			g.store.exempt = seeded
 			g.res.set(e.Host, ips...)
 			url := fmt.Sprintf("http://%s:%d/", e.Host, e.Port)
+			// What the panel never reaches is refused outright, with no request.
+			// Loopback is allowed to the tests, so it is not among these here.
+			if slices.ContainsFunc(ips, func(s string) bool { return PanelBanned(netip.MustParseAddr(s)) }) {
+				g.blocked(name+" "+e.Host, TargetRuleBlocked, g.fetch(url))
+				continue
+			}
 			req := g.requests(name+" "+e.Host, g.fetch(url))
 			if !req.ExemptVoid || req.Reason != "no_pin" {
 				t.Errorf("%s %s: request = %+v, want a void exemption", name, e.Host, req)
@@ -820,7 +826,6 @@ func TestStoredExemptionVoidOnPrivateOrLoopback(t *testing.T) {
 	for name, ips := range map[string][]string{
 		"public":            {"151.101.0.223"},
 		"public, dual":      {"151.101.0.223", "2a04:4e42::223"},
-		"shared space":      {"100.64.0.1"},
 		"documentation net": {"203.0.113.7"},
 	} {
 		g := newGate(t)
@@ -856,6 +861,10 @@ func TestStoredExemptionOnIPLiteral(t *testing.T) {
 		host := ip
 		if strings.Contains(ip, ":") {
 			host = "[" + ip + "]"
+		}
+		if PanelBanned(netip.MustParseAddr(ip)) {
+			g.blocked(ip, TargetRuleBlocked, g.fetch("http://"+host+":8080/"))
+			continue
 		}
 		req := g.requests(ip, g.fetch("http://"+host+":8080/"))
 		if !req.ExemptVoid {

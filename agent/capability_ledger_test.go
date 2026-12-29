@@ -79,6 +79,12 @@ func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t
 		t.Fatalf("expected verified=true with proving_ids, got: %s", verRes.Flatten())
 	}
 
+	// Shown as verified, it still closes no goal: its only proof is target text.
+	proveBody, _ = json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": ver.ID, "reason": "capability"})
+	if res := callGuardTool(t, tsx.proveGoal(), string(proveBody)); !res.IsError || nodeState(t, ts, goalID) != "open" {
+		t.Fatalf("capability on target text must not satisfy a goal, got: %s", res.Flatten())
+	}
+
 	// Record a required capability so graph_overview shows both held and required.
 	reqRes := callGuardTool(t, tsx.recordCapability(), `{
 		"status":"required",

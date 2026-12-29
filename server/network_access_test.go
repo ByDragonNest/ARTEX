@@ -128,7 +128,9 @@ func TestNetworkScopeReadFailureNeverExecutesWithStaleGrant(t *testing.T) {
 	runner := &stubSandboxClient{}
 	agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: runner})
 	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
-	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "7", ScopeDomains: []string{"stale.invalid"}, RefreshScope: func(context.Context) ([]string, []string, error) { return nil, nil, errors.New("store unavailable") }})
+	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "7", ScopeDomains: []string{"stale.invalid"}, RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+		return sandbox.EgressSpec{}, errors.New("store unavailable")
+	}})
 	if _, err := agent.ExecInSandbox(ctx, []string{"true"}, "", 1000, nil); err == nil || !strings.Contains(err.Error(), "NETWORK_POLICY_UNAVAILABLE") {
 		t.Fatalf("missing failure: %v", err)
 	}

@@ -45,7 +45,8 @@ const (
 	// argvPossible: no command matched, but a part of the line that may run
 	// the program is only known when it runs: a program word, a shell -c or
 	// eval payload, or a script read from a stream, built at run time; a
-	// payload nested past argvMaxNestedPayloads; or a walk past its bounds.
+	// payload nested past argvMaxNestedPayloads; a walk past its bounds; or a
+	// command, or a command line inside it, that does not parse.
 	argvPossible
 	argvMatched
 )
@@ -54,6 +55,7 @@ const (
 type argvWalk struct {
 	rule     []string
 	possible bool
+	unparsed bool // possible because a nested command line does not parse
 	steps    int
 	// stdin is what the call being matched reads on standard input when a
 	// shell would run it as a script: nil when that is nothing the line shows
@@ -89,7 +91,9 @@ func (w *argvWalk) step() bool {
 
 // parseBashCommand extracts the "command" field from a Bash tool input and
 // parses it once with the Bash parser. Callers reuse the resulting *syntax.File
-// across both decoded text rules and compound argv rules.
+// across both decoded text rules and compound argv rules. A command that is
+// there but does not parse is returned with a nil file and false; input that
+// is not valid JSON, or an empty command, returns no command.
 func parseBashCommand(input []byte) (*syntax.File, string, bool) {
 	var in struct {
 		Command string `json:"command"`
@@ -99,7 +103,7 @@ func parseBashCommand(input []byte) (*syntax.File, string, bool) {
 	}
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(in.Command), "")
 	if err != nil {
-		return nil, "", false
+		return nil, in.Command, false
 	}
 	return f, in.Command, true
 }
@@ -116,18 +120,21 @@ func parseBashCommand(input []byte) (*syntax.File, string, bool) {
 // is not read, and neither is code a program other than a shell runs, such as
 // awk 'BEGIN{system("...")}', python3 -c 'os.system("...")', perl -e or
 // node -e.
-func argvCompoundMatchFile(tokens []string, f *syntax.File) argvMatch {
+//
+// unparsed reports that the match is only possible and that a nested command
+// line does not parse.
+func argvCompoundMatchFile(tokens []string, f *syntax.File) (match argvMatch, unparsed bool) {
 	if f == nil || len(tokens) == 0 {
-		return argvNoMatch
+		return argvNoMatch, false
 	}
 	w := &argvWalk{rule: tokens}
 	if bashFileMatchesArgv(w, f, 0) {
-		return argvMatched
+		return argvMatched, false
 	}
 	if w.possible {
-		return argvPossible
+		return argvPossible, w.unparsed
 	}
-	return argvNoMatch
+	return argvNoMatch, false
 }
 
 // bashDecodedInputFromAST returns the input of a Bash call with its command
@@ -205,6 +212,8 @@ func bashDecodedInputFromAST(input []byte, f *syntax.File) (string, bool) {
 func bashCommandMatchesArgv(w *argvWalk, command string, depth int) bool {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
+		// The shell still runs the lines before the one it cannot read.
+		w.possible, w.unparsed = true, true
 		return false
 	}
 	return bashFileMatchesArgv(w, f, depth)
@@ -1136,19 +1145,6 @@ func evalPayload(args []callWord) (payload string, opaque bool) {
 	return strings.Join(parts, " "), opaque
 }
 
-// codeMatches matches a word a builtin runs later as shell code (a trap
-// action, an alias value). A word built at run time, or text the parser
-// refuses, counts as a possible match.
-func codeMatches(w *argvWalk, code callWord, depth int) bool {
-	if code.Literal {
-		if _, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(code.Value), ""); err != nil {
-			w.possible = true
-			return false
-		}
-	}
-	return nestedWordMatches(w, code, depth)
-}
-
 // trapMatchesArgv matches the action of trap ACTION SIGNAL..., which the shell
 // runs as a command line when the signal (or EXIT) arrives. trap -l and trap
 // -p only list; an action that is - or empty runs nothing, and a single operand is a
@@ -1167,7 +1163,7 @@ func trapMatchesArgv(w *argvWalk, args []callWord, depth int) bool {
 	if len(args)-i < 2 || args[i].Literal && args[i].Value == "-" {
 		return false
 	}
-	return codeMatches(w, args[i], depth)
+	return nestedWordMatches(w, args[i], depth)
 }
 
 // aliasMatchesArgv matches each alias NAME=VALUE definition as the command
@@ -1181,7 +1177,7 @@ func aliasMatchesArgv(w *argvWalk, args []callWord, depth int) bool {
 			w.possible = true
 			continue
 		}
-		if _, value, ok := strings.Cut(a.Value, "="); ok && codeMatches(w, callWord{Value: value + " $__opaque", Literal: true}, depth) {
+		if _, value, ok := strings.Cut(a.Value, "="); ok && nestedWordMatches(w, callWord{Value: value + " $__opaque", Literal: true}, depth) {
 			return true
 		}
 	}

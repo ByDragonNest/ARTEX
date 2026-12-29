@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 
 	"github.com/Autumn-27/artex/agent"
@@ -136,20 +137,50 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 	if f == nil {
 		return fmt.Errorf("%w: finding_id=%d. Evidence tools use the standalone finding record ID; read it from the finding_id field of list_task_findings / get_task_node_detail; do not pass id / finding_node_id", db.ErrFindingNotFound, id)
 	}
-	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-		task := s.m.ResolveTask(strconv.FormatInt(ri.TaskID, 10))
+	v, err := s.m.caller(ctx)
+	if err != nil {
+		return err
+	}
+	if !v.bound() {
+		// A chat without a task reads only what the operator opened to it, and
+		// binds nothing.
+		if v.wide && !write {
+			return nil
+		}
+		return errors.New("this chat has no task context, so it cannot " + map[bool]string{true: "bind", false: "read"}[write] + " finding traffic")
+	}
+	if v.retest != nil && v.retest.FindingID == id {
+		return nil
+	}
+	denied := errors.New("the current task cannot read this finding")
+	if f.TaskID != nil && !slices.Contains(v.visible, *f.TaskID) {
+		return denied
+	}
+	// Reading follows the rule of list_task_findings; invalid bindings keep
+	// their content withheld. Writing needs the finding's own task.
+	if !write && f.TaskID != nil {
+		return nil
+	}
+	readOnly := false
+	for _, taskID := range v.tasks {
+		task := s.m.ResolveTask(strconv.FormatInt(taskID, 10))
 		if task == nil {
 			return errors.New("task not found")
 		}
 		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
 		if !allowed {
-			return errors.New("the current task cannot read this finding")
+			continue
 		}
 		if write && inherited {
-			return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
+			readOnly = true // another task of a merged chat may own it
+			continue
 		}
+		return nil
 	}
-	return nil
+	if readOnly {
+		return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
+	}
+	return denied
 }
 
 // findingCallerTaskIDs returns the task ids the current tool call may act for:
@@ -213,10 +244,16 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			if len(args.Refs) == 0 {
 				return actool.Errorf("binding requires at least one verified traffic_refs entry; no need to call this tool when there is no traffic"), nil
 			}
+			if err := s.m.checkTrafficRefs(ctx, args.Refs); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			list, err := s.evidenceStore().Bind(ctx, id, args.Refs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return jsonResult(trafficSummary(list))
+			if err := s.evidenceStore().MarkInvalid(ctx, list); err != nil {
+				return actool.Errorf("traffic bound, but the list cannot be shown: " + err.Error()), nil
+			}
+			return jsonResult(agentTrafficView(list))
 		})
 }

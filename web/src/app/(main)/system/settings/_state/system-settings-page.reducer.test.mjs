@@ -57,3 +57,26 @@ test("a dirty retention draft survives unrelated settings saves and syncs after 
   const reload = reduce([{ type: "settingsLoaded", settings: { ...settings, traffic_retention_days: 9 } }], saved);
   assert.equal(reload.trafficRetention, "9");
 });
+
+test("an unsaved proxy or exception survives unrelated saves and syncs after its own save", () => {
+  const typed = reduce([
+    { type: "settingsLoaded", settings },
+    { type: "globalProxyChanged", value: "socks5://new:1080" },
+    { type: "proxyExceptionsChanged", value: "10.0.0.0/8" },
+  ]);
+  const other = reduce([{ type: "settingsLoaded", settings: { ...settings, workers: 2 } }], typed);
+  assert.equal(other.globalProxy, "socks5://new:1080");
+  assert.equal(other.proxyExceptions, "10.0.0.0/8");
+  const saved = reduce([{ type: "globalProxySaved", value: "socks5://***@new:1080" }], other);
+  const reload = reduce(
+    [
+      {
+        type: "settingsLoaded",
+        settings: { ...settings, global_proxy: "http://other:1", global_proxy_exceptions: "" },
+      },
+    ],
+    saved,
+  );
+  assert.equal(reload.globalProxy, "http://other:1");
+  assert.equal(reload.proxyExceptions, "10.0.0.0/8");
+});

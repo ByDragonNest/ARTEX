@@ -10,6 +10,8 @@
 //   - A published migration is never edited: Open refuses to start when an
 //     applied migration's checksum no longer matches its file. Fix forward
 //     with a new migration instead.
+//   - schema_fork.sql holds what this fork adds, executed on every startup after
+//     the migrations; its header says why it is not numbered.
 package db
 
 import (
@@ -20,7 +22,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,9 @@ import (
 
 //go:embed schema.sql
 var schemaSQL string
+
+//go:embed schema_fork.sql
+var forkSchemaSQL string
 
 const schemaMigrationLockKey int64 = 7337741001
 
@@ -110,28 +114,7 @@ func DSN() (dsn, source string, err error) {
 	return config.PostgresDSN()
 }
 
-// SuffixTestDatabase rewrites the ARTEX_PG_DSN environment variable so its
-// database name carries the given suffix (artex -> artex_agent). Called from
-// package TestMain functions so every go test package runs against its own
-// database: parallel package processes then cannot contend on the same tables
-// (the under-load deadlock family, #80). No-op when ARTEX_PG_DSN is unset —
-// config-file and production paths are untouched. Open creates the suffixed
-// database automatically (ensureDatabase) and builds its schema only on the
-// first Open of the process.
-func SuffixTestDatabase(suffix string) {
-	v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
-	if v == "" {
-		return
-	}
-	u, err := url.Parse(v)
-	if err != nil || u.Path == "" || u.Path == "/" {
-		return
-	}
-	u.Path = "/" + strings.TrimPrefix(u.Path, "/") + "_" + suffix
-	suffixedTestDSN = u.String()
-	_ = os.Setenv("ARTEX_PG_DSN", suffixedTestDSN)
-}
-
+// Set by SuffixTestDatabase (testpg.go); both stay zero outside tests.
 var (
 	suffixedTestDSN string
 	testSchemaReady atomic.Bool
@@ -229,6 +212,9 @@ func openWithMigrations(dsn string, migrations fs.FS) (*DB, error) {
 		// whose own lock request would wait on conn forever.
 		if err := applyMigrations(context.Background(), conn, migrations); err != nil {
 			return fmt.Errorf("apply migrations: %w", err)
+		}
+		if _, err := conn.ExecContext(context.Background(), forkSchemaSQL); err != nil {
+			return fmt.Errorf("apply fork schema: %w", err)
 		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
@@ -371,6 +357,15 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedFindingStatusApprovalRule(); err != nil {
 		return fmt.Errorf("seed finding status approval rule: %w", err)
+	}
+	if err := d.seedExternalScanApprovalRule(); err != nil {
+		return fmt.Errorf("seed external scan approval rule: %w", err)
+	}
+	if err := d.seedAssetDeletionApprovalRule(); err != nil {
+		return fmt.Errorf("seed asset deletion approval rule: %w", err)
+	}
+	if err := d.seedWireToolsEnabled(); err != nil {
+		return fmt.Errorf("add wire tools to the intercept scope: %w", err)
 	}
 	if err := d.seedDefaultInterceptRulesV2(); err != nil {
 		return fmt.Errorf("seed intercept rules v2: %w", err)

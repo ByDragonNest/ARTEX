@@ -46,10 +46,13 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { useBroadScopeConfirm } from "@/components/broad-scope-confirm";
+import { PreflightCard } from "@/components/preflight-card";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls, type TaskTemplateDrafts } from "@/components/task-template-controls";
+import { TurboNetworkNote, warnTurboOpened } from "@/components/turbo-network-note";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -123,10 +126,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useQueryState } from "@/hooks/use-query-state";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { companyScopeValueText } from "@/lib/company-scope-review";
 import { COVERAGE_PROFILES } from "@/lib/coverage-frontier";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { setVisibleInterval } from "@/lib/polling";
+import { parseLimit } from "@/lib/reducers/limit-input";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   Company,
@@ -151,7 +156,11 @@ import {
   concurrencySettingsDialogReducer,
   initialConcurrencySettingsDialogState,
 } from "./_state/concurrency-settings-dialog.reducer";
-import { createTaskSheetReducer, initialCreateTaskSheetState } from "./_state/create-task-sheet.reducer";
+import {
+  createTaskSheetReducer,
+  incompleteCredential,
+  initialCreateTaskSheetState,
+} from "./_state/create-task-sheet.reducer";
 import { initialTaskArchivesPanelState, taskArchivesPanelReducer } from "./_state/task-archives-panel.reducer";
 import { bulkControlling, initTasksPageState, moveTaskCategory, tasksPageReducer } from "./_state/tasks-page.reducer";
 
@@ -197,6 +206,8 @@ function deleteDetails(result: DeleteCounts): string[] {
   if (result.assets_deleted > 0) details.push(t("Deleted {count} assets", { count: result.assets_deleted }));
   if (result.assets_detached > 0) details.push(t("Detached {count} shared assets", { count: result.assets_detached }));
   if (result.traffic_deleted > 0) details.push(t("Deleted {count} traffic records", { count: result.traffic_deleted }));
+  if (result.traffic_unassigned)
+    details.push(t("Kept {count} traffic records that belong to no task", { count: result.traffic_unassigned }));
   if (result.files_deleted) details.push(t("Deleted task files"));
   if (result.findings_deleted > 0) details.push(t("Deleted {count} findings", { count: result.findings_deleted }));
   if (result.llm_records_deleted > 0)
@@ -520,6 +531,7 @@ export default function TasksPage() {
     async (id: string, action: "pause" | "resume") => {
       try {
         const result = await api.controlTask(id, action);
+        if (action === "resume") warnTurboOpened(id);
         toast.success(
           action === "pause"
             ? t("Task #{id} paused", { id })
@@ -615,6 +627,7 @@ export default function TasksPage() {
           total.assets_deleted += r.assets_deleted;
           total.assets_detached += r.assets_detached;
           total.traffic_deleted += r.traffic_deleted;
+          total.traffic_unassigned = (total.traffic_unassigned ?? 0) + (r.traffic_unassigned ?? 0);
           total.files_deleted = total.files_deleted || r.files_deleted;
           total.findings_deleted += r.findings_deleted;
           total.llm_records_deleted += r.llm_records_deleted;
@@ -709,6 +722,7 @@ export default function TasksPage() {
         const result = await api.controlTasksBatch(ids, action);
         const succeeded = result.items.filter((item) => item.ok);
         const failed = result.items.filter((item) => !item.ok);
+        if (action === "resume") for (const item of succeeded) warnTurboOpened(String(item.id));
         if (succeeded.length > 0) {
           toast.success(
             action === "pause"
@@ -1083,7 +1097,7 @@ function SortableTaskHead({
 
 function ConcurrencySettingsDialog() {
   const [state, dispatch] = React.useReducer(concurrencySettingsDialogReducer, initialConcurrencySettingsDialogState);
-  const { open } = state;
+  const { open, loaded } = state;
   const { enabled, limit } = state.form;
   const { pending: loading } = state.requests.load;
   const { pending: saving } = state.requests.save;
@@ -1099,8 +1113,9 @@ function ConcurrencySettingsDialog() {
           form: { enabled: !!settings.task_concurrency_enabled, limit: String(settings.task_concurrency_limit ?? 5) },
         });
       })
-      .catch(() => {
-        // Keep the dialog usable with defaults; reopening retries the request.
+      .catch((error) => {
+        // Save stays disabled: the form holds defaults, not the saved values.
+        toast.error(t("Load failed: {error}", { error: (error as Error).message }));
       })
       .finally(() => dispatch({ type: "request/finished", key: "load" }));
   }, [open]);
@@ -1171,7 +1186,7 @@ function ConcurrencySettingsDialog() {
           <DialogClose asChild>
             <Button variant="outline">{t("Cancel")}</Button>
           </DialogClose>
-          <Button onClick={save} disabled={loading || saving}>
+          <Button onClick={save} disabled={!loaded || loading || saving}>
             {saving && <Loader2Icon className="animate-spin" />} {t("Save")}
           </Button>
         </DialogFooter>
@@ -1237,7 +1252,12 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <StatusBadge domain="task" value={task.stopping ? "stopping" : task.status} dot />
+        {task.stop_error && (
+          <p role="alert" className="max-w-40 truncate text-xs text-red-500" title={task.stop_error}>
+            {t("Processes may still be running: {error}", { error: task.stop_error })}
+          </p>
+        )}
       </TableCell>
       <TableCell className="text-center text-muted-foreground text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -1476,8 +1496,11 @@ function TaskControlButton({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
 }) {
   const [pending, setPending] = React.useState(false);
-  const action = taskControlAction(task.status);
-  const label = action === "resume" ? t("Resume task") : t("Pause task");
+  // Resume is refused while the task is stopping: offer the retry instead. A
+  // finished task takes no pause; its stop is retried in the background.
+  const base = taskControlAction(task.status);
+  const action = task.stopping && base ? "pause" : base;
+  const label = task.stopping && base ? t("Retry stop") : action === "resume" ? t("Resume task") : t("Pause task");
   return (
     <Button
       size="icon"
@@ -1712,6 +1735,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const loading = !loaded;
   const { selected } = panelState;
   const pendingRestoreIDs = React.useRef(new Set<number>());
+  const [warnings, setWarnings] = React.useState("");
 
   const load = React.useCallback(async () => {
     try {
@@ -1722,6 +1746,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         state: stateFilter === "all" ? undefined : stateFilter,
       });
       dispatch({ type: "list/loaded", items: result.items, total: result.total });
+      setWarnings((result.warnings ?? []).join("\n"));
       const pending = [...pendingRestoreIDs.current];
       if (pending.length > 0) {
         const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
@@ -1890,6 +1915,12 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             </>
           )}
         </div>
+        {warnings && (
+          <div role="alert" className="mx-4 rounded-md border border-destructive p-3 text-sm lg:mx-6">
+            <p className="font-medium text-destructive">{t("Some archive files are damaged")}</p>
+            <p className="whitespace-pre-line text-muted-foreground [overflow-wrap:anywhere]">{warnings}</p>
+          </div>
+        )}
         {loading ? (
           <div className="flex justify-center py-20">
             <Spinner />
@@ -2147,7 +2178,9 @@ function DeleteOptionFields({
           <FieldContent>
             <FieldLabel htmlFor={`delete-assets-${idPrefix}`}>{t("Related assets")}</FieldLabel>
             <FieldDescription>
-              {t("Delete assets that belong only to this task; shared assets are only detached from the current task.")}
+              {t(
+                "Delete assets that belong only to this task and to no company; company and shared assets are only detached from the current task.",
+              )}
             </FieldDescription>
           </FieldContent>
         </Field>
@@ -2161,7 +2194,7 @@ function DeleteOptionFields({
             <FieldLabel htmlFor={`delete-traffic-${idPrefix}`}>{t("Related traffic")}</FieldLabel>
             <FieldDescription>
               {t(
-                "Deleted by the related assets' exact hostnames; traffic of shared hosts still referenced by other tasks is kept.",
+                "Deletes what this task and its retests recorded on the related assets' exact hostnames. Kept: every host that another task also uses, traffic of other tasks and traffic with no task.",
               )}
             </FieldDescription>
           </FieldContent>
@@ -2504,7 +2537,7 @@ function SourceTaskPicker({
                     </p>
                     {task?.goal && <p className="truncate text-muted-foreground text-xs">{task.goal}</p>}
                   </div>
-                  {task && <StatusBadge domain="task" value={task.status} />}
+                  {task && <StatusBadge domain="task" value={task.stopping ? "stopping" : task.status} />}
                 </div>
               </ComboboxItem>
             );
@@ -2653,8 +2686,7 @@ function companyScopeSummary(company: Company): string {
   const rows = company.scope ?? [];
   if (rows.length === 0) return t("No asset scope configured");
   const preview = rows.slice(0, 3).map((row) => {
-    const value = row.raw || row.value || row.domain || row.net || "";
-    return `${COMPANY_SCOPE_LABELS[row.kind] ?? row.kind}: ${value}`;
+    return `${COMPANY_SCOPE_LABELS[row.kind] ?? row.kind}: ${companyScopeValueText(row)}`;
   });
   const more = rows.length > preview.length ? ` · ${t("{count} more", { count: rows.length - preview.length })}` : "";
   return `${preview.join(" · ")}${more}`;
@@ -2804,7 +2836,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
         </ItemDescription>
       </ItemContent>
       <ItemActions>
-        <StatusBadge domain="task" value={task.status} />
+        <StatusBadge domain="task" value={task.stopping ? "stopping" : task.status} />
       </ItemActions>
     </Item>
   );
@@ -3250,6 +3282,8 @@ function CreateTaskSheet({
     }
   }
 
+  const { run: runConfirmed, dialog: confirmDialog } = useBroadScopeConfirm();
+
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
       toast.error(t("Please fill in the description and goal"));
@@ -3259,39 +3293,56 @@ function CreateTaskSheet({
       toast.error(t("Link up to {count} source tasks", { count: MAX_SOURCE_TASKS }));
       return;
     }
+    const timeoutLimit = parseLimit(timeoutMin);
+    if (timeoutLimit === null) {
+      toast.error(t("Enter a whole number, 0 or more"));
+      return;
+    }
+    const incomplete = incompleteCredential(credentials);
+    if (incomplete) {
+      toast.error(
+        incomplete.field === "domain"
+          ? t("Test account {row}: the domain is missing", { row: incomplete.row })
+          : t("Test account {row}: the username is missing", { row: incomplete.row }),
+      );
+      return;
+    }
     dispatch({ type: "request/started", key: "create" });
     try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
+      const timeoutSec = (timeoutLimit ?? 0) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // minimum 10min, matching the backend's normalization
-      await api.createTask({
-        name: name.trim(),
-        categoryId: categoryID,
-        description: description.trim(),
-        goal: goal.trim(),
-        llmProfileIds: llmProfileIDs.map(Number),
-        llmRotate,
-        sourceTaskIds: sourceTaskIDs,
-        companyIds: companyIDs,
-        timeoutSeconds: timeoutSec,
-        seedFirstIntent,
-        planHeartbeatSeconds: heartbeatSec,
-        coverageEnabled,
-        taskMode: taskMode === "coverage" ? "coverage" : undefined,
-        coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
-        targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
-        turbo, // always sent explicitly because the server defaults omitted turbo to true
-        interceptRules: interceptRules
-          .map((r) => ({ ...r, pattern: r.pattern.trim() }))
-          .filter((r) => r.pattern !== ""),
-        credentials: credentials
-          .map((c) => ({
-            domain: c.domain.trim(),
-            username: c.username.trim(),
-            password: c.password,
-            note: c.note?.trim() ?? "",
-          }))
-          .filter((c) => c.domain !== "" && c.username !== ""),
-      });
+      const createWith = (confirm?: string) =>
+        api.createTask({
+          name: name.trim(),
+          categoryId: categoryID,
+          description: description.trim(),
+          goal: goal.trim(),
+          llmProfileIds: llmProfileIDs.map(Number),
+          llmRotate,
+          sourceTaskIds: sourceTaskIDs,
+          companyIds: companyIDs,
+          timeoutSeconds: timeoutSec,
+          seedFirstIntent,
+          planHeartbeatSeconds: heartbeatSec,
+          coverageEnabled,
+          taskMode: taskMode === "coverage" ? "coverage" : undefined,
+          coverageProfile: taskMode === "coverage" ? coverageProfile : undefined,
+          targetGate: targetGateMode === "auto" ? undefined : targetGateMode === "on",
+          turbo, // always sent, so what the switch shows is what is stored
+          interceptRules: interceptRules
+            .map((r) => ({ ...r, pattern: r.pattern.trim(), confirm }))
+            .filter((r) => r.pattern !== ""),
+          credentials: credentials
+            .map((c) => ({
+              domain: c.domain.trim(),
+              username: c.username.trim(),
+              password: c.password,
+              note: c.note?.trim() ?? "",
+            }))
+            .filter((c) => c.domain !== "" && c.username !== ""),
+        });
+      // A broad allow rule asks for confirmation before the task is created.
+      if (!(await runConfirmed(createWith))) return;
       toast.success(t("Task created"));
       dispatch({ type: "taskCreated" });
       draftIdRef.current = "";
@@ -3568,7 +3619,7 @@ function CreateTaskSheet({
                     type="number"
                     min={0}
                     className="w-40"
-                    placeholder={t("Empty = no limit")}
+                    placeholder={t("Empty or 0 = no limit")}
                     value={timeoutMin}
                     onChange={(e) => dispatch({ type: "formFieldChanged", patch: { timeoutMin: e.target.value } })}
                   />
@@ -3713,9 +3764,18 @@ function CreateTaskSheet({
                     />
                     <Label htmlFor="task-turbo">{t("Turbo mode (accept approvals automatically)")}</Label>
                   </div>
+                  {turbo && (
+                    <TurboNetworkNote
+                      gate={
+                        targetGateMode === "on" ||
+                        (targetGateMode === "auto" &&
+                          (companyIDs.length > 0 || interceptRules.some((r) => r.pattern.trim() !== "")))
+                      }
+                    />
+                  )}
                   <p id="task-turbo-note" className="text-muted-foreground text-xs">
                     {t(
-                      "Off by default. While on, approval requests of this task are accepted automatically and recorded as Turbo decisions instead of waiting for an operator. Block rules, the target gate, sandbox egress and other network controls still apply. Approvals of persistent changes (custom tools, MCP servers, skills) and of commands a deny rule may match still wait for an operator. Editable mid-run from the task overview.",
+                      "Off by default. While on, command and tool approvals of this task are accepted automatically and recorded as Turbo decisions instead of waiting for an operator. Turbo never approves a new target or scope entry; block rules, the target gate, sandbox egress and other network controls still apply. Approvals of persistent changes (custom tools, MCP servers, skills) and of commands a deny rule may match still wait for an operator. Editable mid-run from the task overview.",
                     )}
                   </p>
                 </div>
@@ -3724,6 +3784,9 @@ function CreateTaskSheet({
           </div>
         </div>
 
+        <div className="max-h-56 shrink-0 overflow-y-auto border-t px-6 py-3">
+          {open && <PreflightCard form={form} />}
+        </div>
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <SheetClose asChild>
             <Button variant="outline">{t("Cancel")}</Button>
@@ -3733,6 +3796,7 @@ function CreateTaskSheet({
             {creating ? t("Creating") : t("Create")}
           </Button>
         </SheetFooter>
+        {confirmDialog}
       </SheetContent>
     </Sheet>
   );

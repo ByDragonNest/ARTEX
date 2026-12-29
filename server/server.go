@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -29,7 +30,9 @@ import (
 	"github.com/Autumn-27/artex/archivestore"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/ghidra"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/llmpolicy"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
@@ -68,6 +71,7 @@ type Server struct {
 	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
 	isolation     IsolationStatus
 	sandboxMode   string
+	revocations   revoker
 	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
@@ -75,6 +79,7 @@ type Server struct {
 	// browser is the shared Chromium the operator can watch and take over
 	// (sharedbrowser.go); nil when turned off (-shared-browser=false).
 	browser                  *sharedBrowser
+	netcheck                 netcheckState // the exit IP measurement (egress_ip.go)
 	sharedBrowserOn          bool
 	sharedBrowserHeaded      bool
 	sharedBrowserLockTimeout time.Duration
@@ -150,12 +155,24 @@ type Server struct {
 	// counts in-flight runs per agent (replaces a boolean drain flag); a run's
 	// completion decrements it and re-pumps to fill the freed slot. triggerCfg caches
 	// the agent's last-read policy so the pump never queries the DB while holding queueMu.
-	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy); a
-	// restart drops pending fires — the scheduler re-fires from watermarks next tick.
+	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy): a
+	// restart drops pending fires, except those held by a paused task (trigger_hold.go).
 	queueMu       sync.Mutex
 	triggerQ      map[string][]triggeredRun
 	triggerActive map[string]int
 	triggerCfg    map[string]triggerBehavior
+	// triggerConvs maps the conversation of each running fire to its agent, so
+	// a queue stopped on an approval can be shown. Guarded by queueMu.
+	triggerConvs map[int64]string
+	// triggerRuns are the fires in flight, so that a pause or a deletion of
+	// their task can stop them. Guarded by queueMu.
+	triggerRuns map[*triggerRun]struct{}
+	// The fires set aside while their task is paused, and their saved copy
+	// (trigger_hold.go).
+	triggerHeld []triggeredRun // guarded by queueMu
+	heldMu      sync.Mutex     // guards the two below; taken before queueMu
+	heldLoaded  bool
+	heldSaved   string
 
 	// profChatAgents caches a per-profile ChatAgent (chat page), keyed by profile id.
 	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
@@ -192,6 +209,7 @@ type Server struct {
 	archiveWG       sync.WaitGroup
 	archiveStore    *archivestore.Store
 	archiveStoreErr error
+	archiveRecovery archiveRecovery
 	side            *sideQuestionState
 }
 
@@ -205,6 +223,8 @@ type provEntry struct {
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
 type triggeredRun struct {
+	// visible are the tasks the fire's task sees, read when it was queued.
+	visible   []int64
 	agentKey  string
 	title     string
 	message   string // event body (trigger phrase + tool/args/results etc.); no task description/goal header
@@ -219,6 +239,13 @@ type triggeredRun struct {
 	// targetGate: the source task had the target gate on when the event fired; a
 	// merged run is gated if any of its fires is. Never carries pins.
 	targetGate bool
+	// turbo: the source task had Turbo on when the event fired; a merged run has
+	// it only if all of its fires do.
+	turbo bool
+	// parts are the fires a merged run was made of.
+	parts []triggeredRun
+	// run is set once the pump starts it; nil when nothing can stop it.
+	run *triggerRun
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...Option) *Server {
@@ -242,13 +269,18 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
+	s.wireEgress()
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
-			Mode:          s.sandboxMode,
-			Runner:        s.sandboxClient,
-			OnUnavailable: s.pauseTaskForSandboxFailure,
-			CaptureCACert: m.ProxyCACert,
-			CaptureToken:  m.ProxyCaptureToken,
+			Mode:            s.sandboxMode,
+			Runner:          s.sandboxClient,
+			OnUnavailable:   s.pauseTaskForSandboxFailure,
+			OnStalePolicy:   m.observeStalePolicy,
+			OnSend:          m.markSent,
+			RunnerReached:   m.runnerReached,
+			OnPolicyApplied: s.policyApplied,
+			CaptureCACert:   m.ProxyCACert,
+			CaptureToken:    m.ProxyCaptureToken,
 		})
 	}
 	s.initSetupToken()
@@ -326,11 +358,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				Headed:              s.sharedBrowserHeaded,
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
 			})
+			m.OnEgressRouteChange(func() { s.browser.StopWithin(browserStopWait) })
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
-		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
-		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
+		wireTools(m.pg, domainReg) // built-in tools table: filter per agent + override description/schema + inject defaults
+		seedPrompts(m.pg)          // seed built-in agent default prompt bodies into agent_prompts (only when empty)
+		recoverSkillBackups(s.skillDir)
 		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
 		if err := s.seedDNSLog(); err != nil {
 			log.Printf("[tools] seed DNSLog failed: %v", err)
@@ -340,9 +374,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
-		go s.runTrafficRetention(s.ctx)
-		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
-		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
+		// Off the start-up path, and before retention can drop exchanges. A
+		// failure only leaves bindings to be checked against the live capture.
+		go func() {
+			if err := s.evidenceStore().SaveProofOwners(s.ctx); err != nil {
+				log.Printf("[evidence] save proof owners: %v", err)
+			}
+			s.runTrafficRetention(s.ctx)
+		}()
+		s.seedPythonInterpreter() // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
 		// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
 		go newNotifier(s).Run(s.ctx)
@@ -379,14 +419,21 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// restoring runtimes resumes workers that run shells, and MCP discovery starts
 	// stdio servers.
 	if s.scrubSecrets {
+		ghidra.KeepAPIKey() // the Ghidra tools need it at every call
 		ScrubSecretEnv()
 	}
 	// Fill the tool cache for any enabled MCP that has none yet (notably the
 	// seeded browser MCP on first run). Async so it never blocks startup.
 	go s.discoverEmptyMCPsOnStartup()
 	m.SetTerminalHook(s.releaseFinishedTaskSandbox)
+	// Before any loop starts: a task whose files are stuck in staging is held.
+	s.recoverTaskArchives()
 	s.restoreTaskRuntimes()
+	// P3 trigger scheduling (scheduled/finding/goal events), custom agents only.
+	// After the tasks are loaded: a trigger run asks for the state of its task.
+	go newScheduler(s).Run(s.ctx)
 	s.startStaleSandboxReap()
+	s.startEgressReconcile()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.startDreamer()
@@ -410,13 +457,9 @@ func (s *Server) restoreTaskRuntimes() {
 		} else if n > 0 {
 			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
 		}
-		if n, err := t.Store.FlushActivityOutbox(); err != nil {
-			log.Printf("[activity] task %s outbox: %v", t.ID, err)
-		} else if n > 0 {
-			log.Printf("[activity] task %s stored %d activities recovered from the outbox", t.ID, n)
-		}
+		s.engine.flushOutbox(t)
 		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+			s.restorePause(t)
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
@@ -669,6 +712,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. Conversations always use the active profile.
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	s.chatAgent.SetProxySource(s.chatProxy)
+	s.chatAgent.SetWireRuntime(liveWireRuntime{s: s})
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
@@ -839,6 +884,8 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	ca.SetProxySource(s.chatProxy)
+	ca.SetWireRuntime(liveWireRuntime{s: s})
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
@@ -909,7 +956,10 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "DELETE /api/task-templates/{id}", perm.Authenticated, s.pgDeleteTaskTemplate)
 	s.handle(mux, "GET /api/tasks/{id}", perm.Authenticated, s.getTask)
 	s.handle(mux, "GET /api/tasks/{id}/outcome", perm.Authenticated, s.taskOutcome)
+	s.registerTrafficAccess(mux)
 	s.handle(mux, "GET /api/tasks/{id}/egress", perm.Authenticated, s.taskEgress)
+	s.handle(mux, "POST /api/preflight", perm.Authenticated, s.preflight)               // read-only; a POST so that the goal stays out of the logs
+	s.handle(mux, "POST /api/egress-ip/measure", perm.Authenticated, s.measureEgressIP) // on the operator's click only
 	s.handle(mux, "GET /api/tasks/{id}/jepa", perm.Authenticated, s.taskJepa)
 	s.handle(mux, "GET /api/jepa/status", perm.Authenticated, s.jepaStatus)
 	s.handle(mux, "GET /api/tasks/{id}/lessons", perm.Authenticated, s.taskLessons)
@@ -925,8 +975,13 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PUT /api/tasks/{id}/intercept-rules/{rid}", perm.Authenticated, s.taskInterceptUpdateRule)
 	s.handle(mux, "DELETE /api/tasks/{id}/intercept-rules/{rid}", perm.Authenticated, s.taskInterceptDeleteRule)
 	s.handle(mux, "POST /api/tasks/{id}/intercept-rules/{rid}/toggle", perm.Authenticated, s.taskInterceptToggleRule)
+	s.handle(mux, "GET /api/tasks/{id}/passthrough-exceptions", perm.Authenticated, s.listPassthroughExceptions)
+	s.handle(mux, "POST /api/tasks/{id}/passthrough-exceptions", perm.Authenticated, s.createPassthroughException)
+	s.handle(mux, "DELETE /api/tasks/{id}/passthrough-exceptions/{eid}", perm.Authenticated, s.revokePassthroughException)
+	s.handle(mux, "GET /api/tasks/{id}/passthrough-windows", perm.Authenticated, s.taskPassthroughWindows)
 	s.handle(mux, "GET /api/tasks/{id}/target-pins", perm.Authenticated, s.taskListTargetPins)
 	s.handle(mux, "POST /api/tasks/{id}/target-pins/{pid}/revoke", perm.Authenticated, s.taskRevokeTargetPin)
+	s.handle(mux, "GET /api/tasks/{id}/target-pins/{pid}/remaining", perm.Authenticated, s.taskTargetPinRemaining)
 	s.handle(mux, "POST /api/tasks/control/batch", perm.Authenticated, s.controlTasksBatch)
 	s.handle(mux, "GET /api/task-archives", perm.Authenticated, s.listTaskArchives)
 	s.handle(mux, "GET /api/task-archives/{id}", perm.Authenticated, s.getTaskArchive)
@@ -963,6 +1018,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/tasks/{id}/goals", perm.Authenticated, s.addGoal)                        // goal management: human-added goal (revives the task)
 	s.handle(mux, "PATCH /api/tasks/{id}/goals/{gid}", perm.Authenticated, s.editGoal)                // goal management: edit a goal (revives the task)
 	s.handle(mux, "DELETE /api/tasks/{id}/goals/{gid}", perm.Authenticated, s.deleteGoal)             // goal management: hard-delete a goal (no revival)
+	s.handle(mux, "POST /api/goals/{id}/reopen", perm.Authenticated, s.reopenGoal)                    // operator only: take back a met goal
 	s.handle(mux, "GET /api/tasks/{id}/constraints", perm.Authenticated, s.listConstraints)           // constraint management: list this task's operation constraints
 	s.handle(mux, "POST /api/tasks/{id}/constraints", perm.Authenticated, s.addConstraint)            // constraint management: add a constraint (planner not notified)
 	s.handle(mux, "PATCH /api/tasks/{id}/constraints/{cid}", perm.Authenticated, s.editConstraint)    // constraint management: edit a constraint
@@ -996,6 +1052,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/companies/{id}", perm.Authenticated, s.getCompany)
 	s.handle(mux, "DELETE /api/companies/{id}", perm.Authenticated, s.deleteCompany)
 	s.handle(mux, "POST /api/companies/{id}/scope", perm.Authenticated, s.addCompanyScope)
+	s.handle(mux, "POST /api/companies/{id}/scope/preview", perm.Authenticated, s.previewCompanyScope)
 	s.handle(mux, "POST /api/companies/reattribute", perm.Authenticated, s.reattribute)
 
 	s.handle(mux, "GET /api/exploration/frontier", perm.Authenticated, s.frontier)
@@ -1011,6 +1068,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/exploration/findings/{id}/retests", perm.Authenticated, s.listFindingRetests)
 	s.handle(mux, "GET /api/exploration/findings/retests/active", perm.Authenticated, s.listActiveFindingRetests)
 	s.handle(mux, "POST /api/exploration/findings/{id}/retests", perm.Authenticated, s.startFindingRetest)
+	s.handle(mux, "POST /api/finding-retests/{id}/decision", perm.Authenticated, s.decideFindingRetest)
 	s.handle(mux, "PATCH /api/exploration/findings/{id}", perm.Authenticated, s.patchFinding)
 	s.handle(mux, "POST /api/exploration/findings/bulk-status", perm.Authenticated, s.bulkPatchFindingStatus)
 	s.handle(mux, "POST /api/exploration/findings/bulk-report-state", perm.Authenticated, s.bulkPatchFindingReportState)
@@ -1033,8 +1091,10 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/gc", perm.Authenticated, s.gc)
 	s.handle(mux, "GET /api/traffic", perm.Authenticated, s.getTraffic)
 	s.handle(mux, "GET /api/traffic/hosts", perm.Authenticated, s.getTrafficHosts)
+	s.handle(mux, "GET /api/traffic/passthrough-windows", perm.Authenticated, s.trafficPassthroughWindows)
 	s.handle(mux, "DELETE /api/traffic", perm.Authenticated, s.deleteTraffic)
 	s.handle(mux, "DELETE /api/traffic/hosts", perm.Authenticated, s.deleteTrafficHosts)
+	s.handle(mux, "POST /api/traffic/hosts/impact", perm.Authenticated, s.trafficHostsImpact)
 	s.handle(mux, "DELETE /api/traffic/all", perm.Authenticated, s.deleteAllTraffic)
 	s.handle(mux, "POST /api/traffic/retention/run", perm.Authenticated, s.pruneTrafficRetention)
 	s.handle(mux, "GET /api/traffic/exchange", perm.Authenticated, s.getTrafficExchange)
@@ -1282,6 +1342,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
 	}
+	// Likewise for files the startup permission migration left alone (execpriv.go).
+	if s.execPriv.SkippedHardLinks != nil {
+		out["skipped_hard_links"] = s.execPriv.SkippedHardLinks
+	}
 	// Opt-in only (ARTEX_UPDATE_CHECK); off, this returns "" without any request.
 	if latest := updates.newerVersion(r.Context(), time.Now(), BuildVersion); latest != "" {
 		out["latest_version"] = latest
@@ -1397,8 +1461,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
+		// Only what is unresolved, from memory.
+		dto.EgressPolicy = s.unresolvedEgress(t.ID)
 		dtos = append(dtos, dto)
 	}
+	s.fillTaskSources(r, dtos)
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
 }
 
@@ -1477,10 +1544,15 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
+		Action              string `json:"action"`
+		ConfirmDirectEgress bool   `json:"confirm_direct_egress"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.Action != "pause" && s.directEgressRefused(req.ConfirmDirectEgress) {
+		writeDirectEgress(w)
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "resume_planning" {
@@ -1534,6 +1606,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, err.Error())
 		return
 	}
+	t.operatorSpoke()
 	writeJSON(w, 200, result)
 }
 
@@ -1547,6 +1620,9 @@ func restoreRerunIntent(t *Task, before *db.Node) error {
 	if before.State == "blocked" && before.BlockedReason != "" {
 		return t.Store.SetIntentBlockedReason(before.ID, before.BlockedReason)
 	}
+	if before.CutByBudget() {
+		return t.Store.RestoreIntentCut(before.ID, before.BlockedReason)
+	}
 	return t.Store.SetIntentState(before.ID, before.State)
 }
 
@@ -1559,6 +1635,10 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	iid, err := strconv.ParseInt(r.PathValue("iid"), 10, 64)
 	if err != nil {
 		writeErr(w, 400, "bad intent id")
+		return
+	}
+	if s.directEgressRefused(confirmedDirectEgress(r)) {
+		writeDirectEgress(w)
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
@@ -1589,15 +1669,20 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] #%s intent #%d reopened (rerun)", t.ID, iid)
+	t.operatorSpoke()
 	writeJSON(w, 200, map[string]any{"id": t.ID, "reopened": iid, "queued": queued})
 }
 
-// rerunBlocked batch-reruns every blocked intent of this task (handy for one-click retry of the many blocked
+// rerunBlocked batch-reruns every intent of this task that is blocked or cut short by the run budget (handy for one-click retry of the many blocked
 // intents one network/LLM disconnection leaves behind), setting them back to open and reviving the task; returns how many were reopened.
 func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
+		return
+	}
+	if s.directEgressRefused(confirmedDirectEgress(r)) {
+		writeDirectEgress(w)
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
@@ -1612,7 +1697,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	}
 	before := make([]*db.Node, 0)
 	for _, intent := range intents {
-		if intent.State == "blocked" {
+		if intent.State == "blocked" || intent.CutByBudget() {
 			copy := *intent
 			before = append(before, &copy)
 		}
@@ -1996,6 +2081,9 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
+	// ConfirmDirectEgress confirms a start while the sandbox is off and a
+	// global proxy is set.
+	ConfirmDirectEgress  bool     `json:"confirm_direct_egress,omitempty"`
 	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
@@ -2009,7 +2097,7 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
+	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/false = off, true = on. It does not change target_gate, block rules or sandbox egress.
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
@@ -2033,6 +2121,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if s.directEgressRefused(req.ConfirmDirectEgress) {
+		writeDirectEgress(w)
 		return
 	}
 	if strings.TrimSpace(req.Description) == "" {
@@ -2086,9 +2178,21 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	if err := s.checkExactRulesSupported(interceptRules); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var credentials []db.TaskCredentialInput
+	for _, c := range req.Credentials {
+		credentials = append(credentials, db.TaskCredentialInput{
+			Domain: c.Domain, Username: c.Username, Password: c.Password,
+			Source: "user", Note: c.Note,
+		})
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
-		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
-		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
+		Credentials: credentials,
+		Name:        strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+		SourceTaskIDs: sourceIDs, SourcesTrustedBy: operatorName(r), CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, PlanQuietMode: req.PlanQuietMode,
 		CoverageEnabled:     req.CoverageEnabled,
 		TaskMode:            req.TaskMode,
@@ -2097,10 +2201,19 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:      interceptRules,
 		LLMRotate:           req.LLMRotate,
 		TargetGate:          req.TargetGate,
-		Turbo:               req.Turbo == nil || *req.Turbo,
+		Turbo:               req.Turbo != nil && *req.Turbo,
 		TurboChangedBy:      s.approver(r), TurboClientIP: clientIP(r, s.trustedProxies),
 	})
 	if err != nil {
+		// A task ALLOW rule may carry a broad value: 409 to confirm, 400 if refused.
+		if errors.Is(err, db.ErrScopeRejected) || errors.As(err, new(*db.ScopeConfirmError)) {
+			writeScopeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if errors.As(err, new(*db.TaskCredentialError)) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, "task category not found or invalid")
 			return
@@ -2117,24 +2230,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
-	// Task credentials (#3): rows land after the task row commits; a bad entry
-	// fails the whole request so the UI never shows a half-configured task.
-	if len(req.Credentials) > 0 {
-		taskNum, _ := strconv.ParseInt(t.ID, 10, 64)
-		for _, c := range req.Credentials {
-			if _, err := s.m.PG().UpsertTaskCredential(taskNum, db.TaskCredentialInput{
-				Domain: c.Domain, Username: c.Username, Password: c.Password,
-				Source: "user", Note: c.Note,
-			}); err != nil {
-				writeErr(w, 400, "invalid credential for "+c.Domain+": "+err.Error())
-				return
-			}
-		}
-	}
 	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	dtos := []TaskDTO{taskDTO(t, s.resolvedTaskStatus(t))}
+	s.fillTaskSources(r, dtos)
+	writeJSON(w, 201, dtos[0])
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2186,6 +2287,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// retain their provider. Concurrency reconciliation treats ActiveLLMCalls as a
 	// live slot and postpones an unavailable task's pause/queue transition until
 	// the call returns; a nudge lets an idle running task resume promptly.
+	t.operatorSpoke()
 	t.Notify()
 	go s.reconcileConcurrency()
 	llmState := t.llmStateSnapshot()
@@ -2486,6 +2588,8 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[tasks] detail metrics query failed for %s — metrics zeroed: %v", t.ID, err)
 	}
 	s.applyTaskMetrics(&dto, t, metrics)
+	state, policy := s.taskEgressState(t.ID), s.taskEgressPolicy(t.ID)
+	dto.EgressState, dto.EgressPolicy = &state, &policy
 	// Best effort: only this task's blocker, not the whole relation table.
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
@@ -2498,7 +2602,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 			dto.Planning = planningDTO(progress)
 		}
 	}
-	writeJSON(w, 200, dto)
+	one := []TaskDTO{dto}
+	s.fillTaskSources(r, one)
+	writeJSON(w, 200, one[0])
 }
 
 // taskCoverage returns a task's rough asset test coverage (denominator/tested/backlog).
@@ -2626,7 +2732,14 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 	if grants == nil {
 		grants = []db.ScopeEgress{}
 	}
-	writeJSON(w, 200, map[string]any{"scope": rows, "egress": grants})
+	opened, preview, err := s.taskScopeNetworkViews(taskID, rows)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"scope": s.scopeRowStates(taskID, rows), "egress": grants,
+		"sandbox_mode": s.sandboxMode, "turbo_opened": opened, "company_preview": preview,
+		"company_preview_version": companyPreviewVersions(preview)})
 }
 
 func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
@@ -2644,18 +2757,42 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		Kind   string `json:"kind"`
 		Value  string `json:"value"`
 		Reason string `json:"reason"`
+		// Confirm repeats the normalized value of a broad entry (see writeScopeErr).
+		Confirm string `json:"confirm"`
+		// Preview answers what a company row would freeze and writes nothing.
+		Preview bool `json:"preview"`
+		// Version is that preview's, required to approve a company row.
+		Version string `json:"version"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	ts, err := as.AddOperatorScope(taskID, body.Kind, body.Value, body.Reason)
-	if err != nil {
-		writeErr(w, 400, err.Error())
+	if body.Preview {
+		s.previewCompanyGrant(w, body.Kind, body.Value)
 		return
 	}
-	writeJSON(w, 200, ts)
+	// A client that does not say what it listed could freeze entries nobody read.
+	if body.Kind == "company" && body.Version == "" {
+		writeErr(w, http.StatusPreconditionRequired, `version is required to approve a company: send "preview": true first and repeat its version`)
+		return
+	}
+	ts, err := as.AddReviewedOperatorScope(taskID, body.Kind, body.Value, body.Reason, body.Confirm, body.Version)
+	if errors.Is(err, db.ErrCompanyPreviewChanged) {
+		s.companyPreviewChanged(w, body.Value, err)
+		return
+	}
+	if err != nil {
+		writeScopeErr(w, 400, err)
+		return
+	}
+	// Approving a company again replaces its frozen entries, so it may narrow.
+	var rev *revocation
+	if body.Kind == "company" {
+		rev = s.revokeEgress(s.operatorName(r), "company approved again", t.ID)
+	}
+	writeJSON(w, 200, withRevocation(ts, rev))
 }
 
 func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
@@ -2684,7 +2821,8 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "scope row not found")
 		return
 	}
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	rev := s.revokeEgress(s.operatorName(r), "scope row removed", t.ID)
+	writeJSON(w, 200, withRevocation(map[string]bool{"ok": true}, rev))
 }
 
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
@@ -2713,6 +2851,10 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			for _, f := range fs {
 				out = append(out, findingFromDB(f, assets))
 			}
+			if err := s.attachRetestProposals(r.Context(), out); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
 			writeJSON(w, 200, out)
 			return
 		}
@@ -2727,6 +2869,10 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		out := make([]FindingDTO, 0, len(fs))
 		for _, f := range fs {
 			out = append(out, findingFromDB(f, assets))
+		}
+		if err := s.attachRetestProposals(r.Context(), out); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
@@ -2752,6 +2898,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := s.resolveAssetIDs(aidSet)
 	out := findingDTOsForTask(t, f, meta, assets)
+	// Before the inherited ones: a proposal is decided from the finding's own task.
+	if err := s.attachRetestProposals(r.Context(), out); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
@@ -2877,7 +3028,12 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 		dto.SourceTaskID = sourceTaskID
 		dto.Inherited = inherited
 	}
-	writeJSON(w, 200, dto)
+	items := []FindingDTO{dto}
+	if err := s.attachRetestProposals(r.Context(), items); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, items[0])
 }
 
 // findingsExport exports the Findings page's vulnerabilities.
@@ -3147,7 +3303,12 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
+	items := []FindingDTO{findingFromDB(f, s.resolveAssetIDs(f.AssetIDs))}
+	if err := s.attachRetestProposals(r.Context(), items); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, items[0])
 }
 
 // maxBulkFindingStatus caps one bulk status request. The UI acts on a page at a
@@ -4120,11 +4281,63 @@ func (s *Server) deleteTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, err := tr.DeleteHost(host)
+	writeTrafficDeleted(w, map[string]any{"deleted": n}, err)
+}
+
+// writeTrafficDeleted answers a deletion. Rows that are gone are reported as
+// gone even when the file cleanup behind them failed.
+func writeTrafficDeleted(w http.ResponseWriter, body map[string]any, err error) {
+	if errors.Is(err, traffic.ErrCleanupIncomplete) {
+		log.Printf("[traffic] %v", err)
+		body["cleanup_incomplete"] = true
+	} else if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, body)
+}
+
+// requestedHosts reads the {"hosts": [...]} body of the exact-host routes,
+// answering 400 itself when there is none.
+func requestedHosts(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	var req struct {
+		Hosts []string `json:"hosts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid body")
+		return nil, false
+	}
+	hosts := make([]string, 0, len(req.Hosts))
+	for _, h := range req.Hosts {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	if len(hosts) == 0 {
+		writeErr(w, 400, "missing hosts")
+		return nil, false
+	}
+	return hosts, true
+}
+
+// trafficHostsImpact reports what deleting these exact hosts would take away,
+// for the confirmation dialog.
+func (s *Server) trafficHostsImpact(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 404, "traffic disabled")
+		return
+	}
+	hosts, ok := requestedHosts(w, r)
+	if !ok {
+		return
+	}
+	impact, err := tr.DeleteImpact(hosts)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": n})
+	writeJSON(w, 200, impact)
 }
 
 // deleteTrafficHosts removes traffic for a set of EXACT hosts (JSON body
@@ -4137,29 +4350,12 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "traffic disabled")
 		return
 	}
-	var req struct {
-		Hosts []string `json:"hosts"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid body")
-		return
-	}
-	hosts := make([]string, 0, len(req.Hosts))
-	for _, h := range req.Hosts {
-		if h = strings.TrimSpace(h); h != "" {
-			hosts = append(hosts, h)
-		}
-	}
-	if len(hosts) == 0 {
-		writeErr(w, 400, "missing hosts")
+	hosts, ok := requestedHosts(w, r)
+	if !ok {
 		return
 	}
 	n, err := tr.DeleteHostsExact(hosts)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": n})
+	writeTrafficDeleted(w, map[string]any{"deleted": n}, err)
 }
 
 // deleteAllTraffic purges every recorded exchange, then compacts the index so
@@ -4174,11 +4370,7 @@ func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, reclaimed, err := tr.DeleteAll()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": n, "reclaimed": reclaimed})
+	writeTrafficDeleted(w, map[string]any{"deleted": n, "reclaimed": reclaimed}, err)
 }
 
 // getTrafficExchange returns the full raw request/response of one exchange,
@@ -4357,6 +4549,9 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
+// chatProxy is the proxy and CA a chat turn starts with.
+func (s *Server) chatProxy() (addr, caCert string) { return s.m.ProxyAddr(), s.m.ProxyCACert() }
+
 func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, keenableKey, proxy := s.m.WebSearch()
 	globalProxy, poolEntry := s.globalProxyView()
@@ -4383,6 +4578,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_proxy_set":     proxy != "",
 		"global_proxy":             maskedSecret(globalProxy), // global egress proxy, masked when set, "" = direct
 		"global_proxy_set":         globalProxy != "",
+		"global_proxy_exceptions":  s.m.ProxyExceptions(),       // CIDRs reached without the global proxy, one per line
+		"egress_state":             s.egressState(),             // where target traffic really leaves from
 		"global_proxy_pool_entry":  poolEntry,                   // {id,label} of the active pool entry, null when set by hand or direct
 		"proxy_check_url":          maskedSecret(proxyCheckURL), // echo URL for the pool health check, masked when set (a path or query can hold a token), "" = reachability only
 		"proxy_check_url_set":      proxyCheckURL != "",
@@ -4465,11 +4662,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		BraveKey         *string `json:"brave_search_api_key"`
 		TavilyKey        *string `json:"tavily_search_api_key"`
 		KeenableKey      *string `json:"keenable_search_api_key"`
-		WebSearchProxy   *string `json:"web_search_proxy"`   // dedicated egress proxy (http/https/socks5); null = keep, "" = clear
-		GlobalProxy      *string `json:"global_proxy"`       // global egress proxy (http/https/socks5); null = keep, "" = clear (direct)
-		ProxyCheckURL    *string `json:"proxy_check_url"`    // echo URL for the pool health check (http/https); null or masked = keep, "" = clear
-		PythonInterp     *string `json:"python_interpreter"` // python interpreter path for the custom script tool
-		Workers          *int    `json:"workers"`            // number of concurrent worker agents (>0); applies to tasks started afterwards
+		WebSearchProxy   *string `json:"web_search_proxy"` // dedicated egress proxy (http/https/socks5); null = keep, "" = clear
+		GlobalProxy      *string `json:"global_proxy"`     // global egress proxy (http/https/socks5); null = keep, "" = clear (direct)
+		// Internal networks reached without the global proxy, one CIDR per line;
+		// null = keep, "" = none.
+		ProxyExceptions *string `json:"global_proxy_exceptions"`
+		ProxyCheckURL   *string `json:"proxy_check_url"`    // echo URL for the pool health check (http/https); null or masked = keep, "" = clear
+		PythonInterp    *string `json:"python_interpreter"` // python interpreter path for the custom script tool
+		Workers         *int    `json:"workers"`            // number of concurrent worker agents (>0); applies to tasks started afterwards
 		// task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the cap queue and start automatically as slots free up.
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -4517,7 +4717,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Validated before any other field is written, so a bad value changes nothing.
+	if req.ProxyExceptions != nil {
+		if _, err := egressroute.ParseExceptions(splitExceptions(*req.ProxyExceptions)); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	// Every value is checked before the first effect: a bad field changes nothing,
+	// neither stored nor active.
 	var noise egress.Profile
 	if req.NoiseProfile != nil {
 		var ok bool
@@ -4525,16 +4732,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "noise_profile must be off, quiet, balanced or aggressive")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNoiseProfile, noise.Name); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		egress.SetProfile(noise)
 	}
-	// Triage settings are checked before either is stored. A profile id that does
-	// not exist resolves to "off" at run time, which reads as a broken dedup rather
-	// than as a rejected setting; a threshold outside 0..1 is silently ignored by
-	// the agent. Reject both here instead of storing them.
+	// A profile id that does not exist resolves to "off" at run time, which reads
+	// as a broken dedup rather than as a rejected setting; a threshold outside 0..1
+	// is silently ignored by the agent. Reject both here instead of storing them.
 	if req.TriageProfileID != nil {
 		if *req.TriageProfileID < 0 {
 			writeErr(w, 400, "triage_profile_id must be >= 0 (0 turns the duplicate check off)")
@@ -4551,57 +4752,68 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "triage_min_confidence must be between 0 and 1")
 		return
 	}
+	if req.TrafficRetentionDays != nil && (*req.TrafficRetentionDays < 0 || *req.TrafficRetentionDays > maxTrafficRetentionDays) {
+		writeErr(w, 400, fmt.Sprintf("traffic_retention_days must be between 0 and %d", maxTrafficRetentionDays))
+		return
+	}
+	if req.Workers != nil && *req.Workers <= 0 {
+		writeErr(w, 400, "workers must be >0")
+		return
+	}
 	// A masked placeholder echoed back keeps the stored secret, like null.
 	req.BraveKey, req.TavilyKey, req.KeenableKey = keepIfMasked(req.BraveKey), keepIfMasked(req.TavilyKey), keepIfMasked(req.KeenableKey)
 	req.WebSearchProxy, req.GlobalProxy = keepIfMasked(req.WebSearchProxy), keepIfMasked(req.GlobalProxy)
+	if req.GlobalProxy != nil {
+		if v := strings.TrimSpace(*req.GlobalProxy); v != "" {
+			if _, err := traffic.ValidateProxyURL(v); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+	}
+
+	if req.WebSearchProxy != nil {
+		if v := strings.TrimSpace(*req.WebSearchProxy); v != "" {
+			if _, err := traffic.ValidateProxyURL(v); err != nil {
+				writeErr(w, 400, "web search proxy: "+err.Error())
+				return
+			}
+		}
+	}
+	if req.WebSearchBackend != nil {
+		if b := strings.TrimSpace(*req.WebSearchBackend); b != "" && b != deepSeekWebSearchBackend && searchBackendEndpoints[b] == "" {
+			writeErr(w, 400, "unknown web search backend")
+			return
+		}
+	}
+
+	// Settings that do not change the network are stored in one statement.
+	values := map[string]string{}
+	maps.Copy(values, notifications)
+	setBool := func(key string, v *bool) {
+		if v != nil {
+			values[key] = strconv.FormatBool(*v)
+		}
+	}
+	if req.NoiseProfile != nil {
+		values[settingNoiseProfile] = noise.Name
+	}
 	if req.TrafficRetentionDays != nil {
-		if *req.TrafficRetentionDays < 0 || *req.TrafficRetentionDays > maxTrafficRetentionDays {
-			writeErr(w, 400, fmt.Sprintf("traffic_retention_days must be between 0 and %d", maxTrafficRetentionDays))
-			return
-		}
-		if err := s.m.pg.SetSetting(settingTrafficRetentionDays, strconv.Itoa(*req.TrafficRetentionDays)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingTrafficRetentionDays] = strconv.Itoa(*req.TrafficRetentionDays)
 	}
-	if req.ConstraintsInjectPlanner != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.ConstraintsInjectWorker != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
+	setBool(settingConstraintsInjectPlanner, req.ConstraintsInjectPlanner)
+	setBool(settingConstraintsInjectWorker, req.ConstraintsInjectWorker)
 	if req.TriageMinConfidence != nil {
-		if err := s.m.pg.SetSetting(settingTriageMinConfidence, strconv.FormatFloat(*req.TriageMinConfidence, 'f', 3, 64)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		s.applyTriageThreshold()
+		values[settingTriageMinConfidence] = strconv.FormatFloat(*req.TriageMinConfidence, 'f', 3, 64)
 	}
 	if req.TriageProfileID != nil {
-		if err := s.m.pg.SetSetting(settingTriageProfile, strconv.FormatInt(*req.TriageProfileID, 10)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		values[settingTriageProfile] = strconv.FormatInt(*req.TriageProfileID, 10)
 	}
-	if req.NoaCompaction != nil {
-		// The resolver is read per run; toggling takes effect immediately for runs started afterwards, no applyLLM rebuild needed.
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
+	setBool(settingNoaCompaction, req.NoaCompaction)
 	if req.Workers != nil {
-		if err := s.m.SetWorkers(*req.Workers); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
+		values[settingWorkers] = strconv.Itoa(*req.Workers)
 	}
+	var concurrency *concurrencyCap
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
 		// Partial PUT: fields not supplied fall back to current values, so changing one doesn't reset the other.
 		curOn, curLimit := s.m.ConcurrencyLimit()
@@ -4615,100 +4827,114 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.ConcurrencyLimit != nil {
 			limit = *req.ConcurrencyLimit
 		}
-		if err := s.m.SetConcurrency(on, limit); err != nil {
-			writeErr(w, 400, err.Error())
-			return
+		if limit < 1 {
+			limit = defaultConcurrencyLimit
 		}
+		values[settingConcurrencyLimit] = strconv.Itoa(limit)
+		values[settingConcurrencyOn] = strconv.FormatBool(on)
+		concurrency = &concurrencyCap{enabled: on}
+		if on {
+			concurrency.limit = limit
+		}
+	}
+	if req.PythonInterp != nil {
+		values[settingPythonInterp] = strings.TrimSpace(*req.PythonInterp)
+	}
+	setBool(settingLLMRecord, req.LLMRecord)
+	setBool(settingLLMPoolOn, req.LLMPoolEnabled)
+	setBool(settingLLMPoolBindFallback, req.LLMPoolBindFallback)
+	setBool(settingAgentTrafficBinding, req.AgentTrafficBinding)
+	if req.ProxyCheckURL != nil {
+		// Read per check, so no rebuild: it only changes what the next check fetches.
+		values[settingProxyCheckURL] = proxyCheckURL
+	}
+	searchValues := webSearchValues(req.WebSearchEnabled, req.WebSearchBackend, req.BraveKey, req.TavilyKey, req.KeenableKey, req.WebSearchProxy)
+	maps.Copy(values, searchValues)
+	if err := s.m.pg.SetSettingsAtomic(r.Context(), values); err != nil {
+		msg := err.Error()
+		if req.ProxyCheckURL != nil || len(searchValues) > 0 {
+			// Logged, not returned: the error may be about a secret setting.
+			log.Printf("[settings] not saved: %v", err)
+			msg = "the settings could not be saved"
+		}
+		writeErr(w, 500, msg+" (nothing was changed)")
+		return
+	}
+
+	// Apply what is read from memory. The rest is read from the store when used.
+	s.m.applyWebSearch(searchValues)
+	if req.NoiseProfile != nil {
+		egress.SetProfile(noise)
+	}
+	if req.TriageMinConfidence != nil {
+		s.applyTriageThreshold()
+	}
+	if concurrency != nil {
+		s.m.lastConcurrency.Store(concurrency)
 		// Reconcile immediately: turning off releases all queued tasks, raising the cap backfills starts — no need to wait for the next tick.
 		go s.reconcileConcurrency()
 	}
-	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
 	if req.LLMRecord != nil {
 		// The recorder reads this flag on every call; toggling takes effect immediately, no applyLLM rebuild needed.
-		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.mu.Lock()
+		s.m.llmRecOn = *req.LLMRecord
+		s.m.mu.Unlock()
 	}
-	changed := false
-	if req.LLMPoolEnabled != nil {
-		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true // the provider chain itself changes shape → rebuild
-	}
-	if req.LLMPoolBindFallback != nil {
-		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
+	changed := len(searchValues) > 0 // the agents take the search settings when built
 	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
+		changed = true // the provider chain itself changes shape → rebuild
 		// Pinned tasks' planner/worker and per-profile chat agents hold providers
 		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
 	}
-	if req.AgentTrafficBinding != nil {
-		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+
+	// From here on an error leaves part of the request saved, and the answer says so.
+	saved := len(values) > 0
+	failed := func(msg string) {
+		if saved {
+			msg += " (other settings of this request were already saved, and the agents were not rebuilt with them: reload the page and check)"
+		}
+		writeErr(w, 500, msg)
+	}
+	var rev *revocation
+	// Any change of route narrows the network: commands already running must
+	// not keep the old one. Deferred so that a later failure cannot skip it.
+	routeBefore := s.m.routeGen.Load()
+	revokeRoute := func() {
+		if after := s.m.routeGen.Load(); after != routeBefore {
+			routeBefore = after
+			rev = s.revokeAllEgress(s.operatorName(r), "global proxy settings changed")
 		}
 	}
+	defer revokeRoute()
 	if req.TrafficCapture != nil {
 		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
+			failed(err.Error())
 			return
 		}
-		changed = true
+		changed, saved = true, true
 	}
-	if req.ProxyCheckURL != nil {
-		// Read per check, so no rebuild: it only changes what the next check
-		// fetches. The store error is logged, not returned: it is about a
-		// secret setting.
-		if err := s.m.pg.SetSetting(settingProxyCheckURL, proxyCheckURL); err != nil {
-			log.Printf("[settings] proxy check URL not saved: %v", err)
-			writeErr(w, 500, "the proxy check URL could not be saved")
+	// Before the proxy, so that a request setting both never applies the new
+	// proxy with the old exceptions.
+	if req.ProxyExceptions != nil {
+		if err := s.m.SetProxyExceptions(*req.ProxyExceptions); err != nil {
+			log.Printf("[settings] global proxy exceptions not saved: %v", err)
+			failed("the proxy exceptions could not be saved")
 			return
 		}
+		changed, saved = true, true
 	}
 	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error; a failure to
-		// save or apply a valid value is not.
-		if v := strings.TrimSpace(*req.GlobalProxy); v != "" {
-			if _, err := traffic.ValidateProxyURL(v); err != nil {
-				writeErr(w, 400, err.Error())
-				return
-			}
-		}
+		// Validated above: a failure here is one to save or apply a valid value.
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
 			log.Printf("[settings] global proxy not saved or applied: %v", err)
-			writeErr(w, 500, "the global proxy could not be saved or applied")
+			failed("the global proxy could not be saved or applied")
 			return
 		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
+		changed, saved = true, true // capture-off egress is baked into agents at build time → rebuild
 	}
-	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.KeenableKey != nil || req.WebSearchProxy != nil {
-		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _, _ := s.m.WebSearch()
-		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
-		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.KeenableKey, req.WebSearchProxy); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true
-	}
+	revokeRoute()
+	warning := ""
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
 		s.cfgMu.Lock()
@@ -4716,16 +4942,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Unlock()
 		if on {
 			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
-				return
+				// Saved (and revoked, for a route): the answer carries the real
+				// state and says that the agents do not have it.
+				log.Printf("[settings] agent rebuild failed: %v", err)
+				// Task agents are built again when needed, from what is saved now.
+				s.invalidateTaskAgents()
+				warning = err.Error()
 			}
 		}
 	}
-	if err := s.m.pg.SetSettingsAtomic(r.Context(), notifications); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	payload := s.settingsPayload()
+	if warning != "" {
+		payload["warning"] = warning
 	}
-	writeJSON(w, 200, s.settingsPayload())
+	writeJSON(w, 200, withRevocation(payload, rev))
 }
 
 // testWebSearch probes the form settings. Saved credentials are only used
@@ -4894,17 +5124,24 @@ func (s *Server) testGlobalProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "invalid proxy address: use http://, https:// or socks5://host:port"})
 		return
 	}
+	testURL, connectHost, err := s.proxyTestTargets()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	tr := &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, globalProxyTestURL, nil)
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 500, "the test request could not be built")
 		return
 	}
 	start := time.Now()
-	resp, err := (&http.Client{Transport: tr}).Do(hreq)
+	// No redirect is followed: it would contact an address nobody chose.
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(hreq)
 	if err != nil {
 		// Never echo err.Error(): it can carry the proxy address or a proxy
 		// response line (for example a 407 on an HTTPS CONNECT comes back here).
@@ -4925,14 +5162,92 @@ func (s *Server) testGlobalProxy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": "proxy authentication failed", "latency_ms": latency})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "unexpected response: " + resp.Status, "latency_ms": latency})
+		// The code only: the reason phrase is the far end's text.
+		writeJSON(w, 200, map[string]any{"ok": false, "error": fmt.Sprintf("unexpected response: HTTP %d", resp.StatusCode), "latency_ms": latency})
 		return
 	}
 	ip := ""
 	if addr, err := netip.ParseAddr(strings.TrimSpace(string(body))); err == nil {
 		ip = addr.String()
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "latency_ms": latency, "ip": ip})
+	out := map[string]any{"ok": true, "latency_ms": latency, "ip": ip}
+	connectIP, warning := probeProxyConnectTo(ctx, pu, connectHost)
+	if connectHost != "" {
+		out["connect_ip_port"] = connectIP
+	}
+	if warning != "" {
+		out["warning"] = warning
+	}
+	writeJSON(w, 200, out)
+}
+
+// proxyTestTargets are what testGlobalProxy contacts. With an IP check service
+// set by the operator, it is the only one: nothing goes to the built-in echo
+// service, not even a name lookup. The connection to an IP address is then
+// tested only when the service is written as one, on a port other than 443.
+func (s *Server) proxyTestTargets() (testURL, connectHost string, err error) {
+	if s.m.pg == nil {
+		return globalProxyTestURL, proxyTestConnectHost, nil
+	}
+	raw, _, err := s.m.pg.GetSetting(settingProxyCheckURL)
+	if err != nil {
+		return "", "", errors.New("the IP check service setting could not be read")
+	}
+	service, err := validateProxyCheckURL(raw)
+	if err != nil || service == nil {
+		if err != nil {
+			return "", "", err
+		}
+		return globalProxyTestURL, proxyTestConnectHost, nil
+	}
+	if a, err := netip.ParseAddr(service.Hostname()); err == nil && a.Is4() && echoPort(service) != "443" {
+		connectHost = net.JoinHostPort(a.String(), echoPort(service))
+	}
+	return service.String(), connectHost, nil
+}
+
+// Targets of probeProxyConnect. The panel tools ask the proxy for an IP address
+// and any port, which some proxies refuse or fake, so the test asks for both.
+// Neither is a target of the operator: the first is the echo service the test
+// already uses, on its plain HTTP port; the second is a documentation address
+// (RFC 5737) where nothing listens. No data is sent to either.
+var (
+	proxyTestConnectHost = "api.ipify.org:80"
+	proxyTestClosedAddr  = "192.0.2.1:81"
+)
+
+// probeProxyConnect reports whether the proxy opens an IP address on a port
+// other than 443, and warns when it cannot be relied on for that.
+func probeProxyConnect(ctx context.Context, pu *url.URL) (ok bool, warning string) {
+	return probeProxyConnectTo(ctx, pu, proxyTestConnectHost)
+}
+
+// probeProxyConnectTo is probeProxyConnect with connectHost as the address that
+// must open; with "" only the address where nothing listens is asked.
+func probeProxyConnectTo(ctx context.Context, pu *url.URL, connectHost string) (ok bool, warning string) {
+	hop := (&net.Dialer{}).DialContext
+	if connectHost != "" {
+		host, port, err := net.SplitHostPort(connectHost)
+		if err != nil {
+			return false, ""
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+		if err != nil || len(ips) == 0 {
+			return false, "the connection to an IP address could not be tested"
+		}
+		conn, err := egressroute.DialProxy(ctx, pu, net.JoinHostPort(ips[0].Unmap().String(), port), hop)
+		if err != nil {
+			return false, "the proxy does not open an IP address on a port other than 443: tools that use other ports will fail through it"
+		}
+		_ = conn.Close()
+	}
+	closedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if conn, err := egressroute.DialProxy(closedCtx, pu, proxyTestClosedAddr, hop); err == nil {
+		_ = conn.Close()
+		return true, "the proxy accepts connections to an address where nothing listens: port results through it are not reliable"
+	}
+	return true, ""
 }
 
 // mainSessions lists the task's main-agent conversation segments (newest-first) and
@@ -5080,6 +5395,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	humanTurn := userActivityWithAttachments("mainagent", turn.Message, turn.Attachments)
 	humanTurn.MainSeg = segPtr
 	s.engine.emitActivity(t, humanTurn)
+	t.operatorSpoke() // a planner waiting after a failed round tries again now
 	var ma *agent.MainAgent
 	if s.taskRuntimeAvailable(t, "mainagent") {
 		ma = s.agentsForTask(t).main
@@ -5107,7 +5423,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 				s.engine.emitActivity(t, rec)
 			}
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			resume := func() { s.reviveTask(t) } // an operator turn in the chat adds a goal → resumes the task like the console; the admission guards still refuse a settling or budget-exhausted task
+			resume := func() string { return s.reviveTaskFromChat(t) } // a goal added from the chat resumes the task, unless the operator or a safety pause holds it
 			// Splice the list of [absolute paths] of uploaded attachments into the message sent to the agent; it uses them to open files via Read/Bash.
 			// mainDir = the main agent's run directory (its CWD, tasks/<id>/main), the same call as chatUpload's target dir and the agent itself.
 			mainDir := agent.EnsureRunDir(s.m.dir, maTaskID, 0)
@@ -5119,8 +5435,11 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			})
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
+			if s.taskHeld(t) {
+				gctx = withoutExternalTools(gctx)
+			}
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, s.pausedChatGuard(t, t.TargetGuard.Hooks()), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			answer = out
 			if err != nil {

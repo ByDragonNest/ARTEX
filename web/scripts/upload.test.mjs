@@ -13,8 +13,13 @@ const transpile = (file) =>
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
 const output = transpile("src/lib/api.ts");
-// api.ts sends its requests through these two modules; they run for real.
-const helpers = { "@/lib/api-fetch": transpile("src/lib/api-fetch.ts"), "@/lib/auth": transpile("src/lib/auth.ts") };
+// api.ts sends its requests through these modules; they run for real.
+const helpers = {
+  "@/lib/api-fetch": transpile("src/lib/api-fetch.ts"),
+  "@/lib/auth": transpile("src/lib/auth.ts"),
+  "@/lib/egress": transpile("src/lib/egress.ts"),
+  "@/lib/skill-path": transpile("src/lib/skill-path.ts"),
+};
 const MiB = 1024 * 1024;
 
 function setup(mock = false, respond = () => ({ ok: true, json: async () => ({ attachments: [] }) })) {

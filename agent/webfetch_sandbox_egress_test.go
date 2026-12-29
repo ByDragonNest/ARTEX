@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // Without a configured proxy, WebFetch still needs a current task grant at
@@ -35,8 +37,8 @@ func TestSandboxWebFetchWithoutProxyRequiresCurrentGrant(t *testing.T) {
 		ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{
 			TaskID:     "unavailable",
 			ScopeCIDRs: []string{"127.0.0.1/32"},
-			RefreshScope: func(context.Context) ([]string, []string, error) {
-				return nil, nil, errors.New("scope store offline")
+			RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+				return sandbox.EgressSpec{}, errors.New("scope store offline")
 			},
 		})
 		checkDenied(t, ctx, "NETWORK_POLICY_UNAVAILABLE")
@@ -45,11 +47,11 @@ func TestSandboxWebFetchWithoutProxyRequiresCurrentGrant(t *testing.T) {
 		var reads atomic.Int32
 		ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{
 			TaskID: "revoked",
-			RefreshScope: func(context.Context) ([]string, []string, error) {
+			RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
 				if reads.Add(1) == 1 {
-					return nil, []string{"127.0.0.1/32"}, nil
+					return sandbox.EgressSpec{CIDRs: []string{"127.0.0.1/32"}}, nil
 				}
-				return nil, nil, nil
+				return sandbox.EgressSpec{}, nil
 			},
 		})
 		checkDenied(t, ctx, "not in task scope")

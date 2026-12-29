@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 
 import { ChevronDown, ChevronRight } from "lucide-react";
 
+import { PendingCount } from "@/components/read-state";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -28,10 +29,9 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { usePendingApprovalsRead } from "@/hooks/use-pending-approvals";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
-import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -214,31 +214,14 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
+// InterceptPendingBadge shows a red count badge when there are unresolved
+// approval requests, and "?" when that could not be read.
 function InterceptPendingBadge() {
-  const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch {
-        /* ignore */
-      }
-    }
-    void poll();
-    const stopPolling = setVisibleInterval(poll, 5000);
-    return () => {
-      live = false;
-      stopPolling();
-    };
-  }, []);
-  if (count === 0) return null;
+  const { pending, read } = usePendingApprovalsRead();
+  if (read?.ok && pending.length === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
-      {count > 99 ? "99+" : count}
+      <PendingCount count={pending.length} read={read} />
     </SidebarMenuBadge>
   );
 }

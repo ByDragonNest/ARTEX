@@ -19,7 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
@@ -737,6 +738,10 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// the tool's own proxy with a check or a pinned dialer that was skipped
 	// because another read saw the recording or global proxy.
 	toolProxy := s.chooseHTTPToolProxy(spec)
+	if toolProxy.invalid {
+		// The address is not quoted: it may carry a password.
+		return actool.Errorf("request not sent: the tool's own proxy is not a valid http, https or socks5 address"), nil
+	}
 	// ARTEX_SANDBOX=required: the request leaves from the panel process, not from
 	// the task's worker container and its egress proxy. The task's egress policy,
 	// the one WebFetch enforces, applies here to the URL, to every redirect hop
@@ -820,9 +825,7 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// resolved per request, so a changed profile applies to the next call.
 	var base http.RoundTripper = http.DefaultTransport
 	if toolProxy.own == "" && toolProxy.caFile != "" && !agent.SandboxRequired() {
-		if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-			toolProxy.url = agent.RecordingProxyTaskURLFor(toolProxy.url, strconv.FormatInt(ri.TaskID, 10), false)
-		}
+		toolProxy.url = agent.RecordingProxyTaskURLFor(toolProxy.url, agent.TrafficTaskID(ctx), false)
 	}
 	tr, recorder := s.httpToolTransport(ctx, key, toolProxy)
 	if httpToolTransportHook != nil {
@@ -857,6 +860,20 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 					emit(db.Activity{Kind: "native_http_response_id", Tool: key, Metadata: encodeJSON(receipt)})
 				}
 			}()
+		}
+	}
+	// The tool's own proxy connects to the target, so no dial of the panel
+	// sees it: a banned host is refused on the URL and on every hop.
+	if toolProxy.own != "" {
+		if err := intercept.CheckPanelHost(runCtx, req.URL.Hostname()); err != nil {
+			return actool.Errorf("request failed: " + err.Error()), nil
+		}
+		next := client.CheckRedirect
+		client.CheckRedirect = func(hop *http.Request, via []*http.Request) error {
+			if err := intercept.CheckPanelHost(hop.Context(), hop.URL.Hostname()); err != nil {
+				return err
+			}
+			return next(hop, via)
 		}
 	}
 	client.Transport = egress.Current().Transport(key, base)
@@ -1064,27 +1081,30 @@ func sandboxHTTPTransportVia(tr *http.Transport, policy func(context.Context) *s
 	return tr
 }
 
-// httpToolTransport is the transport of one http tool call, or nil
-// (http.DefaultTransport). A call through a proxy keeps httpProxyTransport: it
-// dials the proxy, which makes the connection to the target. A direct call in
-// a gated scope connects through the pinned dialer, to addresses a pin covers;
-// so does the tool's own proxy outside required mode. In required mode the
+// httpToolTransport is the transport of one http tool call. A call through a
+// proxy keeps httpProxyTransport: it dials the proxy, which makes the
+// connection to the target. A direct call connects through the pinned dialer,
+// which bans, routes over the global proxy and, in a gated scope, dials only
+// addresses a pin covers; so does the tool's own proxy, a direct hop. In
+// required mode the
 // proxy was gated in runHTTPTool and the sandbox dialer connects only to the
 // in-scope address it resolved, and with the gate on only through the gate's
 // pinned dialer (sandboxHTTPTransport). proxy is the call's choice from
 // chooseHTTPToolProxy, the one runHTTPTool checked.
 func (s *Server) httpToolTransport(ctx context.Context, key string, proxy httpToolProxy) (*http.Transport, bool) {
+	gated := intercept.GateOn(ctx)
 	if tr, recorder := s.httpProxyTransport(proxy); tr != nil {
-		if intercept.GateOn(ctx) && !agent.SandboxRequired() && proxy.own != "" {
-			// The proxy hop is direct: the dial resolves and pins its addresses,
-			// so a proxy name that later answers another address is refused.
-			tr.DialContext = intercept.PinnedDialerDirect(key)
+		if proxy.own != "" && !(gated && agent.SandboxRequired()) {
+			// The proxy hop is direct: the dial resolves and pins its
+			// addresses, so a proxy name that later answers another address is
+			// refused, and so is a banned one.
+			dial := intercept.PinnedDialer(key, gated)
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dial(intercept.WithDirectHop(ctx), network, addr)
+			}
 			tr.DisableKeepAlives = true
 		}
 		return tr, recorder
-	}
-	if !intercept.GateOn(ctx) {
-		return nil, false
 	}
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -1093,7 +1113,8 @@ func (s *Server) httpToolTransport(ctx context.Context, key string, proxy httpTo
 	tr := base.Clone()
 	// An environment proxy would be dialled instead of the target.
 	tr.Proxy = nil
-	tr.DialContext = intercept.PinnedDialer(key, true)
+	// Gate on or off, the pinned dialer applies the bans and the global proxy.
+	tr.DialContext = intercept.PinnedDialer(key, gated)
 	// One request per call: no idle connection outlives the call.
 	tr.DisableKeepAlives = true
 	return tr, false
@@ -1105,6 +1126,9 @@ type httpToolProxy struct {
 	url    string // the proxy URL, "" when the call is direct
 	caFile string // the recording proxy's CA certificate, when url is that proxy
 	own    string // url when it is the tool's own exec.proxy, else ""
+	// invalid: the tool's own proxy cannot be used, so the call fails rather
+	// than leaving directly.
+	invalid bool
 }
 
 // chooseHTTPToolProxy chooses the proxy of an http tool call from its exec
@@ -1118,13 +1142,18 @@ func (s *Server) chooseHTTPToolProxy(spec httpExec) httpToolProxy {
 		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
 			return httpToolProxy{url: proxyURLString(tr.ProxyAddr()), caFile: tr.CACertPath()}
 		}
-		if addr := proxyURLString(s.m.GlobalProxy()); addr != "" {
-			return httpToolProxy{url: addr}
+		if s.m.EgressRoute().Mode() != egressroute.ModeDirect {
+			return httpToolProxy{} // the dialer takes the global proxy route
 		}
 	}
 	proxy := proxyURLString(spec.Proxy)
-	if _, err := url.Parse(proxy); err != nil {
-		return httpToolProxy{} // direct
+	if proxy == "" {
+		return httpToolProxy{}
+	}
+	u, err := url.Parse(proxy)
+	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		// Never replaced by a direct call. The address may carry a password.
+		return httpToolProxy{invalid: true}
 	}
 	return httpToolProxy{url: proxy, own: proxy}
 }

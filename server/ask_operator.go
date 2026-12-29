@@ -95,7 +95,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 
 // commandTargets reads the network targets of a free text with the gate's
 // command-string rules (intercept.ExtractTargets on a Bash command): URLs with a
-// scheme, IP literals, IP:port, host:port and CIDR. A bare host name is not read.
+// scheme, IP literals, IP:port, host:port and CIDR, and a bare name only where a network program reads a host.
 func commandTargets(s string) []intercept.Target {
 	in, _ := json.Marshal(map[string]string{"command": s})
 	return intercept.ExtractTargets("Bash", in)

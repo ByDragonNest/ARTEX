@@ -12,13 +12,19 @@ import (
 )
 
 // spend records n tokens as one task-level call; finishWorker records one
-// finished worker run of n tokens (it feeds the per-worker estimate).
-func spend(l *BudgetLedger, n int) { l.Record(llm.Usage{InputTokens: n}) }
+// finished worker run of n tokens (it feeds the per-worker estimate). Both
+// forget the call size: these tests are about the margin and the estimates, and
+// the widened reserve has its own in budget_reserve_test.go.
+func spend(l *BudgetLedger, n int) {
+	l.Record(llm.Usage{InputTokens: n})
+	l.maxCall = 0
+}
 
 func finishWorker(l *BudgetLedger, n int) {
 	m := l.StartIntent()
 	m.Record(llm.Usage{OutputTokens: n})
 	m.Finish()
+	l.maxCall = 0
 }
 
 func TestEffectiveBudgetNeverExceedsParent(t *testing.T) {
@@ -107,7 +113,7 @@ func TestDispatchStopsUnderOneWorkerEstimate(t *testing.T) {
 }
 
 func TestBudgetUnsetIsPassthrough(t *testing.T) {
-	for _, v := range []string{"", "0", "abc"} {
+	for _, v := range []string{"", "0"} {
 		for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
 			t.Setenv(k, v)
 		}
@@ -402,5 +408,27 @@ func TestPlanningProviderHardExhaustedRefusesBeforeTransport(t *testing.T) {
 	}
 	if inner.calls != 1 {
 		t.Fatalf("hard-exhausted provider still invoked inner transport: calls=%d, want 1", inner.calls)
+	}
+}
+
+func TestCheckBudgetEnv(t *testing.T) {
+	keys := []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"}
+	for _, k := range keys {
+		t.Setenv(k, "")
+	}
+	for _, k := range keys {
+		for _, v := range []string{"", "0", "   ", "3000000", " 3000000 "} {
+			t.Setenv(k, v)
+			if err := CheckBudgetEnv(); err != nil {
+				t.Errorf("%s=%q refused: %v", k, v, err)
+			}
+		}
+		for _, v := range []string{"3.000.000", "3,000,000", "3_000_000", "3M", "1.5", "-1", "+5", "abc", "99999999999999999999"} {
+			t.Setenv(k, v)
+			if err := CheckBudgetEnv(); err == nil || !strings.Contains(err.Error(), k+"="+v) {
+				t.Errorf("%s=%q: err = %v, want it refused by name", k, v, err)
+			}
+		}
+		t.Setenv(k, "")
 	}
 }

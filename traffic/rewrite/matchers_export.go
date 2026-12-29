@@ -33,6 +33,11 @@ func validatePhaseErr(phase Phase) error {
 	return err
 }
 
+// MatchesHost reports whether the host matcher takes host (lower case).
+func (cm *CompiledMatchers) MatchesHost(host string) bool {
+	return cm == nil || cm.r == nil || cm.r.matchHost(host)
+}
+
 // MatchHead evaluates head-only matchers (method, host, url, headers, status).
 func (cm *CompiledMatchers) MatchHead(req Request, resp Response) bool {
 	if cm == nil || cm.r == nil {

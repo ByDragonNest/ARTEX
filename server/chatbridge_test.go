@@ -70,6 +70,10 @@ func (f *fakeBridgeTransport) Send(_ context.Context, _ map[string]any, chatID, 
 	return nil
 }
 
+func (f *fakeBridgeTransport) FitsButtons(text string) bool {
+	tg, _ := chatbridge.Get(chatbridge.KindTelegram)
+	return tg.FitsButtons(text)
+}
 func (f *fakeBridgeTransport) SendButtons(_ context.Context, _ map[string]any, chatID, text string, rows [][]chatbridge.Button) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

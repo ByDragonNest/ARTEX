@@ -39,6 +39,7 @@ import { refreshQueries, writeQueryData } from "@/lib/query/client";
 import { queryKeys } from "@/lib/query/keys";
 import { useFreshRead, useReadState } from "@/lib/query/use-fresh-read";
 import { usePendingVariables } from "@/lib/query/use-pending";
+import { parseLimit } from "@/lib/reducers/limit-input";
 import type { Agent, AgentDetail, AgentTrigger, Tool } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -228,15 +229,26 @@ function AgentEditorTabs({ agentKey, onSaved }: { agentKey: string; onSaved?: ()
       const patch: Parameters<typeof api.saveAgentConfig>[1] = {
         llm_profile_id: llmProfileId === "" ? null : Number(llmProfileId),
       };
+      const shown = { maxTurns, runSecs };
       if (showConfig) {
-        patch.max_turns = Math.max(0, Math.floor(Number(maxTurns) || 0));
-        patch.run_seconds = Math.max(0, Math.floor(Number(runSecs) || 0));
+        const turns = parseLimit(maxTurns);
+        const seconds = parseLimit(runSecs);
+        if (turns === null || seconds === null) {
+          toast.error(t("Enter a whole number, 0 or more"));
+          return;
+        }
+        // An empty field is left out: the saved value stays and comes back.
+        patch.max_turns = turns;
+        patch.run_seconds = seconds;
+        if (turns === undefined) shown.maxTurns = state.base.maxTurns;
+        if (seconds === undefined) shown.runSecs = state.base.runSecs;
+        dispatch({ type: "formFieldChanged", patch: shown });
       }
       if (showWebSearch) patch.web_search = webSearch;
       if (showInteractiveShell) patch.interactive_shell = interactiveShell;
       await api.saveAgentConfig(agentKey, patch);
       toast.success(t("Run config saved (effective immediately)"));
-      await reload({ llmProfileId, maxTurns, runSecs, webSearch, interactiveShell });
+      await reload({ llmProfileId, ...shown, webSearch, interactiveShell });
     } catch (e) {
       toast.error(t("Save failed: {error}", { error: (e as Error).message }));
     }
@@ -1242,7 +1254,9 @@ function AgentTriggersTab({
                 onChange={(e) => dispatch({ type: "maxParallelChanged", draft: e.target.value })}
                 onBlur={() => {
                   if (state.maxParallelDraft === null || !agentReady) return;
-                  savePolicy.mutate({ trigger_max_parallel: Math.max(0, Math.floor(Number(maxParallel) || 0)) });
+                  const limit = parseLimit(maxParallel);
+                  if (limit === null) toast.error(t("Enter a whole number, 0 or more"));
+                  else if (limit !== undefined) savePolicy.mutate({ trigger_max_parallel: limit });
                   dispatch({ type: "maxParallelChanged", draft: null });
                 }}
               />

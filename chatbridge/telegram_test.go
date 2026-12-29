@@ -368,3 +368,18 @@ func TestTelegramButtonsEditAndCallbacks(t *testing.T) {
 		t.Fatalf("allowed_updates = %v", f.body(t, "getUpdates")["allowed_updates"])
 	}
 }
+
+// A message with buttons is sent whole or not at all.
+func TestTelegramSendButtonsRefusesLongText(t *testing.T) {
+	tr := telegramTransport{}
+	emoji := strings.Repeat("\U0001F600", 2000) // 4000 UTF-16 units
+	for text, fits := range map[string]bool{emoji[4:] + "a": true, emoji: true, emoji + "a": false} {
+		if got := tr.FitsButtons(text); got != fits {
+			t.Errorf("FitsButtons(%d units) = %v", utf16Len(text), got)
+		}
+	}
+	_, err := tr.SendButtons(context.Background(), map[string]any{}, "100", emoji+"a", [][]Button{{{Text: "Allow", Data: "x"}}})
+	if err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("SendButtons = %v", err)
+	}
+}

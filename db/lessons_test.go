@@ -152,6 +152,10 @@ func TestTaskLessonsUsesTaskScopeAndRanksCompanyFirst(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, genericID) })
 
+	// A lesson is read through its evidence: give each one a finding behind it.
+	lessonEvidence(t, d, aID, taskA.ID)
+	lessonEvidence(t, d, bID, taskB.ID)
+	lessonEvidence(t, d, genericID, taskA.ID)
 	got, err := d.TaskLessons(t.Context(), taskA.ID, 8)
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +191,7 @@ func TestTaskLessonsUsesTaskScopeAndRanksCompanyFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cleanupErr(t, "task none", d.DeleteTask(bare.ID)) })
+	lessonEvidence(t, d, genericID, bare.ID)
 	gotNone, err := d.TaskLessons(t.Context(), bare.ID, 8)
 	if err != nil {
 		t.Fatal(err)
@@ -396,6 +401,8 @@ func TestTaskLessonsRanksCategoryBeforeGeneric(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM rsi_lessons WHERE id=$1`, genericID) })
 
+	lessonEvidence(t, d, catID, task.ID)
+	lessonEvidence(t, d, genericID, task.ID)
 	got, err := d.TaskLessons(t.Context(), task.ID, 8)
 	if err != nil {
 		t.Fatal(err)
@@ -1328,12 +1335,20 @@ func TestFalsePositiveWithdrawsRetestCaution(t *testing.T) {
 	}
 }
 
+// lessonEvidence backs a hand-written lesson with a finding of taskID.
+func lessonEvidence(t *testing.T, d *DB, lessonID, taskID int64) {
+	t.Helper()
+	cleanupExec(t, d, `INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail) VALUES($1,'finding',$2,'')`,
+		lessonID, insertLessonFinding(t, d, taskID, "confirmed"))
+}
+
+// insertLessonRetest is a completed retest; a fixed one the operator confirmed.
 func insertLessonRetest(t *testing.T, d *DB, findingID int64, verdict string) int64 {
 	t.Helper()
 	var id int64
 	if err := d.QueryRow(`
-		INSERT INTO finding_retests(finding_id,status,verdict,snapshot)
-		VALUES ($1,'completed',$2,'{}'::jsonb)
+		INSERT INTO finding_retests(finding_id,status,verdict,snapshot,decision)
+		VALUES ($1,'completed',$2,'{}'::jsonb,CASE WHEN $2::text='fixed' THEN 'confirmed' ELSE '' END)
 		RETURNING id`, findingID, verdict).Scan(&id); err != nil {
 		t.Fatal(err)
 	}

@@ -1,16 +1,28 @@
 import type { LLMCachePolicy, LLMPolicyInput } from "@/lib/types";
+
 // Real backend client. /api/* is proxied to the Go backend (next.config rewrites).
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
 import { t } from "@/i18n";
-import { ApiError, apiFetch, errorMessage, getToken } from "@/lib/api-fetch";
+import { ApiError, apiFetch, type CompanyGrantPreview, errorMessage, getToken } from "@/lib/api-fetch";
 import { clearSession } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
+import type { NormalizedScope } from "@/lib/company-scope-review";
+import {
+  askDirectEgress,
+  REVOCATION_EVENT,
+  revocationOf,
+  SETTINGS_WARNING_EVENT,
+  withDirectConfirm,
+} from "@/lib/egress";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import type { PreflightRequest, PreflightRow } from "@/lib/preflight";
+import { skillFilePath, skillSegment } from "@/lib/skill-path";
 import { SSEStream } from "@/lib/sse";
+import type { TargetRemaining } from "@/lib/target-access";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -30,6 +42,8 @@ import type {
   CommandRecord,
   Company,
   CompanyScopeMutation,
+  CompanyScopeReplacement,
+  CompanyScopeReplaceResult,
   CompanyScopeRule,
   Conversation,
   ConvTokenSummary,
@@ -57,6 +71,7 @@ import type {
   FindingTraffic,
   FindingTrafficDetail,
   FrontierKey,
+  FrozenScopeEntry,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -81,14 +96,18 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PassthroughException,
+  PassthroughWindow,
   PromptVar,
   PromptVersion,
+  ScopeRow,
   SessionTokenUsage,
   Settings,
   Severity,
   SharedBrowserAction,
   SharedBrowserInput,
   SharedBrowserStatus,
+  SideTokens,
   SkillCall,
   SkillItem,
   SSProject,
@@ -104,7 +123,9 @@ import type {
   TaskArchive,
   TaskArchivePage,
   TaskAssetMutation,
+  TaskAssetNetworkClose,
   TaskAssetScopeMutation,
+  TaskAssetScopePreview,
   TaskCategory,
   TaskConstraint,
   TaskCredential,
@@ -125,6 +146,7 @@ import type {
   TrafficHARExportMeta,
   TrafficHARImportResult,
   TrafficHost,
+  TrafficHostsImpact,
   TrafficReplayRequest,
   TrafficReplayResult,
   TrafficResp,
@@ -151,7 +173,8 @@ function changesTargetGatePosture(method: string | undefined, path: string): boo
     return (
       /^\/tasks\/[^/]+\/(?:control|goals)$/.test(path) ||
       /^\/tasks\/[^/]+\/intents\/(?:[^/]+\/rerun|rerun-blocked)$/.test(path) ||
-      /^\/exploration\/findings\/[^/]+\/deepen$/.test(path)
+      /^\/exploration\/findings\/[^/]+\/deepen$/.test(path) ||
+      /^\/goals\/[^/]+\/reopen$/.test(path)
     );
   }
   return false;
@@ -165,15 +188,43 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     }
     return result;
   }
-  const r = await apiFetch(path, {
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
+  const send = (request?: RequestInit) =>
+    apiFetch(path, {
+      ...request,
+      headers: {
+        ...(request?.body ? { "Content-Type": "application/json" } : {}),
+        ...(request?.headers as Record<string, string> | undefined),
+      },
+    });
+  let r = await send(init);
+  // Starting a task that would go out directly needs the operator's word: ask, then repeat once.
+  if (r.status === 428) {
+    const body = await r
+      .clone()
+      .json()
+      .catch(() => null);
+    if (body?.code === "direct_egress") {
+      if (!(await askDirectEgress())) {
+        throw new ApiError(t("Not started: the direct connection was not confirmed."), 428);
+      }
+      r = await send({ ...init, body: withDirectConfirm(init?.body) });
+    }
+  }
   if (!r.ok) {
-    throw new ApiError(await errorMessage(r, `${init?.method ?? "GET"} ${path}: ${r.status}`), r.status);
+    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
+    if (r.status !== 409 && r.status !== 500) throw new ApiError(await errorMessage(r, fallback), r.status);
+    // A 409 may name a value to confirm or a new list, a 500 what was already
+    // revoked, so the body is read here, once.
+    const body = await r.json().catch(() => null);
+    const message = typeof body?.error === "string" && body.error.trim() ? body.error.trim() : fallback;
+    const error = new ApiError(message, r.status);
+    if (typeof body?.confirm_value === "string") {
+      error.confirm = { value: body.confirm_value, reason: String(body.confirm_reason ?? "") };
+      if (typeof body.confirm_narrower === "string") error.confirm.narrower = body.confirm_narrower;
+    }
+    if (body?.company_preview) error.companyPreview = body.company_preview;
+    if (Array.isArray(body?.revoked)) error.revoked = body.revoked;
+    throw error;
   }
   // The global posture banner reads the committed state immediately after task
   // changes, including the target-gate switch supplied by the task UI.
@@ -181,7 +232,20 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     window.dispatchEvent(new Event(TARGET_GATE_POSTURE_REFRESH_EVENT));
   }
   if (r.status === 204) return undefined as T;
-  return r.json();
+  const result = await r.json();
+  const revocation = revocationOf(result);
+  if (revocation && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(REVOCATION_EVENT, { detail: revocation }));
+  }
+  return result;
+}
+
+// Settings saved but not taken by the agents: said wherever the save was made.
+function reportSettingsWarning<T extends { warning?: string }>(saved: T): T {
+  if (saved?.warning && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SETTINGS_WARNING_EVENT, { detail: saved.warning }));
+  }
+  return saved;
 }
 
 // sseUrl builds a URL for Server-Sent Events streams.
@@ -309,13 +373,42 @@ export type TaskEgressEntry = {
   resolved_ip: string;
   protocol: string;
   decision: string;
+  route?: string; // proxy | exception | direct
   bytes: number;
 };
+
+// Test scope of a task, with what Turbo opened before it lost that power and
+// what approving each company would freeze.
+export type TaskScopeResult = {
+  scope: TaskScopeRow[];
+  egress: TaskEgressGrant[];
+  sandbox_mode?: string;
+  turbo_opened?: {
+    rows: (TaskScopeRow & { egress?: TaskEgressGrant[] })[];
+    pins: { id: number; host: string; port: number; pinned_ips: string[] }[];
+  };
+  company_preview?: Record<string, TaskEgressGrant[]>;
+  company_preview_version?: Record<string, string>;
+};
+
+type TargetPinState = { status: string; decided_by: string };
+
+export type TargetPin = TargetPinState & {
+  id: number;
+  host: string;
+  port: number; // 0 = every port
+  pinned_ips: string[];
+  decided_from: string;
+  created_at: string;
+};
+export type TargetExemption = { host: string; port: number; note?: string };
+export type TargetExemptions = { exemptions: TargetExemption[]; derived: TargetExemption[]; digest: string };
 
 export type TaskEgressView = {
   sandbox_mode: string;
   domains: string[] | null;
   cidrs: string[] | null;
+  exact_domains?: string[] | null; // opened for that name only, not its subdomains
   allow_rule_count: number;
   scope_error: string;
   audit_written: boolean;
@@ -403,12 +496,15 @@ export const api = {
       };
       latest_version?: string;
       isolation?: { mode: "isolated" | "degraded"; reason?: string };
+      // Files the startup permission migration left alone because they have another hard link.
+      skipped_hard_links?: { count: number; dirs: string[] };
     }>("/health"),
   targetGatePosture: (signal?: AbortSignal) =>
     http<{
       ungated_unfinished_tasks: number;
       explicit_opt_out_tasks: number;
       turbo_unfinished_tasks?: number; // absent on an older backend; read as 0
+      sandbox_mode?: string; // "off" means nothing isolates the network
       observed_at: string;
     }>("/target-gate/posture", { signal }),
 
@@ -426,6 +522,8 @@ export const api = {
       tasks: arr(r.tasks),
       active: r.active ?? "",
     })),
+  trustTaskSource: (id: string, sourceId: string) =>
+    post<{ ok: boolean }>(`/tasks/${encodeURIComponent(id)}/sources/${encodeURIComponent(sourceId)}/trust`),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;
@@ -592,6 +690,7 @@ export const api = {
       // coverage ledger (absent when the feature is off): gaps = open items; an unexamined class is never clean
       gaps?: { kind: string; surface?: string; risk_area: string; vector?: string }[];
       completeness?: { complete: boolean; state: string; caveat: string };
+      excluded?: { company: string; count: number }[];
       frontier?: CoverageFrontierReport;
     }>(`/tasks/${id}/coverage`),
   // Asset coverage graph: every in-scope asset + root-domain/company nodes used for connection, with tested/in_scope.
@@ -620,6 +719,21 @@ export const api = {
   // Operator waiver: settle an OPEN goal as abandoned with a recorded reason (server refuses other states).
   waiveGoal: (id: string, goalId: string, reason: string) =>
     patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { state: "abandoned", reason }),
+  // Take back a met goal whose proof the operator does not accept.
+  reopenGoal: (goalId: string) => post<TaskGoal & { warning?: string }>(`/goals/${goalId}/reopen`),
+  // Operator exceptions to traffic recording, and the windows in which traffic was not recorded.
+  passthroughExceptions: (taskId: string) =>
+    get<{ exceptions: PassthroughException[] | null }>(`/tasks/${taskId}/passthrough-exceptions`).then((r) =>
+      arr(r.exceptions),
+    ),
+  addPassthroughException: (taskId: string, input: { host: string; reason: string; expires_at?: string }) =>
+    post<PassthroughException>(`/tasks/${taskId}/passthrough-exceptions`, input),
+  revokePassthroughException: (taskId: string, id: number) =>
+    del<PassthroughException>(`/tasks/${taskId}/passthrough-exceptions/${id}`),
+  passthroughWindows: (taskId?: string) =>
+    get<{ windows: PassthroughWindow[] | null }>(
+      taskId ? `/tasks/${taskId}/passthrough-windows` : "/traffic/passthrough-windows",
+    ).then((r) => arr(r.windows)),
   // Manually delete a goal (hard delete): notify the planner; deleting does not revive the task.
   deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
 
@@ -648,18 +762,45 @@ export const api = {
     put<AssetInterceptRule>(`/tasks/${id}/intercept-rules/${ruleId}`, rule),
   deleteTaskInterceptRule: (id: string, ruleId: number) =>
     del<{ deleted: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}`),
-  toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
+  toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean, confirm?: string) =>
+    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled, confirm }),
 
   // Test scope list of this task (including scopes inherited from source tasks).
-  taskScope: (id: string) => get<{ scope: TaskScopeRow[]; egress: TaskEgressGrant[] }>(`/tasks/${id}/scope`),
+  taskScope: (id: string) => get<TaskScopeResult>(`/tasks/${id}/scope`),
+  revokeTargetPin: (id: string, pinId: number) =>
+    post<{ remaining: TargetRemaining }>(`/tasks/${id}/target-pins/${pinId}/revoke`, {}),
+  taskTargetPins: (id: string) => get<{ pins: TargetPin[] }>(`/tasks/${id}/target-pins`).then((r) => arr(r.pins)),
+  taskTargetPinRemaining: (id: string, pinId: number) =>
+    get<TargetRemaining>(`/tasks/${id}/target-pins/${pinId}/remaining`),
+  targetExemptions: () => get<TargetExemptions>("/target-gate/exemptions"),
+  // The digest of the list that was read: a stale one is refused with 409.
+  setTargetExemptions: (exemptions: TargetExemption[], digest: string) =>
+    put<unknown>("/target-gate/exemptions", { exemptions, digest }),
+  conversationTargetPins: (id: string) =>
+    get<{ pins: (NonNullable<TaskScopeResult["turbo_opened"]>["pins"][number] & TargetPinState)[] }>(
+      `/conversations/${id}/target-pins`,
+    ).then((r) => arr(r.pins)),
+  revokeConversationTargetPin: (id: string, pinId: number) =>
+    post<{ remaining: TargetRemaining }>(`/conversations/${id}/target-pins/${pinId}/revoke`, {}),
   // Enforced sandbox egress allowlist + recent proxy decisions of this task (degraded reads stay 200).
   taskEgress: (id: string) => get<TaskEgressView>(`/tasks/${id}/egress`),
+  // Pre-flight card: read-only. The goal goes in the body, never in the address.
+  preflight: (req: PreflightRequest) => post<{ rows: PreflightRow[] }>("/preflight", req).then((r) => arr(r.rows)),
+  // Asks the operator's IP check service, from the panel and from a sandbox.
+  measureEgressIP: () => post<{ verdict: string }>("/egress-ip/measure", {}),
   // World model status, counters, calibration and latest surprises of this task (read-only, always 200).
   taskJepa: (id: string) => get<TaskJepaView>(`/tasks/${id}/jepa`),
   // Manually add one test scope row (kind=company/root_domain/subdomain/ip/cidr).
-  addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
-    post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
+  // A company row also needs the version of the list that was shown.
+  addTaskScope: (id: string, kind: string, value: string, reason?: string, confirm?: string, version?: string) =>
+    post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason, confirm, version }),
+  // What approving a company (name or id) on this task would freeze; writes nothing.
+  previewTaskCompany: (id: string, value: string) =>
+    post<CompanyGrantPreview>(`/tasks/${id}/scope`, {
+      kind: "company",
+      value,
+      preview: true,
+    }),
   // Delete one test scope row of this task.
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
   // Intents / facts / findings of an asset within this task (for the coverage graph node drawer).
@@ -762,33 +903,44 @@ export const api = {
       asset_ids: assetIds,
       source_summary: sourceSummary,
     }),
-  registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
-    post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
-  detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
+  registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[], confirm?: string) =>
+    post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope, confirm }),
+  previewTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
+    post<TaskAssetScopePreview>(`/tasks/${taskId}/assets`, { scope, preview: true }),
+  detachTaskAsset: (taskId: string, assetId: number, closeNetwork = false) =>
+    del<{ detached: number; network?: TaskAssetNetworkClose }>(
+      `/tasks/${taskId}/assets/${assetId}${closeNetwork ? "?close_network=true" : ""}`,
+    ),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
 
   // ---- companies (company + asset scope; the single source of ownership) ----
   companies: () => get<Company[]>("/companies").then(arr),
-  createCompany: (name: string, scope: CompanyScopeRule[]) =>
+  createCompany: (name: string, scope: CompanyScopeRule[], confirm?: string) =>
     post<{ id: number; created: boolean; scope_added?: number; scope_invalid?: number; scope_errors?: string[] }>(
       "/companies",
       {
         name,
         scope,
+        confirm,
       },
     ),
-  addCompanyScope: (id: number, scope: CompanyScopeRule[], reason = "") =>
+  addCompanyScope: (id: number, scope: CompanyScopeRule[], reason = "", confirm?: string) =>
     post<CompanyScopeMutation>(`/companies/${id}/scope`, {
       scope,
       reason,
+      confirm,
     }),
-  updateCompanyScope: (id: number, scope: CompanyScopeRule[], reason = "") =>
-    post<CompanyScopeMutation>(`/companies/${id}/scope`, {
-      scope,
-      reason,
-      reset: true,
-    }),
+  company: (id: number) => get<{ company: Company; scope: ScopeRow[]; scope_version: string }>(`/companies/${id}`),
+  previewCompanyScope: (id: number, body: CompanyScopeReplacement) =>
+    post<{
+      removed: ScopeRow[];
+      frozen: FrozenScopeEntry[];
+      lines: NormalizedScope[];
+      moves: { from: string; to: string; assets: number }[];
+    }>(`/companies/${id}/scope/preview`, body),
+  updateCompanyScope: (id: number, body: CompanyScopeReplacement) =>
+    post<CompanyScopeReplaceResult>(`/companies/${id}/scope`, { ...body, reset: true }),
   deleteCompany: (id: number, deleteAssets = false) =>
     http<{ deleted: number; assets_deleted: number }>(`/companies/${id}`, {
       method: "DELETE",
@@ -952,15 +1104,18 @@ export const api = {
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  decideFindingRetest: (retestId: number, decision: "confirmed" | "rejected") =>
+    post<{ decision: string }>(`/finding-retests/${retestId}/decision`, { decision }),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
     ),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
-  startFindingRetest: (id: string, notes: string) =>
+  startFindingRetest: (id: string, notes: string, confirmPaused = false) =>
     post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
       notes,
+      confirm_paused: confirmPaused,
     }),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
@@ -1092,7 +1247,11 @@ export const api = {
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : "") +
         (opts.company ? `&company=${opts.company}` : ""),
     ),
+  assignTraffic: (exchangeId: string, taskId: string) =>
+    post<{ ok: boolean }>(`/traffic/${encodeURIComponent(exchangeId)}/assign`, { task_id: Number(taskId) }),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
+  trafficDeleteExchange: (id: string) =>
+    del<{ deleted: number; cleanup_incomplete?: boolean }>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   // One page of a WebSocket/SSE exchange's messages, in order.
   trafficStream: (id: string, offset = 0, limit = 50, direction: TrafficStreamDirection = "") =>
     get<TrafficStreamPage>(
@@ -1143,6 +1302,8 @@ export const api = {
       since?: string;
       until?: string;
       company?: number | null;
+      /** Keep the values of cookie, token and key headers. */
+      includeSecrets?: boolean;
     } = {},
   ): Promise<TrafficHARExportMeta> => {
     if (MOCK) throw new Error(t("HAR export is not available in mock mode"));
@@ -1159,6 +1320,7 @@ export const api = {
     if (opts.since) qs.set("since", opts.since);
     if (opts.until) qs.set("until", opts.until);
     if (opts.company) qs.set("company", String(opts.company));
+    if (opts.includeSecrets) qs.set("include_secrets", "1");
     const suffix = qs.toString();
     const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
     if (!r.ok) {
@@ -1187,11 +1349,12 @@ export const api = {
     return { exported, matched, truncated, truncatedReason };
   },
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
-  trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
-  trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
+  trafficHostsImpact: (hosts: string[]) => post<TrafficHostsImpact>(`/traffic/hosts/impact`, { hosts }),
+  trafficDeleteHosts: (hosts: string[]) =>
+    del<{ deleted: number; cleanup_incomplete?: boolean }>(`/traffic/hosts`, { hosts }),
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
-  trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  trafficDeleteAll: () => del<{ deleted: number; reclaimed: number; cleanup_incomplete?: boolean }>(`/traffic/all`),
 
   // ---- capture-proxy constrained Go tampering hooks (P4.2, admin-only) ----
   trafficHooks: () => get<TamperHooksListResp>(`/traffic/hooks`),
@@ -1212,7 +1375,8 @@ export const api = {
   ssrfVerification: () => get<{ url: string }>(`/settings/ssrf-verification`),
   setSSRFVerification: (url: string) => put<{ url: string }>(`/settings/ssrf-verification`, { url }),
   settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  setSettings: (patch: Partial<Settings>) =>
+    put<Settings & { warning?: string }>(`/settings`, patch).then(reportSettingsWarning),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
@@ -1224,9 +1388,14 @@ export const api = {
   }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>(`/settings/web-search/test`, patch),
   // Fetch a public endpoint through the given (or, when masked, the saved) global proxy. Saves nothing.
   testGlobalProxy: (global_proxy: string) =>
-    post<{ ok: boolean; error?: string; latency_ms?: number; ip?: string }>(`/settings/global-proxy/test`, {
-      global_proxy,
-    }),
+    post<{
+      ok: boolean;
+      error?: string;
+      latency_ms?: number;
+      ip?: string;
+      connect_ip_port?: boolean;
+      warning?: string;
+    }>(`/settings/global-proxy/test`, { global_proxy }),
 
   // ---- Vulnerability IM push ----
   // Channels are multi-instance resources (several bots of the same kind, each with its own
@@ -1459,12 +1628,18 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
-  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
-    post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
+  createConversation: (
+    agent_key: string,
+    title = "",
+    llm_profile_id?: number | null,
+    modes?: { turbo: boolean; target_gate: boolean },
+  ) => post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null, ...modes }),
   updateConversation: (id: number, input: { title?: string; pinned?: boolean; turbo?: boolean }) =>
     patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
+  setConversationTrafficWide: (id: number, enabled: boolean) =>
+    put<{ enabled: boolean }>(`/conversations/${id}/traffic-wide`, { enabled }),
   setConversationTurbo: (id: number, turbo: boolean) => patch<Conversation>(`/conversations/${id}`, { turbo }),
   updateConversationProfile: (id: number, llm_profile_id: number | null) =>
     patch<{ ok: boolean }>(`/conversations/${id}/profile`, { llm_profile_id }),
@@ -1560,10 +1735,14 @@ export const api = {
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
-  saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
+  saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number; rules_left?: string[] | null }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
-  refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  refreshMcpServer: (id: number) =>
+    post<{ tools: MCPTool[]; warning?: string }>(`/mcp/${id}/refresh`, {}).then((r) => ({
+      tools: arr(r.tools),
+      warning: r.warning,
+    })),
 
   // ---- asset sync (ScopeSentry data source) ----
   ssStatus: () =>
@@ -1606,7 +1785,10 @@ export const api = {
   }) => post<{ name: string }>("/skills", s),
   // uploadSkill installs a skill from a .zip (multipart). Surfaces the backend
   // error text (e.g. already exists / missing SKILL.md) so the UI can show a precise message.
-  uploadSkill: async (file: File, overwrite = false): Promise<{ name: string; files: number }> => {
+  uploadSkill: async (
+    file: File,
+    overwrite = false,
+  ): Promise<{ name: string; files: number; mcps_before?: string[]; mcps_after?: string[] }> => {
     if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
@@ -1618,20 +1800,25 @@ export const api = {
     if (!r.ok) throw new Error(body?.error || t("Upload failed ({status})", { status: r.status }));
     return body;
   },
-  deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
+  deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${skillSegment(name)}`),
   updateSkillMeta: (
     name: string,
     meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
-  ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
-  createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
+  ) => put<{ ok: boolean }>(`/skills/${skillSegment(name)}/meta`, meta),
+  createSkillDir: (skill: string, path: string) =>
+    post<{ dir: string }>(`/skills/${skillSegment(skill)}/dirs`, { path }),
+  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${skillSegment(name)}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
-    get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
-  writeSkillFile: (name: string, file: string, content: string) =>
-    put<{ ok: boolean }>(`/skills/${name}/files/${file}`, { content }),
-  deleteSkillPath: (skill: string, path: string) => del<{ deleted: string }>(`/skills/${skill}/files/${path}`),
+    get<{ content: string; file: string }>(`/skills/${skillSegment(name)}/files/${skillFilePath(file)}`).then(
+      (r) => r.content,
+    ),
+  // create: only a new file; the server answers 409 if it exists.
+  writeSkillFile: async (name: string, file: string, content: string, create?: boolean) =>
+    put<{ ok: boolean }>(`/skills/${skillSegment(name)}/files/${skillFilePath(file)}`, { content, create }),
+  deleteSkillPath: (skill: string, path: string) =>
+    del<{ deleted: string }>(`/skills/${skillSegment(skill)}/files/${skillFilePath(path)}`),
   skillUsage: (name: string, limit = 50) =>
-    get<{ calls: SkillCall[] }>(`/skills/${name}/usage?limit=${limit}`).then((r) => arr(r.calls)),
+    get<{ calls: SkillCall[] }>(`/skills/${skillSegment(name)}/usage?limit=${limit}`).then((r) => arr(r.calls)),
   missingSkills: (limit = 20) =>
     get<{ missing: MissingSkill[] }>(`/skills/missing?limit=${limit}`).then((r) => arr(r.missing)),
 
@@ -1668,6 +1855,13 @@ export const api = {
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
+  // The same response with the trigger queues stopped on an approval (absent on
+  // an older backend).
+  pendingSnapshot: () =>
+    get<{
+      pending: InterceptPending[];
+      stalled_triggers?: { agent_key: string; conversation_id: number; queued: number }[];
+    }>("/intercept/pending").then((r) => ({ pending: arr(r.pending), stalled: arr(r.stalled_triggers) })),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
@@ -1708,8 +1902,8 @@ export const api = {
     })),
 
   // ---- intercept tool-config (global tool interception scope) ----
-  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
-    if (MOCK) return { enabled_tools: ["bash"] };
+  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[]; default_tools: string[] }> => {
+    if (MOCK) return { enabled_tools: ["bash"], default_tools: ["bash"] };
     const r = await apiFetch("/intercept/tool-config");
     if (!r.ok) throw new Error(await r.text());
     return r.json();
@@ -1723,6 +1917,10 @@ export const api = {
     });
     if (!r.ok) throw new Error(await r.text());
   },
+
+  // Adds tools to the list stored now; the server removes none.
+  interceptAddTools: (add: string[]) =>
+    put<{ ok: boolean; enabled_tools: string[] }>("/intercept/tool-config", { add }),
 
   // ---- intercept LLM judge (model fallback approval, global config) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),
@@ -1762,5 +1960,5 @@ export const api = {
   // Token usage of this task aggregated per model (from the always-on llm_usage metering
   // ledger, exact per call, covering per-agent bindings / pooling / interrupted spend).
   tokensByModel: (task: string) =>
-    get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+    get<{ models: ModelTokenStat[]; side?: SideTokens }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
 };

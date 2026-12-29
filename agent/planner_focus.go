@@ -43,15 +43,15 @@ func (t *ToolSet) planningContinuations(ctx context.Context, before int64, limit
 func (t *ToolSet) planningFocusOverview(ctx context.Context, out map[string]any) {
 	total, open, err := t.ts.PlanningGoalCounts(ctx)
 	if err != nil {
-		out["goals_count_error"] = "Goal counts unavailable; do not infer completion from the recent window."
+		out["goals_count_error"] = goalCountsUnreadable
 	} else {
 		out["goals_total"] = total
 		out["open_goals_total"] = open
-		out["goals_order"] = "open goals first; if open_goals_total exceeds visible open entries, use list_goals with state=open and pagination"
+		out["goals_order"] = goalsOrderNote
 	}
 	focus, err := t.planningContinuations(ctx, 0, 10, "")
 	if err != nil {
-		out["planning_continuations_error"] = "Continuation candidates unavailable; a missing view is not completion."
+		out["planning_continuations_error"] = continuationsUnreadable
 	} else {
 		out["planning_continuations"] = focus
 	}

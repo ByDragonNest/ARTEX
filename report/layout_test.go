@@ -56,7 +56,7 @@ func TestFindingExportsPutAssessmentBeforeEvidenceAndFlagStaleBody(t *testing.T)
 		for _, want := range []string{
 			"[HIGH] Example", "Brief summary", "- **Status**: ignored", "Verification and confidence",
 			"Recorded rationale", "  sample  ", "Related Traffic Evidence", "bindings: 1",
-			"The evidence has changed", body,
+			"The evidence has changed", strings.Replace(body, "](", `\](`, 1),
 		} {
 			var ok bool
 			_, tail, ok = strings.Cut(tail, want)

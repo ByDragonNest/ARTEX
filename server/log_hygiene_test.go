@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -146,8 +147,8 @@ func TestGlobalProxyCredentialsStayOutOfLogsAndMCPRow(t *testing.T) {
 
 	// The browser MCP row carries the proxy, without the credentials.
 	browser := listMCPByName(t, m.pg, browserMCPName)
-	if args := decodeStrSlice(browser.Args); len(args) < 2 || args[len(args)-2] != "--proxy-server" || args[len(args)-1] != "http://"+host {
-		t.Errorf("browser MCP args = %s, want them to end with --proxy-server http://%s", browser.Args, host)
+	if args := decodeStrSlice(browser.Args); len(args) < 2 || args[len(args)-2] != "--proxy-bypass" || !slices.Contains(args, "http://"+host) {
+		t.Errorf("browser MCP args = %s, want --proxy-server http://%s and the bypass", browser.Args, host)
 	}
 	// The sync line is in the sink, and persisted, before the surfaces are read.
 	deadline := time.Now().Add(10 * time.Second)

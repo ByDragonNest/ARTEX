@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -99,7 +100,7 @@ func TestSandboxHTTPToolOwnProxyDialPinnedToApprovedAddress(t *testing.T) {
 		{"in-scope rebound, gate lookup still pinned", "127.0.0.3", false, true, "TARGET_RESOLVE_FAILED"},
 		{"in-scope rebound seen by the gate too", "127.0.0.3", true, true, "TARGET_APPROVAL_PENDING"},
 		{"rebound outside the scope", "127.0.0.4", false, true, "egress denied"},
-		{"rebound to a default-denied address", "169.254.169.254", false, false, "egress denied"},
+		{"rebound to a banned address", "169.254.169.254", false, false, intercept.TargetRuleBlocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newGateServer(t)

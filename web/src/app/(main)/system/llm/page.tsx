@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirmDelete } from "@/components/confirm-delete";
 import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1348,12 +1349,14 @@ export default function LLMPage() {
     }
   }
 
+  const { confirm: confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   async function remove(p: LLMProfile) {
     if (!profilesRead.seen) return;
     if (p.is_default) {
       toast.error(t("Cannot delete the active profile"));
       return;
     }
+    if (!(await confirmDelete(p.name))) return;
     try {
       await api.deleteLLMProfile(p.id);
       toast.success(t("Deleted: {name}", { name: p.name }));
@@ -1521,6 +1524,7 @@ export default function LLMPage() {
         onSaved={() => void load()}
       />
       <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} error={poolQuery.error} onReload={loadPool} />
+      {deleteDialog}
     </div>
   );
 }

@@ -17,7 +17,7 @@ import (
 // instance with a new hostname/URL: updates tasks.goal, open goal payloads,
 // constraints, and task_scope, kills running/open stale intents targeting
 // oldHost, seeds the new URL, and wakes the planner.
-func (s *Server) RetargetTask(ctx context.Context, taskID, oldHost, newBaseURL string) (*db.RetargetResult, int, error) {
+func (s *Server) RetargetTask(ctx context.Context, taskID, oldHost, newBaseURL string, confirm ...string) (*db.RetargetResult, int, error) {
 	t, ok := s.m.Task(taskID)
 	if !ok {
 		return nil, 0, fmt.Errorf("task %s not found", taskID)
@@ -26,7 +26,7 @@ func (s *Server) RetargetTask(ctx context.Context, taskID, oldHost, newBaseURL s
 	if err != nil {
 		return nil, 0, err
 	}
-	res, err := s.m.pg.RetargetTask(ctx, idNum, oldHost, newBaseURL)
+	res, err := s.m.pg.RetargetTask(ctx, idNum, oldHost, newBaseURL, confirm...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -82,6 +82,7 @@ func (s *Server) retargetTaskHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		OldHost    string `json:"old_host"`
 		NewBaseURL string `json:"new_base_url"`
+		Confirm    string `json:"confirm"` // see writeScopeErr
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -105,17 +106,18 @@ func (s *Server) retargetTaskHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.engine.decInflight(id)
 	}
-	res, staleCount, err := s.RetargetTask(r.Context(), id, oldHost, newBaseURL)
+	res, staleCount, err := s.RetargetTask(r.Context(), id, oldHost, newBaseURL, req.Confirm)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeScopeErr(w, 400, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{
+	rev := s.revokeEgress(s.operatorName(r), "task retargeted", id)
+	writeJSON(w, 200, withRevocation(map[string]any{
 		"task_id":       id,
 		"old_host":      res.OldHost,
 		"new_host":      res.NewHost,
 		"updated_goal":  res.UpdatedGoal,
 		"stale_intents": staleCount,
 		"retargeted":    res,
-	})
+	}, rev))
 }

@@ -127,7 +127,10 @@ func (t *Traffic) SignalsWithOptions(ctx context.Context, opts SignalOptions) (S
 	if port != "" {
 		displayHost = net.JoinHostPort(hostName, port)
 	}
-	cacheKey := displayHost + "|" + fmt.Sprintf("%v", includeSub)
+	scope, scopeArgs := scopeSQL(ctx, "e.task_id")
+	whereSQL += ` AND ` + scope
+	whereArgs = append(whereArgs, scopeArgs...)
+	cacheKey := displayHost + "|" + fmt.Sprintf("%v", includeSub) + "|" + scopeKeyOf(ctx)
 
 	t.sigCacheMu.Lock()
 	cacheGen := t.sigCacheGen
@@ -144,11 +147,8 @@ func (t *Traffic) SignalsWithOptions(ctx context.Context, opts SignalOptions) (S
 		}
 	}
 
-	q := `SELECT e.id, lower(e.host), e.method, COALESCE(e.url_template, ''), e.url, e.status, COALESCE(e.content_type, ''),
-COALESCE(b.req_head, ''), substr(b.req_body, 1, ?), COALESCE(b.resp_head, ''), substr(b.resp_body, 1, ?)
-FROM exchanges e
-LEFT JOIN exchange_bodies b ON b.id = e.id
-WHERE ` + whereSQL + ` ORDER BY e.ts DESC, e.rowid DESC LIMIT ?`
+	q := pageWithBodies(`e.id, lower(e.host), e.method, COALESCE(e.url_template, ''), e.url, e.status, COALESCE(e.content_type, ''),
+COALESCE(b.req_head, ''), substr(b.req_body, 1, ?), COALESCE(b.resp_head, ''), substr(b.resp_body, 1, ?)`, whereSQL, `e.ts DESC, e.rowid DESC`)
 	args := make([]any, 0, 2+len(whereArgs)+1)
 	args = append(args, signalMaxBodyParse, signalMaxBodyParse)
 	args = append(args, whereArgs...)
@@ -1505,7 +1505,7 @@ func detectReflectedParams(id, method, tmpl, mime string, params []paramPair, re
 }
 
 func (t *Traffic) signalsTool() actool.CoreTool {
-	return actool.Build(actool.Spec{
+	return t.buildScoped(actool.Spec{
 		Name: "traffic_signals",
 		Description: "Run deterministic passive vulnerability detectors over already-recorded HTTP traffic for a host. " +
 			"Surfaces deduplicated high-signal leads (reflected parameters and context, SQL/template/stack-trace error disclosures, " +

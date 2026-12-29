@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bufio"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -44,7 +45,7 @@ func TestRawHTTPInterimResponseAndFraming(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		_, _ = readWireRequest(conn)
 		_, _ = io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 	}()
 	res, err := DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
@@ -238,7 +239,7 @@ func TestRawHTTPStrictContentLengthAndHeadLimit(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		_, _ = readWireRequest(conn)
 		head := "HTTP/1.1 200 OK\r\nX-Big: " + strings.Repeat("a", maxRawHeadBytes) + "\r\n\r\n"
 		_, _ = io.WriteString(conn, head)
 	}()
@@ -259,7 +260,7 @@ func TestRawHTTPStrictContentLengthAndHeadLimit(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		_, _ = readWireRequest(conn)
 		_, _ = io.WriteString(conn, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(bigBody), bigBody))
 	}()
 	res, err = DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln2.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
@@ -282,7 +283,7 @@ func TestRawHTTPCancellationAndPartialTimeout(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				_, _ = io.ReadAll(c)
+				_, _ = http.ReadRequest(bufio.NewReader(c))
 				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
 				time.Sleep(5 * time.Second)
 			}(conn)
@@ -436,7 +437,7 @@ func TestRawHTTPResponseLostKeepsSendProgress(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_, _ = io.ReadAll(conn)
+		_, _ = readWireRequest(conn)
 		conn.Close()
 	}()
 	res, err := DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
@@ -459,5 +460,66 @@ func TestRacePerRequestSendCheckIsInvoked(t *testing.T) {
 	}
 	if _, err := RaceHTTP(context.Background(), RaceHTTPRequest{Requests: reqs}, (&net.Dialer{}).DialContext); err == nil || !strings.Contains(err.Error(), "denied") || called == 0 {
 		t.Fatalf("per-request SendCheck not enforced: err=%v called=%d", err, called)
+	}
+}
+
+func TestRawHTTPChunkedEndSplitAcrossReads(t *testing.T) {
+	for _, body := range []string{"2\r\nok\r\n0\r\n\r\n", "2\r\nok\r\n0\r\nX-Trailer: a\r\n\r\n"} {
+		// Whatever the split, progress kept from the first read must not hide
+		// the end of the body: the connection stays open, so no EOF rescues it.
+		for cut := 0; cut < len(body); cut++ {
+			complete, next := chunkedProgressAt([]byte(body[:cut]), 0)
+			if complete {
+				t.Fatalf("%q reported complete", body[:cut])
+			}
+			if complete, _ = chunkedProgressAt([]byte(body), next); !complete {
+				t.Fatalf("end not recognized after a read split at %d of %q", cut, body)
+			}
+		}
+	}
+}
+
+// MaybeSent is set per attempt, and never on one whose bytes stayed here.
+func TestRaceHTTPMarksOnlyAttemptsThatSentBytes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c); c.Close() }()
+		}
+	}()
+	url := "http://" + ln.Addr().String() + "/"
+	dials := 0
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials++; dials == 2 {
+			return nil, errors.New("refused")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	res, err := RaceHTTP(context.Background(), RaceHTTPRequest{Single: &RawHTTPRequest{URL: url}, Count: 3}, dial)
+	if err == nil || len(res.Attempts) != 3 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	for i, want := range []bool{true, false, false} {
+		if a := res.Attempts[i]; a.MaybeSent != want || len(a.RequestHead) == 0 {
+			t.Errorf("attempt %d: MaybeSent=%v, want %v", i, a.MaybeSent, want)
+		}
+	}
+	// Sent in full and never answered: every attempt is marked.
+	res, err = RaceHTTP(context.Background(), RaceHTTPRequest{Single: &RawHTTPRequest{URL: url, TimeoutMS: 200}}, (&net.Dialer{}).DialContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range res.Attempts {
+		if !a.MaybeSent || a.StatusCode != 0 {
+			t.Errorf("unanswered attempt %d: MaybeSent=%v status=%d", i, a.MaybeSent, a.StatusCode)
+		}
 	}
 }

@@ -158,7 +158,7 @@ func TestTrafficMessagesToolDirection(t *testing.T) {
 	if out := toolText(t, tr, "traffic_messages", `{"id":"`+id+`","direction":"sideways"}`); !strings.Contains(out, "direction must be") {
 		t.Fatalf("bad direction output:\n%s", out)
 	}
-	if out := toolText(t, tr, "traffic_messages", `{"id":"nope","direction":"c2s"}`); !strings.Contains(out, "No c2s stream messages") {
+	if out := toolText(t, tr, "traffic_messages", `{"id":"nope","direction":"c2s"}`); !strings.Contains(out, "traffic record not found") {
 		t.Fatalf("empty filtered output:\n%s", out)
 	}
 }

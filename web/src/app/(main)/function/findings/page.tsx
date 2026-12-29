@@ -20,6 +20,7 @@ import {
 import { toast } from "sonner";
 
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
+import { BulkConfirmFixed } from "@/components/retest-proposal";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { Button } from "@/components/ui/button";
@@ -47,6 +48,7 @@ import { formatShortDateTime } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { updateQuery } from "@/lib/navigation";
 import { setVisibleInterval } from "@/lib/polling";
+import { proposalTargets } from "@/lib/proof-recording";
 import { statusMeta } from "@/lib/status";
 import type {
   ActiveFindingRetest,
@@ -690,6 +692,26 @@ export default function FindingsPage() {
     [bulkBusy, loadAssetTree, loadFlat, selectedIds, view, company],
   );
 
+  // Reload every list a confirmed retest may have changed.
+  const reloadAfterDecisions = (ids: string[]) => {
+    dispatch({ type: "selection/changed", ids, selected: false });
+    if (view === "grouped") {
+      void refreshGroups();
+      for (const [key, group] of Object.entries(groupFindingsRef.current)) {
+        if (group.loaded) void loadGroup(key, group.page, group.pageSize);
+      }
+    } else {
+      void loadFlat();
+      if (view === "asset") void loadAssetTree();
+    }
+    api
+      .findingStats(company)
+      .then((s) => dispatch({ type: "statsRefreshed", stats: s }))
+      .catch(() => {
+        // The list reload remains valid even if the aggregate refresh fails.
+      });
+  };
+
   // Inline editable buffer: the expanded row's name/category/severity, initialized from the row on expand and cleared on collapse.
   // Only one row expands at a time, so one buffer suffices.
   // FindingsTable's onEditChange takes a SetStateAction (it uses functional updates); the reducer applies it to the current buffer.
@@ -729,7 +751,8 @@ export default function FindingsPage() {
         const updated = await api.updateFinding(f.finding_id, {
           name: edit.name.trim(),
           vulnclass: edit.vulnclass.trim(),
-          severity: edit.severity,
+          // Sent only when changed: the server refuses a severity it cannot read.
+          ...(edit.severity !== f.severity ? { severity: edit.severity } : {}),
         });
         setFindings((cur) =>
           cur.map((x) =>
@@ -819,6 +842,10 @@ export default function FindingsPage() {
     { label: t("High"), value: stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
     { label: t("Medium"), value: stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
     { label: t("Low"), value: stats.low, tone: "text-slate-500", icon: InfoIcon },
+    ...(stats.info ? [{ label: t("Info severity"), value: stats.info, tone: "text-slate-500", icon: InfoIcon }] : []),
+    ...(stats.unrecognized
+      ? [{ label: t("Unrecognized severity"), value: stats.unrecognized, tone: "text-amber-500", icon: InfoIcon }]
+      : []),
   ];
 
   // The "current filter" count in the export dialog: both views share the same filters, only the counting source differs.
@@ -1109,6 +1136,14 @@ export default function FindingsPage() {
                     ))}
                   </SelectContent>
                 </Select>
+                <BulkConfirmFixed
+                  findings={proposalTargets(
+                    view === "grouped" ? Object.values(groupFindings).flatMap((group) => group.items) : flat.items,
+                    selectedIds,
+                  )}
+                  selectedCount={selectedIds.size}
+                  onDone={reloadAfterDecisions}
+                />
               </div>
             )}
             <Button size="sm" variant="outline" onClick={() => dispatch({ type: "exportOpened" })}>
@@ -1428,6 +1463,13 @@ export default function FindingsPage() {
                   <RadioGroupItem id="export-format-json" value="json" /> JSON (.json)
                 </label>
               </RadioGroup>
+              {exportDialog.format === "md-zip" && (
+                <p className="text-xs text-amber-600 dark:text-amber-400">
+                  {t(
+                    "The ZIP holds the raw requests and responses of the evidence, cookies and tokens included: check it before handing it over.",
+                  )}
+                </p>
+              )}
             </div>
           </div>
 

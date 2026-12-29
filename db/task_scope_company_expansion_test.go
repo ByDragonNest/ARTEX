@@ -27,7 +27,8 @@ func TestAddAgentScopeUnderDeclaredCompanyIsNotExpansion(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(task.ID)) })
 
-	if _, err := assets.AddAgentScope(task.ID, "company", fmt.Sprint(companyID), "declared", "manual"); err != nil {
+	// Approved by a person: a company link nobody approved covers nothing.
+	if _, err := assets.AddOperatorScope(task.ID, "company", fmt.Sprint(companyID), "declared"); err != nil {
 		t.Fatal(err)
 	}
 

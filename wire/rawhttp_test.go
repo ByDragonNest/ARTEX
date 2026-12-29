@@ -2,11 +2,13 @@ package wire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,9 +59,11 @@ func TestDoRawHTTPPreservesWireBytesAndResponseHeaders(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		data, _ := io.ReadAll(conn)
+		data, open := readWireRequest(conn)
 		received <- data
+		if !open {
+			return
+		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Dup: a\r\nx-dup: b\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 	}()
 	req := RawHTTPRequest{
@@ -98,8 +102,37 @@ func TestDoRawHTTPPreservesWireBytesAndResponseHeaders(t *testing.T) {
 	}
 }
 
-// rawRaceServer accepts n plaintext connections, reads each complete request
-// (the client half-closes after its last byte), and writes a short 200 reply.
+// readWireRequest reads one request, framed by its last Content-Length. Like a
+// Node server, it reports open=false when the client has closed its write side,
+// in which case the caller must not answer.
+func readWireRequest(conn net.Conn) (data []byte, open bool) {
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 4096)
+	for {
+		if head, body, ok := strings.Cut(string(data), "\r\n\r\n"); ok {
+			want := 0
+			for _, line := range strings.Split(head, "\r\n") {
+				if name, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, "content-length") {
+					want, _ = strconv.Atoi(strings.TrimSpace(value))
+				}
+			}
+			if len(body) >= want {
+				break
+			}
+		}
+		n, err := conn.Read(buf)
+		data = append(data, buf[:n]...)
+		if err != nil {
+			return data, false
+		}
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	n, err := conn.Read(buf)
+	return append(data, buf[:n]...), !errors.Is(err, io.EOF)
+}
+
+// rawRaceServer accepts n plaintext connections, reads each complete request,
+// and writes a short 200 reply unless the client half-closed.
 func rawRaceServer(t *testing.T, n int) (string, <-chan []byte, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -117,9 +150,11 @@ func rawRaceServer(t *testing.T, n int) (string, <-chan []byte, func()) {
 				return
 			}
 			defer conn.Close()
-			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-			data, _ := io.ReadAll(conn)
+			data, open := readWireRequest(conn)
 			got <- data
+			if !open {
+				return
+			}
 			body := "ok"
 			_, _ = io.WriteString(conn, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Test: yes\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body))
 		}()

@@ -88,9 +88,11 @@ COALESCE(b.req_head, ''), substr(b.req_body, 1, ?)
 FROM exchanges e
 LEFT JOIN exchange_bodies b ON b.id = e.id
 WHERE lower(e.host) = ?`
+	scope, scopeArgs := scopeSQL(ctx, "e.task_id")
+	q += ` AND ` + scope
 	// Read at most surfaceMaxBodyParse+1 bytes in SQL so oversized inline bodies
 	// are not transferred across the driver and still trip the <= limit check.
-	args := []any{surfaceMaxBodyParse + 1, hostName}
+	args := append([]any{surfaceMaxBodyParse + 1, hostName}, scopeArgs...)
 	if port != "" {
 		authority := net.JoinHostPort(hostName, port)
 		var prefixes []string
@@ -319,7 +321,7 @@ func sortedCappedStrings(m map[string]bool, capN int) []string {
 }
 
 func (t *Traffic) surfaceTool() actool.CoreTool {
-	return actool.Build(actool.Spec{
+	return t.buildScoped(actool.Spec{
 		Name: "traffic_surface",
 		Description: "Summarize already-recorded HTTP traffic for a host grouped by (method, url_template). " +
 			"Returns deduplicated routes, hit counts, HTTP status codes, content types, query/body parameter names, " +

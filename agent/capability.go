@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -71,7 +72,7 @@ func isCapabilityNode(n *db.Node) (capabilityPayload, bool) {
 
 func (t *ToolSet) recordCapability() actool.CoreTool {
 	return t.writeExpTool("record_capability",
-		"Record an exploitation capability (held, required by an open goal, or closed/unreachable) in the exploitation capability ledger. A capability is a power the operator has obtained over the target (an actor can now do an action on an object), not a permission granted to this agent: scope, constraints and the intercept gate remain the agent's permission model. Evidence and confidence are mandatory; held capabilities without a proving finding/fact/traffic reference are stored as unverified and cannot satisfy a goal.",
+		"Record an exploitation capability (held, required by an open goal, or closed/unreachable) in the exploitation capability ledger. A capability is a power the operator has obtained over the target (an actor can now do an action on an object), not a permission granted to this agent: scope, constraints and the intercept gate remain the agent's permission model. Evidence and confidence are mandatory; held capabilities without a proving finding/fact/traffic reference are stored as unverified. A capability never proves a goal by itself: prove_goal needs one of its proving_ids to be a fact or finding of this task that would prove the goal on its own. traffic_refs must exist in this task and never prove a goal.",
 		obj(map[string]any{
 			"status":       map[string]any{"type": "string", "enum": []string{"held", "required", "closed"}, "description": "held (acquired), required (needed by open goal), or closed (proven unreachable)"},
 			"holder":       str("actor/principal holding or needing the capability (e.g. member_session, edge_peer)"),
@@ -85,7 +86,7 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 			"traffic_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional: proving traffic IDs"},
 			"close_reason": str("required when status=closed"),
 		}, "holder", "verb", "object", "evidence", "confidence"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Status       string            `json:"status"`
 				Holder       string            `json:"holder"`
@@ -121,14 +122,22 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 
 			provingIDs := pidList(a.ProvingIDs)
 			validProving := make([]int64, 0, len(provingIDs))
+			provesSomething := false // a capability among them is lineage, not proof
 			for _, pidv := range provingIDs {
 				n, err := t.ts.GetNodeWithSources(pidv)
 				if err != nil || n == nil || (n.Kind != db.KindFinding && n.Kind != db.KindFact) {
 					return actool.Errorf(fmt.Sprintf("proving_id %d must be an existing finding or fact node", pidv)), nil
 				}
 				validProving = append(validProving, pidv)
+				if _, isCap := isCapabilityNode(n); !isCap {
+					provesSomething = true
+				}
 			}
-			verified := len(validProving) > 0 || len(a.TrafficRefs) > 0
+			unknownRefs, err := t.unknownTrafficRefs(ctx, a.TrafficRefs)
+			if err != nil {
+				return actool.Errorf("traffic_refs could not be checked (" + err.Error() + "); nothing was recorded"), nil
+			}
+			verified := len(unknownRefs) == 0 && (provesSomething || len(a.TrafficRefs) > 0)
 			if status != "held" {
 				verified = false
 			}
@@ -158,18 +167,52 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			var linkErr error
 			for _, provID := range validProving {
-				_ = t.ts.Link(provID, db.RelDerivedFrom, id)
+				linkErr = errors.Join(linkErr, t.ts.Link(provID, db.RelDerivedFrom, id))
 			}
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"id":       id,
 				"status":   status,
 				"verified": verified,
 				"holder":   p["holder"],
 				"verb":     p["verb"],
 				"object":   p["object"],
-			})
+			}
+			if len(unknownRefs) > 0 {
+				out["unknown_traffic_refs"] = unknownRefs
+			}
+			if linkErr != nil {
+				out["link_error"] = linkErr.Error()
+			}
+			return jsonResult(out)
 		})
+}
+
+// unknownTrafficRefs returns the cited traffic ids this task has no record of.
+// Without a capture to ask, none of them is known.
+func (t *ToolSet) unknownTrafficRefs(ctx context.Context, refs []string) ([]string, error) {
+	if len(refs) == 0 || t.taskTrafficChecker == nil {
+		return refs, nil
+	}
+	taskID := t.taskID
+	if taskID <= 0 {
+		var err error
+		if taskID, err = t.ts.TaskID(); err != nil {
+			return nil, err
+		}
+	}
+	var unknown []string
+	for _, ref := range refs {
+		ok, err := t.taskTrafficChecker(ctx, taskID, strings.TrimSpace(ref))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			unknown = append(unknown, ref)
+		}
+	}
+	return unknown, nil
 }
 
 func (t *ToolSet) checkIntentCapabilities(it intentItem) (warning string, err error) {

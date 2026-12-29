@@ -8,6 +8,7 @@ import { RotateCcwIcon } from "lucide-react";
 
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { Markdown } from "@/components/markdown";
+import { RetestProposalBadge } from "@/components/retest-proposal";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +19,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { FindingRetest } from "@/lib/types";
+import { visibleText } from "@/lib/visible-text";
 
 const statusLabels = {
   pending: t("Waiting to start"),
@@ -28,6 +30,19 @@ const statusLabels = {
 };
 const verdictLabels = { reproduced: t("Still reproducible"), fixed: t("Fixed"), inconclusive: t("Inconclusive") };
 
+// A "fixed" verdict the operator rejected no longer reads as fixed.
+function retestLabel(r: FindingRetest) {
+  if (r.decision === "rejected") return t("Not fixed");
+  return r.status === "completed" && r.verdict ? verdictLabels[r.verdict] : statusLabels[r.status];
+}
+
+function decidedBy(r: FindingRetest) {
+  return {
+    name: visibleText(r.decided_by ?? ""),
+    time: r.decided_at ? new Date(r.decided_at).toLocaleString(intlLocale) : "—",
+  };
+}
+
 function active(r: FindingRetest) {
   return r.status === "pending" || r.status === "running";
 }
@@ -37,11 +52,14 @@ export function FindingRetestPanel({
   findingName,
   readOnly = false,
   onCompleted,
+  proposedRetestId,
 }: {
   findingId: string;
   findingName?: string;
   readOnly?: boolean;
   onCompleted?: () => void;
+  /** The retest whose "fixed" verdict waits for the operator. */
+  proposedRetestId?: number;
 }) {
   const [items, setItems] = React.useState<FindingRetest[] | null>(null);
   const [error, setError] = React.useState("");
@@ -66,12 +84,14 @@ export function FindingRetestPanel({
     }
   }, [findingId, onCompleted]);
 
+  // A change of the proposal means a decision or a new result: read the history again.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: proposedRetestId only triggers the read.
   React.useEffect(() => {
     void load();
     return () => {
       requestSeq.current++;
     };
-  }, [load]);
+  }, [load, proposedRetestId]);
 
   React.useEffect(() => {
     if (error || !items?.some(active)) return;
@@ -134,10 +154,9 @@ export function FindingRetestPanel({
                   <Badge
                     variant={item.status === "completed" && item.verdict === "reproduced" ? "destructive" : "secondary"}
                   >
-                    {item.status === "completed" && item.verdict
-                      ? verdictLabels[item.verdict]
-                      : statusLabels[item.status]}
+                    {retestLabel(item)}
                   </Badge>
+                  {item.id === proposedRetestId ? <RetestProposalBadge /> : null}
                   <span className="text-muted-foreground text-xs">
                     #{item.id} · {new Date(item.created_at).toLocaleString(intlLocale)}
                   </span>
@@ -149,22 +168,29 @@ export function FindingRetestPanel({
                     <span className="text-muted-foreground text-xs">{t("Conversation deleted")}</span>
                   )}
                 </div>
+                {item.decision ? (
+                  <p className="wrap-anywhere text-muted-foreground text-xs">
+                    {item.decision === "confirmed"
+                      ? t("Confirmed by {name} on {time}", decidedBy(item))
+                      : t("Rejected by {name} on {time}", decidedBy(item))}
+                  </p>
+                ) : null}
                 {item.status === "completed" && item.summary ? (
-                  <p className="whitespace-pre-wrap break-words text-sm">{item.summary}</p>
+                  <p className="whitespace-pre-wrap break-words text-sm">{visibleText(item.summary)}</p>
                 ) : null}
                 {item.error ? (
-                  <p className="whitespace-pre-wrap break-words text-destructive text-sm">{item.error}</p>
+                  <p className="whitespace-pre-wrap break-words text-destructive text-sm">{visibleText(item.error)}</p>
                 ) : null}
                 {item.notes ? (
                   <p className="whitespace-pre-wrap break-words text-muted-foreground text-xs">
-                    {t("Notes: {notes}", { notes: item.notes })}
+                    {t("Notes: {notes}", { notes: visibleText(item.notes) })}
                   </p>
                 ) : null}
                 {item.status === "completed" && item.evidence ? (
                   <details className="min-w-0">
                     <summary className="cursor-pointer text-sm">{t("Retest evidence")}</summary>
                     <div className="mt-3 overflow-x-auto">
-                      <Markdown text={item.evidence} />
+                      <Markdown text={visibleText(item.evidence)} />
                     </div>
                   </details>
                 ) : null}

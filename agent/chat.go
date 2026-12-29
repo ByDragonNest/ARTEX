@@ -36,11 +36,13 @@ type ChatAgent struct {
 	window         int
 	proxyAddr      string
 	proxyCACert    string
+	proxySource    func() (addr, caCert string) // overrides the two above when set
 	webSearch      WebSearchOpts
 	guard          *guard.Guard // optional; nil disables intercept hooks for chat
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	wireRuntime    WireRuntime  // RawHTTP of the retester; nil = not offered
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -69,9 +71,18 @@ func (c *ChatAgent) maxTokens() int {
 	return c.maxTokensFn()
 }
 
+// SetWireRuntime installs the live recorder of the raw HTTP tool. Only the
+// finding retester gets it. Call it before the agent is shared.
+func (c *ChatAgent) SetWireRuntime(rt WireRuntime) { c.wireRuntime = rt }
+
 // SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
 // CA cert it trusts (empty addr = direct). Kept for parity with the other agents.
 func (c *ChatAgent) SetProxy(addr, caCert string) { c.proxyAddr, c.proxyCACert = addr, caCert }
+
+// SetProxySource makes every turn read the proxy and CA anew, so that a chat
+// agent built earlier never keeps an old global proxy. Call it before the
+// agent is shared.
+func (c *ChatAgent) SetProxySource(f func() (addr, caCert string)) { c.proxySource = f }
 
 // SetWebSearch selects the web_search backend for the chat agent (off by default).
 func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
@@ -129,6 +140,11 @@ func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyC
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	if !isOrchestrationChatAgent(agentKey) && agentKey != "reporter" && !noSandbox {
 		tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
+	}
+	// The retester repeats a finding's evidence, so it gets RawHTTP and nothing
+	// else of the wire tools: no RaceHTTP, and no other chat gets either.
+	if agentKey == db.FindingRetestAgentKey && !noSandbox && wireToolsUsable(ctx) {
+		tools = append(tools[:len(tools):len(tools)], NewToolSet(nil, agentKey).rawHTTPTool())
 	}
 	return tools, def, cleanup
 }
@@ -216,13 +232,20 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// agents (auto) receive only the orchestration/domain tools wired by
 	// AugmentTools / ToolResolve.
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	if c.wireRuntime != nil && agentKey == db.FindingRetestAgentKey {
+		ctx = WithWireRuntime(ctx, c.wireRuntime)
+	}
 	noSandbox := SandboxContextMissing(ctx)
-	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert, noSandbox)
+	proxyAddr, proxyCACert := c.proxyAddr, c.proxyCACert
+	if c.proxySource != nil {
+		proxyAddr, proxyCACert = c.proxySource()
+	}
+	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, proxyAddr, proxyCACert, noSandbox)
 	defer cleanup()
 
 	var bashEnv []string
 	if !isOrchestrationChatAgent(agentKey) {
-		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
+		bashEnv = proxyEnvForOwner(proxyAddr, proxyCACert, TrafficTaskID(ctx)) // Bash subcommands go through the proxy + trust the CA by default
 	}
 
 	systemPrompt := chatSystem(agentKey, c.workDir, sessionWorkDir)

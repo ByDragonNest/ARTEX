@@ -19,7 +19,17 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { useBroadScopeConfirm } from "@/components/broad-scope-confirm";
+import {
+  ApprovedScopeDetails,
+  type ProposalChoice,
+  ScopeBadges,
+  ScopeKeptTasks,
+  ScopeProposals,
+  ScopeRemovalTasks,
+} from "@/components/company-scope-review";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -60,15 +70,25 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useQueryState } from "@/hooks/use-query-state";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import {
+  approvedScopeRules,
+  type FrozenScopeTask,
+  frozenScopeTasks,
+  isApprovedScope,
+  rebaseScopeText,
+  scopeValue,
+} from "@/lib/company-scope-review";
 import { httpHref } from "@/lib/http-href";
+import { egressViaList } from "@/lib/scope-state";
 import { httpStatusTone } from "@/lib/status";
-import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
+import type { Asset, Company, ScopeRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleText } from "@/lib/visible-text";
 import { useActiveCompanyID } from "@/stores/company/company-store";
 
-import { assetsPageReducer, initialAssetsPageState } from "./_state/assets-page.reducer";
+import { assetsPageReducer, deletionSummary, initialAssetsPageState } from "./_state/assets-page.reducer";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
@@ -129,6 +149,7 @@ export default function AssetsPage() {
   // asset selection & delete
   const selected = state.selection;
   const { ids: deleteIds, open: deleteOpen, deleting } = state.assetDelete;
+  const deletion = deletionSummary(state);
 
   // company delete
   const {
@@ -209,7 +230,11 @@ export default function AssetsPage() {
   // Switching tabs resets query + page + selection, and tab, size and query changes reset the page,
   // inside the reducer. The company switcher lives outside it, so its page reset stays here.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a company change intentionally resets server pagination.
-  React.useEffect(() => dispatch({ type: "pagination/pageChanged", page: 0 }), [companyId]);
+  React.useEffect(() => {
+    dispatch({ type: "pagination/pageChanged", page: 0 });
+    // The company switcher is a filter too: the selection does not outlive it.
+    dispatch({ type: "selection/cleared" });
+  }, [companyId]);
 
   const dslMode = query.trim() !== "";
 
@@ -349,13 +374,7 @@ export default function AssetsPage() {
                       <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
                       <TableCell>
                         {c.scope?.length ? (
-                          <div className="flex flex-wrap gap-1">
-                            {c.scope.map((s, i) => (
-                              <Badge key={i} variant="secondary" className="font-mono text-[11px]">
-                                {s.raw}
-                              </Badge>
-                            ))}
-                          </div>
+                          <ScopeBadges rows={c.scope} />
                         ) : (
                           <span className="text-xs text-muted-foreground">{t("No scope set")}</span>
                         )}
@@ -740,7 +759,20 @@ export default function AssetsPage() {
             <AlertDialogDescription>
               {t("This will permanently delete {count} asset records. This action cannot be undone.", {
                 count: deleteIds.length,
+              })}{" "}
+              {t("Tasks affected: {tasks} · companies affected: {companies}", {
+                tasks: deletion.tasks,
+                companies: deletion.companies,
               })}
+              {deletion.hidden > 0 && (
+                <span className="mt-2 block break-all">
+                  {t("{count} of them are not on this page: {names}", {
+                    count: deletion.hidden,
+                    names: visibleText(deletion.hiddenNames.slice(0, 20).join(", ")),
+                  })}
+                  {deletion.hidden > 20 && " …"}
+                </span>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -966,18 +998,6 @@ function showScopeWarnings(warnings?: string[]) {
   }
 }
 
-function savedScopeRules(company: Company): CompanyScopeRule[] {
-  return (company.scope ?? [])
-    .map((scope) => ({ kind: scope.kind, value: scope.raw.trim() }))
-    .filter((scope) => scope.value);
-}
-
-function savedScopeText(company: Company): string {
-  return savedScopeRules(company)
-    .map((scope) => scope.value)
-    .join("\n");
-}
-
 // Creating a company uses the same right-side drawer as tasks and LLM editing.
 function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
@@ -985,6 +1005,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   const [scopeText, setScopeText] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
+  const { run, dialog } = useBroadScopeConfirm();
 
   const submit = async () => {
     if (!name.trim()) {
@@ -997,7 +1018,11 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
     }
     setBusy(true);
     try {
-      const res = await api.createCompany(name.trim(), parsedScope.rules);
+      let res = {} as Awaited<ReturnType<typeof api.createCompany>>;
+      const saved = await run(async (confirm) => {
+        res = await api.createCompany(name.trim(), parsedScope.rules, confirm);
+      });
+      if (!saved) return;
       const added = res.scope_added ?? 0;
       const invalid = res.scope_invalid ?? 0;
       if (invalid > 0)
@@ -1062,91 +1087,314 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
             {busy ? t("Saving…") : t("Save")}
           </Button>
         </SheetFooter>
+        {dialog}
       </SheetContent>
     </Sheet>
   );
 }
 
-// Edit (overwrite) asset scope dialog
+// Edit asset scope dialog. It works on the scope as it was when opened: the
+// server rejects the save if the approved rules changed since.
 function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
+  const [base, setBase] = React.useState<{ version: string; rows: ScopeRow[] }>({ version: "", rows: [] });
   const [scopeText, setScopeText] = React.useState("");
   const [reason, setReason] = React.useState("");
+  const [choices, setChoices] = React.useState<Record<number, ProposalChoice>>({});
+  const [removal, setRemoval] = React.useState<{ tasks: FrozenScopeTask[]; selected: number[] } | null>(null);
+  const [conflict, setConflict] = React.useState(false);
+  const [changes, setChanges] = React.useState<{ added: string[]; removed: string[] } | null>(null);
+  const [stillProposed, setStillProposed] = React.useState<ScopeRow[]>([]);
+  const [kept, setKept] = React.useState<FrozenScopeTask[]>([]);
   const [busy, setBusy] = React.useState(false);
-  const preservedScopeRules = React.useMemo(() => savedScopeRules(company), [company]);
+  const { run, dialog: confirmDialog } = useBroadScopeConfirm();
+  const approvedRows = React.useMemo(() => base.rows.filter(isApprovedScope), [base]);
+  const proposals = React.useMemo(() => base.rows.filter((row) => !isApprovedScope(row)), [base]);
   const parsedScope = React.useMemo(
-    () => parseCompanyScopeText(scopeText, { preservedRules: preservedScopeRules }),
-    [preservedScopeRules, scopeText],
+    () => parseCompanyScopeText(scopeText, { preservedRules: approvedScopeRules(base.rows) }),
+    [base, scopeText],
   );
 
-  React.useEffect(() => {
-    if (!open) return;
-    setScopeText(savedScopeText(company));
-    setReason("");
-  }, [open, company]);
+  const load = (rows: ScopeRow[], version: string) => {
+    setBase({ version, rows });
+    setScopeText(
+      approvedScopeRules(rows)
+        .map((rule) => rule.value)
+        .join("\n"),
+    );
+    setChoices({});
+    setRemoval(null);
+    setConflict(false);
+    setChanges(null);
+  };
 
-  const submit = async () => {
+  const onOpenChange = (next: boolean) => {
+    if (next) {
+      load(company.scope ?? [], company.scope_version ?? "");
+      setReason("");
+      setStillProposed([]);
+      setKept([]);
+    }
+    setOpen(next);
+  };
+
+  // Fetch the current scope without losing what was typed or chosen.
+  const reload = async () => {
     if (parsedScope.errors.length > 0) {
       toast.error(t("Please fix the invalid asset scope"));
       return;
     }
     setBusy(true);
     try {
-      const res = await api.updateCompanyScope(company.id, parsedScope.rules, reason);
-      const errCount = res.invalid ?? 0;
-      if (errCount > 0) toast.warning(t("Saved; {count} invalid lines", { count: errCount }));
-      else toast.success(t("Scope updated, {count} entries in total", { count: res.added }));
-      showScopeWarnings(res.warnings);
-      setOpen(false);
+      const current = await api.company(company.id);
+      // The server reads the typed lines, so that "https://b.com/" is known to be b.com.
+      const preview = await api.previewCompanyScope(company.id, {
+        scope: parsedScope.rules,
+        reason: "",
+        base_version: current.scope_version,
+        approve_ids: [],
+        discard_ids: [],
+      });
+      const next = rebaseScopeText(scopeText, preview.lines, base.rows, current.scope);
+      const pending = new Set(current.scope.filter((row) => !isApprovedScope(row)).map((row) => row.id));
+      setBase({ version: current.scope_version, rows: current.scope });
+      setScopeText(next.text);
+      setChoices(Object.fromEntries(Object.entries(choices).filter(([id]) => pending.has(Number(id)))));
+      setChanges(next);
+      setConflict(false);
       onSaved();
     } catch (e) {
-      toast.error(t("Save failed: {error}", { error: String((e as Error)?.message ?? e) }));
+      // The form stays blocked: nothing is saved until a reload succeeds.
+      toast.error(t("Could not reload the scope: {error}", { error: String((e as Error)?.message ?? e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = async () => {
+    if (parsedScope.errors.length > 0) {
+      toast.error(t("Please fix the invalid asset scope"));
+      return;
+    }
+    const chosen = (choice: ProposalChoice) =>
+      Object.entries(choices)
+        .filter(([, value]) => value === choice)
+        .map(([id]) => Number(id));
+    const body = {
+      scope: parsedScope.rules,
+      reason,
+      base_version: base.version,
+      approve_ids: chosen("approve"),
+      discard_ids: chosen("discard"),
+    };
+    setBusy(true);
+    try {
+      if (!removal) {
+        const preview = await api.previewCompanyScope(company.id, body);
+        const tasks = frozenScopeTasks(preview.frozen);
+        if (tasks.length > 0) {
+          setRemoval({ tasks, selected: tasks.map((task) => task.id) });
+          return;
+        }
+      }
+      let res = {} as Awaited<ReturnType<typeof api.updateCompanyScope>>;
+      const saved = await run(async (confirm) => {
+        const write = { ...body, remove_task_ids: removal?.selected ?? [], confirm };
+        res = await api.updateCompanyScope(company.id, write);
+      });
+      if (!saved) return;
+      toast.success(
+        t("Scope saved: {added} added, {approved} proposals approved, {removed} removed", {
+          added: res.added,
+          approved: res.approved ?? 0,
+          removed: res.removed.length,
+        }),
+      );
+      const keptTasks = frozenScopeTasks(res.kept_in_tasks);
+      showScopeWarnings(res.warnings);
+      // A removed rule that another row or rule still covers stays reachable.
+      for (const entry of res.removed_from_tasks) {
+        const value = visibleText(entry.value);
+        if (entry.unchecked) {
+          toast.warning(
+            t("Task #{id}: could not check whether {value} is still reachable.", { id: entry.task_id, value }),
+          );
+        } else if (entry.still_open) {
+          toast.warning(
+            t("Task #{id}: {value} stays reachable through {list}", {
+              id: entry.task_id,
+              value,
+              list: egressViaList(entry.still_open),
+            }),
+            { duration: 15_000 },
+          );
+        } else if (entry.panel_tools) {
+          toast.warning(
+            t("Task #{id}: {value} is closed to commands, but panel tools can still reach it.", {
+              id: entry.task_id,
+              value,
+            }),
+            { duration: 15_000 },
+          );
+        }
+      }
+      onSaved();
+      setStillProposed(res.still_proposed);
+      setKept(keptTasks);
+      if (res.still_proposed.length === 0 && keptTasks.length === 0) {
+        setOpen(false);
+        return;
+      }
+      setRemoval(null);
+      // The save is done: a failed read must not be reported as a failed save.
+      try {
+        const current = await api.company(company.id);
+        load(current.scope, current.scope_version);
+      } catch (e) {
+        setConflict(true);
+        toast.error(
+          t("The scope was saved, but it could not be read again: {error}", {
+            error: String((e as Error)?.message ?? e),
+          }),
+        );
+      }
+    } catch (e) {
+      // 409: the scope or a proposal changed; 428: no version was sent.
+      if (e instanceof ApiError && !e.confirm && (e.status === 409 || e.status === 428)) {
+        setRemoval(null);
+        setConflict(true);
+      } else toast.error(t("Save failed: {error}", { error: String((e as Error)?.message ?? e) }));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="h-7">
           {t("Edit")}
         </Button>
       </DialogTrigger>
-      <DialogContent>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("Edit asset scope · {name}", { name: company.name })}</DialogTitle>
           <DialogDescription>
-            {t(
-              "Saving replaces all existing scopes. ICP matches assets exactly; company keywords only serve as agent hints.",
-            )}
+            {t("Saving changes only the rules you approved. A proposal changes only if you approve or discard it.")}
           </DialogDescription>
         </DialogHeader>
-        <FieldGroup className="py-2">
-          <ScopeTextEditor
-            id={`edit-company-scope-${company.id}`}
-            value={scopeText}
-            onValueChange={setScopeText}
-            parsed={parsedScope}
+        {conflict && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {t(
+                "The scope changed since you opened this form. Reload to get the current list; what you typed is kept.",
+              )}
+              <Button variant="outline" size="sm" className="mt-2" onClick={() => void reload()} disabled={busy}>
+                {t("Reload")}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+        {changes && (
+          <Alert>
+            <AlertDescription>
+              {t("Reloaded. Added elsewhere: {added}. Removed elsewhere: {removed}.", {
+                added: visibleText(changes.added.join(", ")) || "-",
+                removed: visibleText(changes.removed.join(", ")) || "-",
+              })}
+            </AlertDescription>
+          </Alert>
+        )}
+        {kept.length > 0 && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              <ScopeKeptTasks tasks={kept} />
+            </AlertDescription>
+          </Alert>
+        )}
+        {stillProposed.length > 0 && (
+          <Alert>
+            <AlertDescription>
+              {t("Already proposed by an agent or ScopeSentry, still not approved: {values}. Approve them?", {
+                values: visibleText(stillProposed.map(scopeValue).join(", ")),
+              })}
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                onClick={() => {
+                  setChoices({
+                    ...choices,
+                    ...Object.fromEntries(stillProposed.map((row) => [row.id, "approve" as const])),
+                  });
+                  setStillProposed([]);
+                }}
+              >
+                {t("Mark them for approval")}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+        {removal ? (
+          <ScopeRemovalTasks
+            tasks={removal.tasks}
+            selected={removal.selected}
+            onToggle={(id) =>
+              setRemoval({
+                ...removal,
+                selected: removal.selected.includes(id)
+                  ? removal.selected.filter((item) => item !== id)
+                  : [...removal.selected, id],
+              })
+            }
           />
-          <Field>
-            <FieldLabel htmlFor="es-reason">{t("Attribution basis (optional)")}</FieldLabel>
-            <Input
-              id="es-reason"
-              placeholder={t("e.g. certificate / whois / ASN evidence")}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
+        ) : (
+          <FieldGroup className="py-2">
+            <ScopeTextEditor
+              id={`edit-company-scope-${company.id}`}
+              value={scopeText}
+              onValueChange={setScopeText}
+              parsed={parsedScope}
+              label={t("Approved by you")}
+              description={t(
+                "One approved rule per line, shown as the normalized value. Removing a line removes the rule. ICP filings and company keywords do not open the network.",
+              )}
             />
-          </Field>
-        </FieldGroup>
+            <ApprovedScopeDetails rows={approvedRows} />
+            <ScopeProposals
+              rows={proposals}
+              choices={choices}
+              onChoose={(id, choice) => {
+                const { [id]: _previous, ...rest } = choices;
+                setChoices(choice ? { ...rest, [id]: choice } : rest);
+              }}
+            />
+            <Field>
+              <FieldLabel htmlFor="es-reason">{t("Attribution basis (optional)")}</FieldLabel>
+              <Input
+                id="es-reason"
+                placeholder={t("e.g. certificate / whois / ASN evidence")}
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </Field>
+          </FieldGroup>
+        )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            {t("Cancel")}
-          </Button>
-          <Button onClick={submit} disabled={busy || parsedScope.errors.length > 0}>
-            {busy ? t("Saving…") : t("Overwrite save")}
+          {removal ? (
+            <Button variant="outline" onClick={() => setRemoval(null)} disabled={busy}>
+              {t("Back")}
+            </Button>
+          ) : (
+            <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
+              {t("Cancel")}
+            </Button>
+          )}
+          <Button onClick={submit} disabled={busy || conflict || parsedScope.errors.length > 0}>
+            {busy ? t("Saving…") : removal ? t("Confirm and save") : t("Save")}
           </Button>
         </DialogFooter>
+        {confirmDialog}
       </DialogContent>
     </Dialog>
   );
@@ -1166,6 +1414,8 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
     setReason("");
   }, [open]);
 
+  const { run, dialog } = useBroadScopeConfirm();
+
   const submit = async () => {
     if (parsedScope.rules.length === 0) {
       toast.error(t("Please enter the scopes to append"));
@@ -1177,10 +1427,15 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
     }
     setBusy(true);
     try {
-      const res = await api.addCompanyScope(company.id, parsedScope.rules, reason);
+      let res = {} as Awaited<ReturnType<typeof api.addCompanyScope>>;
+      const saved = await run(async (confirm) => {
+        res = await api.addCompanyScope(company.id, parsedScope.rules, reason, confirm);
+      });
+      if (!saved) return;
       const errCount = res.invalid ?? 0;
       if (errCount > 0) toast.warning(t("Saved; {count} invalid lines", { count: errCount }));
       else toast.success(t("Appended {count} scopes", { count: res.added }));
+      if (res.approved) toast.info(t("{count} pending proposals approved", { count: res.approved }));
       showScopeWarnings(res.warnings);
       setOpen(false);
       onSaved();
@@ -1232,6 +1487,7 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
             {busy ? t("Saving…") : t("Append")}
           </Button>
         </DialogFooter>
+        {dialog}
       </DialogContent>
     </Dialog>
   );

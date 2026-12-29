@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -205,7 +208,7 @@ func TestTrafficHAREndpointsRoundTripFilterAndErrors(t *testing.T) {
 	}
 
 	// Filtered export by host returns only har-b.example with binary payload preserved as base64.
-	wExp := request(http.MethodGet, "/api/traffic/export/har?host=har-b.example", "")
+	wExp := request(http.MethodGet, "/api/traffic/export/har?host=har-b.example&include_secrets=1", "")
 	if wExp.Code != http.StatusOK {
 		t.Fatalf("GET /api/traffic/export/har status=%d body=%s", wExp.Code, wExp.Body.String())
 	}
@@ -365,5 +368,92 @@ func TestTrafficHARExportNearCapReimportsThroughHTTPHandler(t *testing.T) {
 	wImp := request(http.MethodPost, "/api/traffic/import/har", wExp.Body.String())
 	if wImp.Code != http.StatusOK {
 		t.Fatalf("re-import near-cap export via HTTP status=%d body=%s, want 200", wImp.Code, wImp.Body.String())
+	}
+}
+
+// Only include_secrets=1 keeps the access headers.
+func TestTrafficHARExportIncludeSecretsNeedsExactValue(t *testing.T) {
+	_, request := ingestServer(t)
+	in := `{"log":{"version":"1.2","entries":[{"startedDateTime":"2026-06-01T08:00:00Z",
+"request":{"method":"GET","url":"https://secret-param.example/","headers":[{"name":"Authorization","value":"Bearer test-value"}]},
+"response":{"status":200,"headers":[],"content":{"mimeType":"text/plain"}}}]}}`
+	if w := request(http.MethodPost, "/api/traffic/import/har", in); w.Code != http.StatusOK {
+		t.Fatalf("import status=%d body=%s", w.Code, w.Body.String())
+	}
+	for query, keeps := range map[string]bool{"": false, "?include_secrets=": false, "?include_secrets=true": false, "?include_secrets=yes": false, "?include_secrets=1": true} {
+		w := request(http.MethodGet, "/api/traffic/export/har"+query, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("%q: status=%d", query, w.Code)
+		}
+		if got := strings.Contains(w.Body.String(), "test-value"); got != keeps {
+			t.Errorf("%q: secret in file = %v, want %v", query, got, keeps)
+		}
+	}
+}
+
+// A package whose traffic cannot be read back in full must stop the archive.
+func TestVerifyArchivedTrafficRefusesIncompletePackage(t *testing.T) {
+	payload := t.TempDir()
+	tr, err := traffic.Open(filepath.Join(t.TempDir(), "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	if err := tr.RecordExternal(traffic.ExternalExchange{Method: "GET", URL: "https://archived.example/", Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tr.Search("archived.example", 0, 10)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows = %v err=%v", rows, err)
+	}
+	if err := tr.AssignTask(rows[0].ID, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.ExportTasks([]string{"7"}, filepath.Join(payload, "traffic")); err != nil {
+		t.Fatal(err)
+	}
+	pack := func() (string, string) {
+		path := filepath.Join(t.TempDir(), "task.tar.zst")
+		_, _, checksum, err := writeTaskArchivePackage(path, payload, &pgdb.TaskArchiveSnapshot{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path, checksum
+	}
+	path, checksum := pack()
+	if inventory, err := verifyArchivedTraffic(path, checksum, 1); err != nil || inventory.Exchanges() != 1 {
+		t.Fatalf("good package: %v", err)
+	}
+	if _, err := verifyArchivedTraffic(path, checksum, 2); err == nil {
+		t.Error("a package with fewer exchanges than exported passed")
+	}
+	if err := os.Remove(filepath.Join(payload, "traffic", "streams.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	path, checksum = pack()
+	if _, err := verifyArchivedTraffic(path, checksum, 1); err == nil {
+		t.Error("a package without the stream rows passed")
+	}
+}
+
+// An interruption during the check leaves the unpacked traffic where the next
+// start removes it.
+func TestInterruptedPackageCheckLeavesNoTraffic(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(taskArchiveRoot(dataDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := newVerifyDir(taskArchivePath(dataDir, 3, "7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "traffic.json"), []byte("cookies"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverTaskArchiveStages(dataDir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("unpacked traffic left on disk: %v", err)
 	}
 }

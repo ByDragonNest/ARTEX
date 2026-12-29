@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -18,7 +19,7 @@ import (
 // Bounds on the audit tail this endpoint reads. The file grows for the whole
 // task lifetime, so the reader must not load it whole.
 const (
-	egressTailBytes  = 256 << 10
+	egressTailBytes  = 512 << 10 // a connection writes two records
 	egressMaxEntries = 100
 )
 
@@ -30,6 +31,7 @@ const taskEgressScopeErrorLabel = "The task scope could not be read; see the ser
 type taskEgressResponse struct {
 	SandboxMode      string                   `json:"sandbox_mode"`
 	Domains          []string                 `json:"domains"`
+	ExactDomains     []string                 `json:"exact_domains"`
 	CIDRs            []string                 `json:"cidrs"`
 	AllowRuleCount   int                      `json:"allow_rule_count"`
 	ScopeError       string                   `json:"scope_error"`
@@ -56,10 +58,11 @@ func (s *Server) taskEgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := taskEgressResponse{
-		SandboxMode: s.sandboxMode,
-		Domains:     []string{},
-		CIDRs:       []string{},
-		Entries:     []sandbox.EgressLogEntry{},
+		SandboxMode:  s.sandboxMode,
+		Domains:      []string{},
+		ExactDomains: []string{},
+		CIDRs:        []string{},
+		Entries:      []sandbox.EgressLogEntry{},
 	}
 	pg := s.m.PG()
 	info, scopeErr := taskSandboxRunInfoChecked(pg, s.m.dir, id)
@@ -70,6 +73,9 @@ func (s *Server) taskEgress(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(info.ScopeDomains) > 0 {
 		resp.Domains = info.ScopeDomains
+	}
+	if len(info.ExactDomains) > 0 {
+		resp.ExactDomains = info.ExactDomains
 	}
 	if len(info.ScopeCIDRs) > 0 {
 		resp.CIDRs = info.ScopeCIDRs
@@ -161,9 +167,48 @@ func tailEgressLogN(dataDir, taskID string, maxEntries int) (written bool, size 
 		}
 		entries = append(entries, e)
 	}
+	entries = dropFinishedOpens(entries)
 	if len(entries) > maxEntries {
 		entries = entries[len(entries)-maxEntries:]
 		truncated = true
 	}
 	return
+}
+
+// dropFinishedOpens removes the "open" record of each connection that also has
+// its final record, so it is listed once and does not halve the history. What
+// stays "open" is still running or was cut.
+func dropFinishedOpens(entries []sandbox.EgressLogEntry) []sandbox.EgressLogEntry {
+	type conn struct {
+		host         string
+		port         int
+		ip, protocol string
+	}
+	open := map[conn][]int{}
+	finished := make([]bool, len(entries))
+	for i, e := range entries {
+		k := conn{e.Host, e.Port, e.ResolvedIP, e.Protocol}
+		switch e.Decision {
+		case sandbox.EgressDecisionOpen:
+			open[k] = append(open[k], i)
+		case "allow", "allow_adb", "deny_adb", sandbox.EgressDecisionError:
+			// Only plain HTTP can fail after "open": CONNECT and SOCKS5 log
+			// it once the connection is made.
+			if e.Decision == sandbox.EgressDecisionError && !strings.HasSuffix(e.Protocol, "http") {
+				continue
+			}
+			// The latest one: an older record without an end was cut and must
+			// not take the end of a newer connection.
+			if q := open[k]; len(q) > 0 {
+				finished[q[len(q)-1]], open[k] = true, q[:len(q)-1]
+			}
+		}
+	}
+	out := entries[:0]
+	for i, e := range entries {
+		if !finished[i] {
+			out = append(out, e)
+		}
+	}
+	return out
 }

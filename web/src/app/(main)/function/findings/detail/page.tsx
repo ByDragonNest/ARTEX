@@ -14,6 +14,7 @@ import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingSummary } from "@/components/finding-summary";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
+import { RetestProposalNotice } from "@/components/retest-proposal";
 import { ScrollToEndArea } from "@/components/scroll-to-bottom-button";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -333,6 +334,13 @@ function FindingDetailInner({ id, contextTaskId, backHref }: { id: string; conte
             </div>
           )}
         </div>
+        {finding.retest_proposal && !finding.inherited && (
+          <RetestProposalNotice
+            key={finding.retest_proposal.retest_id}
+            proposal={finding.retest_proposal}
+            onDecided={load}
+          />
+        )}
         {finding.report_stale && (
           <Alert className="border-amber-500/40 bg-amber-500/5">
             <TriangleAlertIcon className="text-amber-700 dark:text-amber-400" />
@@ -367,7 +375,12 @@ function FindingDetailInner({ id, contextTaskId, backHref }: { id: string; conte
           readOnly={finding.inherited}
           onChanged={load}
         />
-        <FindingRetestPanel findingId={id} readOnly={finding.inherited} onCompleted={load} />
+        <FindingRetestPanel
+          findingId={id}
+          readOnly={finding.inherited}
+          onCompleted={load}
+          proposedRetestId={finding.retest_proposal?.retest_id}
+        />
       </TabsContent>
       <TabsContent value="report" className="wrap-anywhere min-w-0">
         <DetailedReport report={preview} />

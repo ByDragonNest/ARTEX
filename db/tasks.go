@@ -61,6 +61,8 @@ type Task struct {
 	// is separate from TargetGate: the gate stays on and block rules still
 	// refuse. false (default) = every request waits for an operator.
 	Turbo bool `json:"turbo"`
+	// EndReason is tasks.end_reason (see EndReasonBudget and PauseOwner*).
+	EndReason string `json:"-"`
 	// CoverageEnabled is the master switch of the "asset coverage" feature (default true). When false:
 	// do not compute/show test coverage, do not auto-accumulate task_scope (source=auto), do not open
 	// add_task_scope/list_untested_assets to the agent, and do not inject the coverage block into the
@@ -167,9 +169,13 @@ func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSe
 // TaskCreateOptions contains the task data that must be committed atomically
 // with the task/exploration row.
 type TaskCreateOptions struct {
-	Name                 string // optional task name; empty=unnamed
-	CategoryID           *int64
-	SourceTaskIDs        []int64
+	Name          string // optional task name; empty=unnamed
+	CategoryID    *int64
+	SourceTaskIDs []int64
+	// SourcesTrustedBy is who made the source links with the right to see the
+	// sources (the operator's name, or "agent"). Empty: the links wait for the
+	// operator's confirmation and share nothing beyond the same customer (D-21).
+	SourcesTrustedBy     string
 	CompanyIDs           []int64
 	LLMProfileIDs        []int64
 	TimeoutSeconds       int
@@ -217,6 +223,9 @@ type TaskCreateOptions struct {
 	// caller task itself holds operator-approved links to; with no task caller
 	// nothing is auto-approved (#841, review 6154399166).
 	CompanyScopeCallerID int64
+	// Credentials are the test accounts declared at creation (#3), stored in the
+	// same transaction: the task exists with all of them or not at all.
+	Credentials []TaskCredentialInput
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -230,6 +239,9 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
+	if err := checkTaskCredentials(opts.Credentials); err != nil {
+		return nil, err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -332,7 +344,7 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 			return nil, err
 		}
 	}
-	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
+	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs, opts.SourcesTrustedBy); err != nil {
 		return nil, err
 	}
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs, !opts.CompanyScopeByAgent, opts.CompanyScopeCallerID); err != nil {
@@ -344,9 +356,9 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
 		return nil, err
 	}
-	if t.Turbo {
-		if err := promoteTaskScopeForTurboTx(tx, t.ID); err != nil {
-			return nil, err
+	for i, c := range opts.Credentials {
+		if _, err := upsertTaskCredential(tx, t.ID, c); err != nil {
+			return nil, fmt.Errorf("save the credential in row %d: %w", i+1, err)
 		}
 	}
 	if len(opts.LLMProfileIDs) == 0 {
@@ -422,6 +434,8 @@ SELECT count(*) FROM inserted`, taskID, companyIDs, src, approvedByOperator, gra
 		return fmt.Errorf("%w: one or more companies do not exist", ErrTaskCompanyNotFound)
 	}
 
+	// Only the companies the operator approved for this task are linked: an
+	// asset attached to a task is read by its agents.
 	// Updating task_ids fires sync_task_asset_links, which first creates generic
 	// source rows. The provenance upsert must therefore run afterwards so the
 	// company name and creation-time reason remain visible to operators.
@@ -431,7 +445,7 @@ SET task_ids=CASE
     WHEN $1=ANY(task_ids) THEN task_ids
     ELSE array_append(task_ids, $1)
 END
-WHERE company_id=ANY($2::bigint[])`, taskID, companyIDs); err != nil {
+WHERE company_id=ANY($2::bigint[])`, taskID, grantIDs); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`
@@ -504,15 +518,15 @@ ORDER BY ids.id`, companyIDs, callerTaskID)
 	return out, rows.Err()
 }
 
-func insertTaskRelations(tx *sql.Tx, taskID int64, sourceIDs []int64) error {
+func insertTaskRelations(tx *sql.Tx, taskID int64, sourceIDs []int64, trustedBy string) error {
 	seen := map[int64]bool{}
 	for _, sourceID := range sourceIDs {
 		if sourceID <= 0 || sourceID == taskID || seen[sourceID] {
 			return fmt.Errorf("invalid or duplicate source task id %d", sourceID)
 		}
 		seen[sourceID] = true
-		res, err := tx.Exec(`INSERT INTO task_relations(task_id, source_task_id)
-SELECT $1, id FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID)
+		res, err := tx.Exec(`INSERT INTO task_relations(task_id, source_task_id, trusted, trusted_by, trusted_at)
+SELECT $1, id, $3::text<>'', $3::text, CASE WHEN $3::text<>'' THEN now() END FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID, trustedBy)
 		if err != nil {
 			return err
 		}
@@ -539,12 +553,12 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(task_mode,'goal'), COALESCE(coverage_profile,''), COALESCE(coverage_risk_classes,'[]'::jsonb), turbo`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate, COALESCE(task_mode,'goal'), COALESCE(coverage_profile,''), COALESCE(coverage_risk_classes,'[]'::jsonb), turbo, COALESCE(end_reason,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
 	var rawRiskClasses []byte
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.TaskMode, &t.CoverageProfile, &rawRiskClasses, &t.Turbo); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate, &t.TaskMode, &t.CoverageProfile, &rawRiskClasses, &t.Turbo, &t.EndReason); err != nil {
 		return nil, err
 	}
 	if len(rawRiskClasses) > 0 {
@@ -654,13 +668,15 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 			return nil, err
 		}
 	}
-	if patch.Turbo != nil && *patch.Turbo {
-		if err := promoteTaskScopeForTurboTx(tx, id); err != nil {
-			return nil, err
-		}
-	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	// After the commit: nothing in the chats may keep the task's switch from
+	// being stored. Asking for off again retries it.
+	if patch.Turbo != nil && !*patch.Turbo {
+		if err := d.revokeTaskChatTurbo(id, patch.ChangedBy, patch.ClientIP); err != nil {
+			return task, fmt.Errorf("%w: %v", ErrChatTurboNotRevoked, err)
+		}
 	}
 	return task, nil
 }
@@ -704,6 +720,13 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Pla
 		return nil, err
 	}
 	return task, nil
+}
+
+// TaskExists reports whether a task is there, live or archived: archiving sets
+// deleted_at too, and only deleting the archive removes the row.
+func (d *DB) TaskExists(id int64) (exists bool, err error) {
+	err = d.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND (deleted_at IS NULL OR archived_at IS NOT NULL))`, id).Scan(&exists)
+	return exists, err
 }
 
 // GetTask returns one alive task (nil if not found/deleted).
@@ -907,7 +930,8 @@ deletable AS (
   SELECT a.id
   FROM assets a
   JOIN candidate_assets c ON c.id=a.id
-  WHERE NOT EXISTS (
+  -- A company's asset outlives any task: it is detached, never deleted.
+  WHERE a.company_id IS NULL AND NOT EXISTS (
     SELECT 1 FROM tasks t
     WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
   ) AND NOT EXISTS (
@@ -955,6 +979,9 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
+		return result, err
+	}
+	if err := revokeInheritedTurbo(tx, 0, id, "system", ""); err != nil {
 		return result, err
 	}
 	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {

@@ -459,7 +459,7 @@ class WafCheckTests(unittest.TestCase):
             elif update == "exploration":
                 manifest["tables"]["explorations"][0]["id"] = 60
             elif update == "version":
-                manifest["format_version"] = 4
+                manifest["format_version"] = 5
             else:
                 manifest["task_id"] = True if update == "bool" else 1 << 63
             with self.subTest(update=update):
@@ -467,6 +467,14 @@ class WafCheckTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(result.stdout)
                 self.assertNotIn("W01", result.stderr)
+
+    def test_current_archive_format_attributes_a_task(self):
+        for version in (3, 4):
+            with self.subTest(version=version):
+                manifest = self.manifest(41, 51, ("W01", {}))
+                manifest["format_version"] = version
+                result = self.manifest_cli(manifest)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_legacy_archive_cannot_attribute_a_task(self):
         for version in (1, 2):

@@ -120,6 +120,8 @@ type kubeTask struct {
 	proxyPod       string
 	proxyUID       string
 	proxyIP        string // ClusterIP of the per-task proxy Service
+	// applied is the policy of the proxy pod, nil for an adopted task.
+	applied *taskPolicy
 	// verified is set once this process has applied the task's policies and
 	// probed its network; adopted tasks (Recover) are re-checked on first use.
 	verified bool
@@ -128,7 +130,7 @@ type kubeTask struct {
 type kubeTaskLock struct {
 	sync.Mutex
 	refs    int
-	deletes int // Deletes done under this lock, so a queued exec does not resurrect the task
+	deletes int // Deletes and Kills done under this lock, so a queued exec does not run after one
 }
 
 // KubernetesBackend implements Backend by creating per-task worker and egress-proxy
@@ -143,9 +145,13 @@ type KubernetesBackend struct {
 	// delete and recreate each other's pods. Entries are reference counted and
 	// removed when unused.
 	locks map[string]*kubeTaskLock
+	// kills counts the Kills and Deletes of each task, for the commands that
+	// hold no lock while they run.
+	kills map[string]uint64
 	// never: prefixes no task scope may open (neverCIDRs, ClusterCIDRs, API
 	// server, NAT64 forms of ProxyDeniedCIDRs).
-	never []netip.Prefix
+	never     []netip.Prefix
+	revisions revisionBook
 }
 
 // DefaultProxyDeniedCIDRs mirrors the proxy's default-denied IPv4 prefixes that a
@@ -293,6 +299,7 @@ func NewKubernetesBackend(cfg KubeConfig) (*KubernetesBackend, error) {
 		cfg:        cfg,
 		tasks:      map[string]*kubeTask{},
 		locks:      map[string]*kubeTaskLock{},
+		kills:      map[string]uint64{},
 		never:      never,
 	}, nil
 }
@@ -601,8 +608,8 @@ func (b *KubernetesBackend) basePodSpec() map[string]any {
 
 func (b *KubernetesBackend) neverList() string { return joinPrefixes(b.never) }
 
-func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (map[string]any, error) {
-	raw, err := json.Marshal(denyRules)
+func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, pol *taskPolicy) (map[string]any, error) {
+	raw, err := json.Marshal(pol.deny)
 	if err != nil {
 		// Never fall back to an empty list: that widens egress by starting the
 		// proxy with no block rules. Fail the setup instead.
@@ -619,8 +626,6 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 		"imagePullPolicy": b.cfg.ImagePullPolicy,
 		"env": []any{
 			map[string]any{"name": "ARTEX_TASK_ID", "value": kt.taskID},
-			map[string]any{"name": "ARTEX_SCOPE_DOMAINS", "value": strings.Join(scopeDomains, ",")},
-			map[string]any{"name": "ARTEX_SCOPE_CIDRS", "value": strings.Join(scopeCIDRs, ",")},
 			map[string]any{"name": "ARTEX_PROXY_PORT", "value": strconv.Itoa(DefaultProxyPort)},
 			map[string]any{"name": "ARTEX_SOCKS_PORT", "value": strconv.Itoa(DefaultSocksPort)},
 			map[string]any{"name": "ARTEX_EGRESS_LOG_PATH", "value": "/audit/egress.jsonl"},
@@ -647,6 +652,10 @@ func (b *KubernetesBackend) proxyPodObj(name string, kt *kubeTask, scopeDomains,
 	spec["volumes"] = []any{map[string]any{
 		"name": "data", "persistentVolumeClaim": map[string]any{"claimName": b.cfg.DataClaim},
 	}}
+	ctr := spec["containers"].([]any)[0].(map[string]any)
+	for _, kv := range pol.scopeEnv() {
+		ctr["env"] = append(ctr["env"].([]any), map[string]any{"name": kv[0], "value": kv[1]})
+	}
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
@@ -1067,11 +1076,15 @@ func (b *KubernetesBackend) cleanupTask(ctx context.Context, hash string) (found
 	return found, nil
 }
 
-func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*kubeTask, error) {
+func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, pol *taskPolicy) (*kubeTask, error) {
 	unlock, deleted := b.lockTask(taskID)
 	defer unlock()
 	if deleted {
-		return nil, fmt.Errorf("%w: task %s was deleted", ErrNotFound, taskID)
+		return nil, fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, taskID)
+	}
+	// A newer policy may have arrived while this request waited.
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return nil, err
 	}
 
 	kt := &kubeTask{taskID: taskID, hash: kubeTaskHash(taskID)}
@@ -1079,7 +1092,8 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		cp := *cur
 		kt = &cp
 	}
-	sh := sha256Hex(scopeFingerprint(scopeDomains, scopeCIDRs, denyRules))
+	// No proxy route here (Exec refuses one): the hash holds no credential.
+	sh := sha256Hex(pol.fingerprint())
 	proxyOK, err := b.podAlive(ctx, kt.proxyPod, kt.proxyUID)
 	workerOK := false
 	if err == nil {
@@ -1103,7 +1117,7 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		// the volume and survives.
 		log.Printf("[runner] task %s: replacing worker pod %s created with landlock=%q for configured %q", taskID, kt.workerPod, kt.workerLandlock, b.LandlockMode())
 	}
-	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keepWorker, scopeDomains, scopeCIDRs, denyRules); err != nil {
+	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keepWorker, pol); err != nil {
 		// Leave nothing half-built behind, even when ctx was cancelled.
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -1119,12 +1133,13 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 		return nil, err
 	}
 	kt.verified = true
+	kt.applied = pol
 	kt.workerLandlock = b.LandlockMode()
 	b.setTask(taskID, kt)
 	return kt, nil
 }
 
-func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh string, keepProxy, keepWorker bool, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) error {
+func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh string, keepProxy, keepWorker bool, pol *taskPolicy) error {
 	b.prepareDirs(kt.taskID)
 	name := func(prefix string) string { return prefix + kt.hash }
 
@@ -1132,7 +1147,7 @@ func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh stri
 	if err := b.applyPolicy(ctx, b.workerPolicyObj(name("artex-w-"), kt)); err != nil {
 		return fmt.Errorf("worker network policy: %w", err)
 	}
-	if err := b.applyPolicy(ctx, b.proxyPolicyObj(name("artex-p-"), kt, scopeCIDRs)); err != nil {
+	if err := b.applyPolicy(ctx, b.proxyPolicyObj(name("artex-p-"), kt, pol.cidr)); err != nil {
 		return fmt.Errorf("proxy network policy: %w", err)
 	}
 
@@ -1180,7 +1195,7 @@ func (b *KubernetesBackend) setupTask(ctx context.Context, kt *kubeTask, sh stri
 	if !keepProxy {
 		kt.scopeHash = sh
 		n := kubePodName("artex-p-", kt.hash, kt.proxyPod)
-		obj, err := b.proxyPodObj(n, kt, scopeDomains, scopeCIDRs, denyRules)
+		obj, err := b.proxyPodObj(n, kt, pol)
 		if err != nil {
 			return err
 		}
@@ -1361,9 +1376,22 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 	if err := ValidateExecRequest(&req); err != nil {
 		return ExecResponse{}, err
 	}
-	req.ScopeCIDRs = b.scopeForCluster(req.ScopeCIDRs)
+	pol, err := b.kubePolicy(req.Egress, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	if err != nil {
+		return ExecResponse{}, err
+	}
+	if pol.proxied() || (req.Egress != nil && len(req.Egress.Route.Exceptions) > 0) {
+		return ExecResponse{}, fmt.Errorf("%w: %w: the Kubernetes backend has no global proxy route", ErrBadRequest, ErrUnsupported)
+	}
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return ExecResponse{}, err
+	}
 	start := time.Now()
-	kt, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules)
+	// Taken before any wait: a Kill from here on stops this command too.
+	kills := b.killCount(taskID)
+	killed := func() bool { return b.killCount(taskID) != kills }
+	errStopped := fmt.Errorf("%w: the task was stopped while the command was starting or running", ErrNotFound)
+	kt, err := b.ensureTask(ctx, taskID, pol)
 	if err != nil {
 		if errors.Is(err, ErrWorkerPolicy) {
 			// The wrapper refused to start the command because the node cannot
@@ -1377,11 +1405,21 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
 	execCtx, cancel := context.WithTimeout(ctx, timeout+12*time.Second)
 	defer cancel()
+	if killed() {
+		return ExecResponse{}, errStopped
+	}
 	execStart := time.Now()
 	stdout, stderr, truncated, code, err := b.podExec(execCtx, kt.workerPod, kubeExecArgv(req, kt.proxyIP, b.LandlockMode()), MaxOutputBytes)
 	if err != nil {
 		// The command may still run (cancelled, stream broken, read limit hit).
 		return ExecResponse{}, errors.Join(err, b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+	}
+	if killed() {
+		// It may have started after the Kill: end what it left behind.
+		if err := b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID); err != nil {
+			return ExecResponse{}, err
+		}
+		return ExecResponse{}, errStopped
 	}
 	// Same rule as DockerBackend: artex-exec-wrap exits 124 when it enforces
 	// timeout_ms, but the command can exit 124 itself. Only the wrapper's timeout
@@ -1401,7 +1439,27 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		TimedOut:   timedOut,
 		DurationMS: time.Since(start).Milliseconds(),
 		ProxyHosts: []string{kt.proxyIP},
+
+		EgressRevision: pol.revision,
 	}, b.LandlockMode()), nil
+}
+
+// Boot identifies this run of the runner to its clients.
+func (b *KubernetesBackend) Boot() string { return b.revisions.bootID() }
+
+// stopCommands stops the execs of the task accepted so far. The caller holds
+// the task lock.
+func (b *KubernetesBackend) stopCommands(taskID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.locks[taskID].deletes++ // the caller holds a reference: the entry exists
+	b.kills[taskID]++
+}
+
+func (b *KubernetesBackend) killCount(taskID string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.kills[taskID]
 }
 
 // Kill terminates every worker-uid process in the task's worker pod (PID 1 excluded)
@@ -1420,12 +1478,18 @@ func (b *KubernetesBackend) Kill(ctx context.Context, taskID string) error {
 func (b *KubernetesBackend) killWorker(ctx context.Context, taskID, uid string) error {
 	unlock, _ := b.lockTask(taskID)
 	defer unlock()
+	if uid == "" {
+		// A Kill of the task, not the cleanup of one command: queued execs must
+		// not run after it, nor those that arrive while it runs.
+		b.stopCommands(taskID)
+		defer b.stopCommands(taskID)
+	}
 	kt := b.getTask(taskID)
 	if kt == nil || kt.workerPod == "" {
 		if uid != "" {
 			return nil
 		}
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return b.deleteUntrackedWorkers(ctx, taskID)
 	}
 	if uid != "" && kt.workerUID != uid {
 		return nil
@@ -1448,6 +1512,94 @@ func (b *KubernetesBackend) killWorker(ctx context.Context, taskID, uid string) 
 	return nil
 }
 
+// deleteUntrackedWorkers removes worker pods labelled for a task this process
+// does not track. "Not found" is answered only when the cluster has none. The
+// caller holds the task lock.
+func (b *KubernetesBackend) deleteUntrackedWorkers(ctx context.Context, taskID string) error {
+	var pods struct {
+		Items []kubePod `json:"items"`
+	}
+	if err := b.do(ctx, http.MethodGet, b.nsPath("pods")+taskSelector(kubeTaskHash(taskID)), nil, &pods); err != nil {
+		return err
+	}
+	found := false
+	for _, p := range pods.Items {
+		if p.Metadata.Labels[LabelComponent] != ComponentWorker {
+			continue
+		}
+		found = true
+		if _, err := b.deletePodAndWait(context.WithoutCancel(ctx), p.Metadata.Name, p.Metadata.UID); err != nil {
+			return err
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+	}
+	return nil
+}
+
+// kubePolicy is requestPolicy with the scope CIDRs this cluster can honour.
+func (b *KubernetesBackend) kubePolicy(spec *EgressSpec, domains, cidrs []string, deny []DenyRule) (*taskPolicy, error) {
+	pol, err := requestPolicy(spec, domains, cidrs, deny)
+	if err != nil {
+		return nil, err
+	}
+	pol.cidr = b.scopeForCluster(pol.cidr)
+	return pol, nil
+}
+
+// Features lists what this backend supports beyond the original contract: no
+// global proxy route.
+func (b *KubernetesBackend) Features() []string {
+	return []string{FeatureEgressSpec, FeatureEgressUpdate}
+}
+
+// UpdateEgress revokes by deleting the task's pods: there is no way to replace
+// the proxy under a running worker. The next command creates both again.
+func (b *KubernetesBackend) UpdateEgress(ctx context.Context, taskID string, spec *EgressSpec) (EgressUpdateResponse, error) {
+	if err := kubeTaskID(taskID); err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	if spec == nil {
+		return EgressUpdateResponse{}, fmt.Errorf("%w: egress is required", ErrBadRequest)
+	}
+	// A proxy route is accepted here: the pods go either way.
+	pol, err := b.kubePolicy(spec, nil, nil, nil)
+	if err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), egressUpdateTimeout)
+	defer cancel()
+	unlock, _ := b.lockTask(taskID)
+	defer unlock()
+	if err := b.revisions.accept(taskID, pol); err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	done := func(outcome string) (EgressUpdateResponse, error) {
+		return EgressUpdateResponse{Outcome: outcome, Revision: pol.revision}, nil
+	}
+	if kt := b.getTask(taskID); kt != nil && kt.applied != nil {
+		if kt.applied.fingerprint() == pol.fingerprint() {
+			return done(EgressUnchanged)
+		}
+		if pol.widens(kt.applied) {
+			return done(EgressWidened)
+		}
+	}
+	found, err := b.cleanupTask(ctx, kubeTaskHash(taskID))
+	if err != nil {
+		return EgressUpdateResponse{}, fmt.Errorf("%w: %w", ErrEgressOpen, err)
+	}
+	b.setTask(taskID, nil)
+	if !found {
+		return done(EgressRecorded)
+	}
+	return done(EgressClosed)
+}
+
 // Delete removes the task's pods, proxy service and network policies, keeping the
 // workspace directory on the volume. Objects are found by label, so a task this
 // process does not track (failed setup, lost state) is still cleaned up. Policies
@@ -1458,15 +1610,14 @@ func (b *KubernetesBackend) Delete(ctx context.Context, taskID string) error {
 	}
 	unlock, _ := b.lockTask(taskID)
 	defer unlock()
+	b.stopCommands(taskID)
+	defer b.stopCommands(taskID)
 	tracked := b.getTask(taskID) != nil
 	found, err := b.cleanupTask(ctx, kubeTaskHash(taskID))
 	if err != nil {
 		return err
 	}
 	b.setTask(taskID, nil)
-	b.mu.Lock()
-	b.locks[taskID].deletes++ // this call holds a reference: the entry exists
-	b.mu.Unlock()
 	if !found && !tracked {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}

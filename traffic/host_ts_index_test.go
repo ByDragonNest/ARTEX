@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ VALUES (?,?,?,'GET','/','http://x/',200,'text/html',0,0,'/')`, fmt.Sprintf("benc
 	}
 	b.Run("search", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := tr.query("big.example", "", "", 0, 3); err != nil {
+			if _, err := tr.query(context.Background(), "big.example", "", "", 0, 3); err != nil {
 				b.Fatal(err)
 			}
 		}

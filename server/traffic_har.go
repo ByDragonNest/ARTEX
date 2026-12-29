@@ -90,7 +90,8 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 // exportTrafficHAR exports recorded traffic matching the query filters as an
 // application/json HAR 1.2 document in stable chronological order. Entry and
 // total-byte caps are enforced and reported via both X-ARTEX-HAR-* headers and
-// HAR 1.2 custom fields (_truncated, _truncatedReason, _totalMatched).
+// HAR 1.2 custom fields (_truncated, _truncatedReason, _totalMatched). The
+// values of cookie, token and key headers are removed unless include_secrets=1.
 func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
@@ -110,7 +111,8 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	}
 	pq.Hosts = hosts
 	pq.MatchNone = q.Get("company") != "" && len(hosts) == 0
-	doc, meta, err := tr.ExportHAR(pq, traffic.HARExportOptions{CreatorVersion: BuildVersion})
+	// Only the exact value keeps the secrets.
+	doc, meta, err := tr.ExportHAR(pq, traffic.HARExportOptions{CreatorVersion: BuildVersion, IncludeSecrets: q.Get("include_secrets") == "1"})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

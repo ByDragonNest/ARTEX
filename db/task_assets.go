@@ -105,8 +105,11 @@ FROM tasks task
 JOIN assets asset ON asset.id=$2 AND task.id=ANY(asset.task_ids)
 WHERE task.id=$1 AND task.deleted_at IS NULL
 ON CONFLICT (task_id, asset_id) DO UPDATE
-SET source=EXCLUDED.source,
-    source_summary=EXCLUDED.source_summary,
+-- The operator's own attach is never rewritten by a later registration: it
+-- is what lets the task read a company asset.
+SET source=CASE WHEN task_asset_links.source='manual' THEN task_asset_links.source ELSE EXCLUDED.source END,
+    source_summary=CASE WHEN task_asset_links.source='manual' AND EXCLUDED.source<>'manual'
+        THEN task_asset_links.source_summary ELSE EXCLUDED.source_summary END,
     source_node_id=COALESCE(EXCLUDED.source_node_id, task_asset_links.source_node_id)`
 	var result sql.Result
 	if s.tx != nil {
@@ -130,7 +133,8 @@ SET source=EXCLUDED.source,
 // RegisterTaskAssetScopes accepts the same structured scope rules as enterprise
 // assets. The entire request is atomic: invalid input or any storage failure
 // leaves both global assets and task scope unchanged.
-func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) (TaskAssetScopeMutation, error) {
+// confirm is the operator's approval of a broad domain (see ScopeConfirmError).
+func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput, confirm ...string) (TaskAssetScopeMutation, error) {
 	mutation := TaskAssetScopeMutation{Requested: len(inputs)}
 	if taskID <= 0 {
 		return mutation, fmt.Errorf("%w: task id must be positive", ErrTaskAssetInvalid)
@@ -138,19 +142,21 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 	if len(inputs) == 0 {
 		return mutation, fmt.Errorf("%w: scope is required", ErrTaskAssetInvalid)
 	}
-	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
-		return mutation, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+	parsed, err := ParseTaskAssetScopes(inputs)
+	if err != nil {
+		return mutation, err
 	}
-	parsed := make([]ParsedScope, 0, len(inputs))
-	for index, input := range inputs {
-		rule, err := ParseScopeInput(input)
-		if err != nil {
-			return mutation, fmt.Errorf("%w: scope entry %d is invalid: %v", ErrTaskAssetInvalid, index+1, err)
+	for _, rule := range parsed {
+		if rule.Kind != "domain" {
+			continue
 		}
-		parsed = append(parsed, rule)
-	}
-	if err := validateParsedScopeBounds(parsed); err != nil {
-		return mutation, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+		_, broad, err := ValidScopeDomain(rule.Domain)
+		if err != nil {
+			return mutation, err
+		}
+		if err := confirmBroadScope(rule.Domain, broad, strings.Join(confirm, " "), true); err != nil {
+			return mutation, err
+		}
 	}
 
 	tx, err := s.db.Begin()
@@ -253,6 +259,33 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 		return mutation, err
 	}
 	return mutation, nil
+}
+
+// ParseTaskAssetScopes normalizes the entries of "Add test assets" as they will
+// be stored, so a preview shows exactly what saving opens. Domains pass the same
+// validator as task scope rows.
+func ParseTaskAssetScopes(inputs []ScopeInput) ([]ParsedScope, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("%w: scope is required", ErrTaskAssetInvalid)
+	}
+	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+	}
+	parsed := make([]ParsedScope, 0, len(inputs))
+	for index, input := range inputs {
+		rule, err := ParseScopeInput(input)
+		if err == nil && rule.Kind == "domain" {
+			rule.Domain, _, err = ValidScopeDomain(rule.Domain)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: scope entry %d is invalid: %v", ErrTaskAssetInvalid, index+1, err)
+		}
+		parsed = append(parsed, rule)
+	}
+	if err := validateParsedScopeBounds(parsed); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+	}
+	return parsed, nil
 }
 
 // AttachAssetsToTask associates existing global assets with one live task and
@@ -386,7 +419,7 @@ WITH context AS (
     SELECT source.id, source.exploration_id, true
     FROM task_relations relation
     JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-    WHERE relation.task_id=$1
+    WHERE relation.task_id=$1 AND `+sharedRelationSQL+`
 )
 SELECT intent.id, asset.id, asset.type,
        CASE asset.type

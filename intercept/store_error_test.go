@@ -40,11 +40,15 @@ func TestStoreErrorFailsClosed(t *testing.T) {
 		}
 	}
 	for name, match := range map[string]func(string, []byte) (Decision, bool){
-		"Match":            ic.Match,
-		"MatchBuiltin":     ic.MatchBuiltin,
-		"MatchPersistence": ic.MatchPersistence,
+		"Match":              ic.Match,
+		"MatchBuiltin":       ic.MatchBuiltin,
+		"MatchPersistence":   ic.MatchPersistence,
+		"MatchAssetDeletion": ic.MatchAssetDeletion,
 	} {
 		tool := "Bash"
+		if name == "MatchAssetDeletion" {
+			tool = AssetDeletionTool
+		}
 		if name == "MatchPersistence" {
 			tool = "create_mcp"
 		}

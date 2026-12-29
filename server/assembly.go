@@ -90,6 +90,9 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
+			if externalToolsWithheld(ctx) {
+				all = nil
+			}
 			for _, m := range all {
 				if !m.Enabled {
 					continue
@@ -134,16 +137,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context
 					continue
 				}
 				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					handleMCPToolsListError(m, err, pg.UpdateMCPHealth, logMCPFailure, log.Printf)
+				ts, ok := listMCPTools(ctx, cl, m, pg.UpdateMCPHealth, pg.SaveMCPTools, shared)
+				if !ok {
 					continue
 				}
-				_ = pg.UpdateMCPHealth(m.ID, true, "")
-				if shared {
-					ts = filterSharedBrowserTools(ts)
-				}
-				syncMCPToolCache(pg.SaveMCPTools, m, ts)
 				for _, t := range ts {
 					// MCP tools return target-influenced content (browser pages, remote
 					// analyses). Flag it in the description (cached prompt + on-demand

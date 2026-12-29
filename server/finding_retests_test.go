@@ -263,12 +263,12 @@ func TestRetestStopsFailuresAndNoVerdict(t *testing.T) {
 	}
 }
 
-func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
+func TestRetestFixedProposesThroughConversation(t *testing.T) {
 	s, fid := newRetestServer(t)
 	var calls atomic.Int32
 	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		if calls.Add(1) == 1 {
-			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works; the normal control remains usable."}`)}}}, "tool_use", llm.Usage{}, nil
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works; the normal control remains usable.","target_reachability":"the target answered 200"}`)}}}, "tool_use", llm.Usage{}, nil
 		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("conclusion saved")}}, "end_turn", llm.Usage{}, nil
 	}})
@@ -278,8 +278,11 @@ func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
 	}
 	waitRetestIdle(t, s)
 	f, err := s.m.pg.GetFinding(fid)
-	if err != nil || f.Status != db.FindingFixed || f.Evidence != "original proof" {
-		t.Fatalf("fixed finding=%+v err=%v", f, err)
+	if err != nil || f.Status != db.FindingPending || f.Evidence != "original proof" {
+		t.Fatalf("finding after a fixed retest=%+v err=%v", f, err)
+	}
+	if p, err := s.m.pg.RetestProposals(t.Context(), []int64{fid}); err != nil || p[fid] == nil {
+		t.Fatalf("no proposal: %v %v", p, err)
 	}
 	// The new manual status is also accepted by the existing update API.
 	w = retestRequest(s.patchFinding, "PATCH", fid, `{"status":"fixed"}`)

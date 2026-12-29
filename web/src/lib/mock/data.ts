@@ -264,9 +264,17 @@ export const companies: Company[] = [
     logo: "",
     asset_count: 18,
     scope: [
-      { id: 1, company_id: 1, kind: "domain", domain: "acme.com", raw: "acme.com", reason: "primary domain" },
-      { id: 2, company_id: 1, kind: "cidr", net: "203.0.113.0/24", raw: "203.0.113.0/24" },
-      { id: 3, company_id: 1, kind: "ip", net: "198.51.100.20", raw: "198.51.100.20" },
+      {
+        id: 1,
+        company_id: 1,
+        kind: "domain",
+        domain: "acme.com",
+        raw: "acme.com",
+        reason: "primary domain",
+        approved: true,
+      },
+      { id: 2, company_id: 1, kind: "cidr", net: "203.0.113.0/24", raw: "203.0.113.0/24", approved: true },
+      { id: 3, company_id: 1, kind: "ip", net: "198.51.100.20", raw: "198.51.100.20", approved: true },
     ],
   },
 ];

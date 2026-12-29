@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -129,10 +131,14 @@ func (s *Server) toolSetFindingStatus() actool.CoreTool {
 			if s.m == nil || s.m.pg == nil {
 				return actool.Errorf("finding store unavailable"), nil
 			}
-			callerTasks := findingCallerTaskIDs(ctx)
+			v, err := s.m.caller(ctx)
+			if err != nil {
+				return actool.Errorf("cannot determine which tasks this run may triage: " + err.Error()), nil
+			}
 			var results []db.FindingStatusBatchResult
-			if len(callerTasks) > 0 {
-				results, err = s.m.pg.SetFindingStatusesWithNotifyForTasks(ctx, ids, status, callerTasks)
+			if v.bound() {
+				// With no task it can name, the store refuses the write.
+				results, err = s.m.pg.SetFindingStatusesWithNotifyForTasks(ctx, ids, status, v.tasks)
 			} else {
 				// Auto's platform-management run has no task binding and may triage
 				// across the global finding list. Any task-bound agent is constrained
@@ -159,40 +165,22 @@ func (s *Server) toolSetFindingStatus() actool.CoreTool {
 
 // toolDeleteAssetsByHost hard-deletes every asset tied to one host (exact match).
 // Platform-level (not a per-task tool): operates on the global, cross-task asset library.
+// Each call takes the built-in human approval (intercept.MatchAssetDeletion).
 func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
-	return wrTool("delete_assets_by_host",
+	return wrTool(intercept.AssetDeletionTool,
 		"Delete assets by exact host: removes the host's domains/subdomains plus the services (service) and endpoints (endpoint) under them.\n"+
 			"host must match exactly (lowercased, whitespace-trimmed); no fuzzy or wildcard matching.\n"+
 			"Passing a root domain (e.g. example.com) also deletes its subdomains and their services/endpoints; passing a subdomain (e.g. a.example.com) or an IP deletes only that host itself and its services/endpoints.\n"+
-			"⚠️ Hard delete, applies to the global asset library (shared across tasks), irreversible.",
+			"⚠️ Hard delete, applies to the global asset library (shared across tasks), irreversible. An operator approves every call.",
 		objSchema(map[string]any{
 			"host": strParam("The host to delete: domain/subdomain/IP. Exact match, e.g. example.com, a.example.com, or 1.2.3.4"),
 		}, "host"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			as := s.assetStore()
-			if as == nil {
-				return actool.Errorf("asset library not initialized"), nil
-			}
-			var a struct {
-				Host string `json:"host"`
-			}
-			_ = json.Unmarshal(in, &a)
-			if strings.TrimSpace(a.Host) == "" {
-				return actool.Errorf("host must not be empty"), nil
-			}
-			counts, err := as.DeleteByHost(a.Host)
+			result, err := s.deleteAssetsByHost(in)
 			if err != nil {
-				return actool.Errorf("delete failed: " + err.Error()), nil
+				return actool.Errorf(err.Error()), nil
 			}
-			var total int64
-			for _, n := range counts {
-				total += n
-			}
-			return jsonResult(map[string]any{
-				"host":            a.Host,
-				"deleted":         total,
-				"deleted_by_type": counts,
-			})
+			return jsonResult(result)
 		})
 }
 
@@ -208,11 +196,14 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, Description, Instructions string }
-			_ = json.Unmarshal(in, &a)
+			if json.Unmarshal(in, &a) != nil {
+				return actool.Errorf("invalid arguments: name, description and instructions must be strings in a JSON object"), nil
+			}
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name (must start with a lowercase letter, only letters/digits/hyphens, max 64)"), nil
 			}
-			if strings.TrimSpace(a.Description) == "" {
+			header := skillHeader{Name: a.Name, Description: a.Description}.clean()
+			if header.Description == "" {
 				return actool.Errorf("description is required"), nil
 			}
 			dirCP, err := resolveSkillDir(s.skillDir, a.Name)
@@ -222,22 +213,21 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			if dirCP.exists {
 				return actool.Errorf("skill already exists: " + a.Name), nil
 			}
-			path := filepath.Join(s.skillDir, a.Name)
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				return actool.Errorf(safeFSErr(err)), nil
+			instructions := a.Instructions
+			if strings.TrimSpace(instructions) == "" {
+				instructions = fmt.Sprintf("## %s\n\n1. \n2. \n3. \n", a.Name)
 			}
-			var b strings.Builder
-			b.WriteString("---\n")
-			fmt.Fprintf(&b, "name: %s\n", a.Name)
-			fmt.Fprintf(&b, "description: %s\n", a.Description)
-			b.WriteString("---\n")
-			if strings.TrimSpace(a.Instructions) != "" {
-				b.WriteString(a.Instructions)
-			} else {
-				fmt.Fprintf(&b, "## %s\n\n1. \n2. \n3. \n", a.Name)
+			if owner := skillNameOwner(s.skillDir, a.Name, a.Name); owner != "" {
+				return actool.Errorf(skillNameTaken(a.Name, owner).Error()), nil
 			}
-			if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(b.String()), 0o644); err != nil {
-				_ = os.RemoveAll(path)
+			content := buildSkillMD(header, instructions)
+			if err := checkNewSkillMD(content, header); err != nil {
+				return actool.Errorf("nothing was written: " + err.Error()), nil
+			}
+			switch err := createSkill(s.skillDir, a.Name, content, nil); {
+			case errors.Is(err, errSkillExists):
+				return actool.Errorf("skill already exists: " + a.Name), nil
+			case err != nil:
 				return actool.Errorf(safeFSErr(err)), nil
 			}
 			return actool.Text("skill created: " + a.Name), nil
@@ -246,44 +236,138 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 
 func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 	return wrTool("update_skill_file",
-		"Write/overwrite one file inside a skill (SKILL.md by default). Used to modify skill content or add scripts/references.",
+		"Write/overwrite one file inside a skill (SKILL.md by default). Used to modify skill content or add scripts/references. A SKILL.md without a readable YAML header and description is refused.",
 		objSchema(map[string]any{
 			"name":    strParam("skill name"),
 			"file":    strParam("relative path (optional, SKILL.md by default, e.g. scripts/run.py)"),
 			"content": strParam("full file content"),
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct{ Name, File, Content string }
-			_ = json.Unmarshal(in, &a)
-			if !validSkillName(a.Name) {
-				return actool.Errorf("invalid skill name"), nil
-			}
-			rel := strings.TrimSpace(a.File)
-			if rel == "" {
-				rel = "SKILL.md"
-			}
-			clean, msg := skillRelPath(rel)
-			if msg != "" {
-				return actool.Errorf("illegal path: " + msg), nil
-			}
-			skillExists, cp, err := resolveSkillFile(s.skillDir, a.Name, clean)
+			a, err := parseSkillFileCall(in)
 			if err != nil {
-				return actool.Errorf("illegal path: invalid path"), nil
+				return actool.Errorf(err.Error()), nil
 			}
-			if !skillExists {
+			if err := checkSkillWrite(a.File, []byte(a.Content)); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if strings.EqualFold(a.File, "SKILL.md") {
+				declared := declaredSkillName([]byte(a.Content), a.Name)
+				if owner := skillNameOwner(s.skillDir, a.Name, declared); owner != "" {
+					return actool.Errorf(skillNameTaken(declared, owner).Error()), nil
+				}
+			}
+			switch err := writeSkillFile(s.skillDir, a.Name, a.File, []byte(a.Content), false); {
+			case errors.Is(err, errSkillNotFound):
 				return actool.Errorf("skill does not exist: " + a.Name), nil
-			}
-			if cp.realPath == cp.realRoot {
+			case errors.Is(err, errPathEscape):
 				return actool.Errorf("illegal path: invalid path"), nil
-			}
-			if err := os.MkdirAll(filepath.Dir(cp.realPath), 0o755); err != nil {
+			case err != nil:
 				return actool.Errorf(safeFSErr(err)), nil
 			}
-			if err := os.WriteFile(cp.realPath, []byte(a.Content), 0o644); err != nil {
-				return actool.Errorf(safeFSErr(err)), nil
-			}
-			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
+			return actool.Text("skill file written: " + a.Name + "/" + a.File), nil
 		})
+}
+
+type skillFileCall struct{ Name, File, Content string }
+
+// parseSkillFileCall reads an update_skill_file call, with File cleaned. The
+// approval card and the write read it the same way.
+func parseSkillFileCall(in json.RawMessage) (skillFileCall, error) {
+	var a skillFileCall
+	if json.Unmarshal(in, &a) != nil {
+		return a, errors.New("invalid arguments: name, file and content must be strings in a JSON object")
+	}
+	if !validSkillName(a.Name) {
+		return a, errors.New("invalid skill name")
+	}
+	rel := strings.TrimSpace(a.File)
+	if rel == "" {
+		rel = "SKILL.md"
+	}
+	clean, msg := skillRelPath(rel)
+	if msg != "" {
+		return a, errors.New("illegal path: " + msg)
+	}
+	a.File = clean
+	return a, nil
+}
+
+func skillNameTaken(name, owner string) error {
+	return fmt.Errorf("nothing was written: the name %q already belongs to the skill %q", name, owner)
+}
+
+// skillApprovalNote is what the approval card of an update_skill_file call adds
+// when SKILL.md would change the name agents call the skill by, or which MCP
+// servers it unlocks or hides.
+func (s *Server) skillApprovalNote(input []byte) string {
+	a, err := parseSkillFileCall(input)
+	if err != nil {
+		return "This call will be refused: " + err.Error()
+	}
+	if !strings.EqualFold(a.File, "SKILL.md") {
+		return ""
+	}
+	if err := checkSkillWrite(a.File, []byte(a.Content)); err != nil {
+		return "This call will be refused: " + err.Error()
+	}
+	declared := declaredSkillName([]byte(a.Content), a.Name)
+	if owner := skillNameOwner(s.skillDir, a.Name, declared); owner != "" {
+		return "This call will be refused: " + skillNameTaken(declared, owner).Error()
+	}
+	var notes []string
+	current := a.Name
+	var before []string
+	if exists, cp, err := resolveSkillFile(s.skillDir, a.Name, a.File); err == nil && exists && cp.exists {
+		content, err := os.ReadFile(cp.realPath)
+		if err != nil {
+			return "The current SKILL.md could not be read, so its name and mcps cannot be compared."
+		}
+		current = declaredSkillName(content, a.Name)
+		if before, err = skillMCPs(cp.realPath); err != nil {
+			return "The current SKILL.md could not be read, so its mcps cannot be compared."
+		}
+	}
+	if current != declared {
+		notes = append(notes, fmt.Sprintf("Skill %q changes the name agents call it by: before %q, after %q.", a.Name, current, declared))
+	}
+	var after []string
+	err = loadSkillCopy([]byte(a.Content), func(dir string) error {
+		after, err = skillMCPs(filepath.Join(dir, "SKILL.md"))
+		return err
+	})
+	if err != nil {
+		return "The mcps of the new SKILL.md could not be read."
+	}
+	list := func(m []string) string {
+		if len(m) == 0 {
+			return "none"
+		}
+		return fmt.Sprintf("%q", m)
+	}
+	if !slices.Equal(before, after) {
+		notes = append(notes, fmt.Sprintf("Skill %q changes its mcps (the MCP servers it unlocks or hides): before %s, after %s.", a.Name, list(before), list(after)))
+	}
+	return strings.Join(notes, "\n")
+}
+
+// skillMCPs reads the mcps of one SKILL.md as the loader does.
+func skillMCPs(skillMD string) ([]string, error) {
+	content, err := os.ReadFile(skillMD)
+	if err != nil {
+		return nil, err
+	}
+	var mcps []string
+	err = loadSkillCopy(content, func(dir string) error {
+		reg, err := loadSkillsConfined(dir)
+		if err != nil {
+			return err
+		}
+		for _, sk := range reg.List() {
+			mcps = sk.MCPs
+		}
+		return nil
+	})
+	return mcps, err
 }
 
 // ---- custom tools ----
@@ -346,6 +430,9 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if a.Exec, err = unmaskToolExec("", nil, a.Kind, a.Exec); err != nil { // nothing stored: a placeholder is refused
 				return actool.Errorf(err.Error()), nil
 			}
+			if err := refuseToolProxyChange("", nil, a.Exec); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -373,11 +460,83 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 			if a.Exec, err = unmaskToolExec(existing.Kind, existing.Exec, a.Kind, a.Exec); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if err := refuseToolProxyChange(existing.Kind, existing.Exec, a.Exec); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text("custom tool updated: " + a.Key), nil
 		})
+}
+
+// refuseToolProxyChange keeps a tool's own proxy in the operator's hands: that
+// hop leaves past the global proxy, so an agent may not add or change it. It may
+// keep the one already stored, or clear it.
+func refuseToolProxyChange(storedKind string, stored, exec json.RawMessage) error {
+	var e, old map[string]any
+	if json.Unmarshal(exec, &e) != nil {
+		return nil // not an object: it configures no proxy
+	}
+	_ = json.Unmarshal(stored, &old)
+	for k, v := range e {
+		// The runtime decodes the key whatever its case.
+		if !strings.EqualFold(k, "proxy") || v == nil || v == "" {
+			continue
+		}
+		if s, ok := v.(string); ok && k == "proxy" && storedKind == "http" && s == old["proxy"] {
+			continue
+		}
+		return errors.New("exec.proxy: only the operator can set or change a tool's own proxy, from the Tools page")
+	}
+	return nil
+}
+
+// mcpProxySettings lists what in a stdio MCP server's configuration points it at
+// a proxy: the *proxy* environment variables and command line flags.
+func mcpProxySettings(m *db.MCPServer) []string {
+	var out []string
+	env := map[string]any{}
+	_ = json.Unmarshal(m.Env, &env)
+	for k, v := range env {
+		if strings.Contains(strings.ToLower(k), "proxy") && v != "" {
+			out = append(out, fmt.Sprintf("env %s=%v", k, v))
+		}
+	}
+	var args []string
+	_ = json.Unmarshal(m.Args, &args)
+	for i, a := range args {
+		if !strings.HasPrefix(a, "-") || !strings.Contains(strings.ToLower(a), "proxy") {
+			continue
+		}
+		if !strings.Contains(a, "=") && i+1 < len(args) {
+			a += "=" + args[i+1]
+		}
+		out = append(out, "arg "+a)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// refuseMCPProxyChange is refuseToolProxyChange for an MCP server: its proxy
+// settings must stay as stored (none for a new server).
+func (s *Server) refuseMCPProxyChange(m *db.MCPServer) error {
+	var stored []string
+	if m.ID != 0 {
+		all, err := s.m.pg.ListMCP()
+		if err != nil {
+			return err
+		}
+		for _, cur := range all {
+			if cur.ID == m.ID {
+				stored = mcpProxySettings(cur)
+			}
+		}
+	}
+	if !slices.Equal(mcpProxySettings(m), stored) {
+		return errors.New("only the operator can add, change or remove an MCP server's proxy settings, from the MCP management page")
+	}
+	return nil
 }
 
 // ---- MCP health ----
@@ -406,6 +565,9 @@ func formatMCPStatus(servers []*db.MCPServer) string {
 		switch {
 		case m.LastConnectOK != nil && *m.LastConnectOK:
 			status = "connected ok"
+			if note := strings.TrimSpace(coalesceStr(m.LastConnectErr, "")); note != "" {
+				status += " (" + note + ")"
+			}
 		case m.LastConnectOK != nil && !*m.LastConnectOK:
 			errMsg := strings.TrimSpace(coalesceStr(m.LastConnectErr, "connect failed"))
 			if isMCPUnconfiguredErr(errMsg) {
@@ -466,7 +628,9 @@ func mcpSchema(withID bool) map[string]any {
 	required := []string{"name", "transport"}
 	if withID {
 		props["id"] = map[string]any{"type": "integer", "description": "id of the MCP server to modify"}
-		required = []string{"id", "name", "transport"}
+		required = []string{"id"}
+		props["enabled"] = map[string]any{"type": "boolean", "description": updateMCPEnabled}
+		props["insecure"] = map[string]any{"type": "boolean", "description": updateMCPInsecure}
 	}
 	return objSchema(props, required...)
 }
@@ -490,38 +654,42 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 	return wrTool("create_mcp", "Create an MCP server (stdio/http/sse). Its tools must be authorized per agent visibility after creation.",
 		mcpSchema(false),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
-			a.ID = 0
-			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
-				return actool.Errorf("name / transport are required"), nil
-			}
-			if sandboxBlocksStdioMCP(a.toDB()) {
-				return actool.Errorf("stdio MCP runtime profiles must be configured by an administrator while ARTEX_SANDBOX=required; use the MCP management page to register the profile name"), nil
-			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
+			row, err := parseMCPCreate(in)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
+			if sandboxBlocksStdioMCP(row) {
+				return actool.Errorf("stdio MCP runtime profiles must be configured by an administrator while ARTEX_SANDBOX=required; use the MCP management page to register the profile name"), nil
+			}
+			if err := s.refuseMCPProxyChange(row); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id, err := s.m.pg.SaveMCP(row)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, row.Name)), nil
 		})
 }
 
+const updateMCPDescription = "Change an existing MCP server identified by id. Only the fields you send are changed; env keys you do not send are kept, and an empty value removes one. A new destination or a disabled TLS check is refused while the server has stored secrets. When ARTEX_SANDBOX=required, stdio MCP runtime profiles must be registered by an administrator via the MCP management page."
+
+// Field texts of update_mcp: unlike create_mcp, a field left out keeps its value.
+const (
+	updateMCPEnabled  = "whether enabled; omit to keep the current value"
+	updateMCPInsecure = "http: skip TLS certificate verification; omit to keep the current value"
+)
+
 func (s *Server) toolUpdateMCP() actool.CoreTool {
-	return wrTool("update_mcp", "Replace the configuration of an existing MCP server identified by id. When ARTEX_SANDBOX=required, stdio MCP runtime profiles must be registered by an administrator via the MCP management page.",
-		mcpSchema(true),
+	schema := mcpSchema(true)
+	return wrTool("update_mcp", updateMCPDescription,
+		schema,
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
-			if a.ID == 0 {
-				return actool.Errorf("id is required"), nil
-			}
-			if sandboxBlocksStdioMCP(a.toDB()) {
-				return actool.Errorf("stdio MCP runtime profiles must be configured by an administrator while ARTEX_SANDBOX=required; use the MCP management page to register the profile name"), nil
-			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+			if err := s.updateMCP(in); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			var a mcpToolInput
+			_ = json.Unmarshal(in, &a)
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})
 }

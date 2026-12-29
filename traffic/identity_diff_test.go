@@ -256,6 +256,7 @@ func TestDiffIdentityRequestAndToolContract(t *testing.T) {
 		}
 	}
 	var tool actool.CoreTool
+	asTask1(t, tr)
 	for _, candidate := range tr.Tools() {
 		if candidate.Name() == "diff_identity" {
 			tool = candidate

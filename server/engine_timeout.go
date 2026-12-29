@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpolicy"
 )
 
 // Task-level timeout coordinator (see docs/task-timeout-and-settle-design.md §4/§8.5).
@@ -61,7 +62,7 @@ func (e *Engine) inflightCounter(taskID string) *int64 {
 func (e *Engine) beginTaskOperation(taskID string) bool {
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
-	if e.IsDeleting(taskID) {
+	if _, held := e.Held(taskID); held || e.IsDeleting(taskID) {
 		return false
 	}
 	e.runtimeMu.Lock()
@@ -207,7 +208,7 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 		return
 	}
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if _, held := e.Held(t.ID); held || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}
@@ -357,6 +358,10 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 		}
 	}
 
+	// The runs have drained. What is left on the task's context is background work
+	// (the memory summary): no round after the final one would use its result.
+	e.cancelExec(t.ID, agent.AbortTaskEnded)
+
 	// ⑤ one final planner round (task-timeout words, final goal judgment, no new intents).
 	// Circuit breaker: once lifetime spend has already exceeded the task budget plus
 	// its wrap-up reserve, skip the final planner round so an over-budget task never
@@ -381,10 +386,7 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 	// timeout state (a resource limit ended it; no new task status), is marked by an
 	// activity record, and stores tasks.end_reason=budget with the status (read back by
 	// the coverage ledger's completeness; cleared when a revive starts a new run).
-	status := "timeout"
-	if met {
-		status = "done"
-	}
+	status := e.settledStatus(t, met)
 	endReason := ""
 	if budget {
 		endReason = db.EndReasonBudget
@@ -392,6 +394,9 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 			summary := "Task run budget exhausted: forced wrap-up done, task stopped (final state " + status + ")"
 			if hardBudget {
 				summary = "Task run budget exhausted beyond wrap-up reserve: skipped final planner round, task stopped (final state " + status + ")"
+				if e.goalProofPending(ctx, t) {
+					summary += ". A finding with verified proof can close an open goal: raise ARTEX_TASK_BUDGET_TOKENS (or ARTEX_TASK_BUDGET_TURNS, whichever ran out) and restart the task"
+				}
 			}
 			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 		}
@@ -408,6 +413,19 @@ func (e *Engine) settleTaskMarked(ctx context.Context, t *Task, budget bool) {
 	default:
 		log.Printf("[deadline] task %s was already terminal when settling, keeping the original state", t.ID)
 	}
+}
+
+// settledStatus is the terminal state of a settled task. The goals are read
+// again: one may have been reopened or lost its proof while the final round ran.
+func (e *Engine) settledStatus(t *Task, met bool) string {
+	if !met {
+		return "timeout"
+	}
+	if open, err := t.Store.HasOpenGoal(); err != nil || open {
+		log.Printf("[deadline] task %s not completed: a goal is open or the goals cannot be read (%v)", t.ID, err)
+		return "timeout"
+	}
+	return "done"
 }
 
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
@@ -433,10 +451,14 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, budget bool,
 	// Independent ctx (not wired to execCancel, so a pause/hard cancel cannot interrupt this
 	// final round), with Final injecting the task-timeout words.
 	fctx := e.clockCtx(ctx, t, !budget)
+	// A pause cannot cancel this round: it ends the one provider wait it may do.
+	fctx = llmpolicy.WithWaitLimit(fctx, 1, func() bool { return e.IsPaused(t.ID) })
 	label := "task timeout settle"
 	if budget {
 		fctx = budgetRoundCtx(fctx, ledger, true)
 		label = "task budget settle"
+	} else if ledger != nil {
+		fctx = deadlineRoundCtx(fctx, ledger)
 	}
 	if !e.beginTaskOperation(t.ID) {
 		return false

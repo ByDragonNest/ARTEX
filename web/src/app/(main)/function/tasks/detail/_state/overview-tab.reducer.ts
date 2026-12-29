@@ -12,6 +12,7 @@ import type {
   Finding,
   FrontierCell,
   ModelTokenStat,
+  SideTokens,
   Stats,
   Task,
   TaskConstraint,
@@ -19,6 +20,9 @@ import type {
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
+
+// An intent the user can re-run from the overview: blocked, or cut short by the run budget.
+export const isRerunnable = (i: TaskNode) => i.state === "blocked" || Boolean(i.cut_by_budget);
 
 export type TaskCoverage = {
   enabled: boolean;
@@ -29,6 +33,7 @@ export type TaskCoverage = {
   by_type: { type: string; total: number; tested: number }[];
   gaps?: { kind: string; surface?: string; risk_area: string; vector?: string }[];
   completeness?: { complete: boolean; state: string; caveat: string };
+  excluded?: { company: string; count: number }[];
   frontier?: CoverageFrontierReport;
 };
 
@@ -82,6 +87,8 @@ export type OverviewTabState = {
   scope: ScopeSection;
   /** Token usage per model. */
   modelTokens: ModelTokenStat[];
+  /** Tokens spent outside the task budget (/btw, reporter). */
+  sideTokens: SideTokens;
   goals: GoalsSection;
   constraints: ConstraintsSection;
   frontierWaive: FrontierWaiveEditor;
@@ -98,7 +105,7 @@ export type OverviewTabAction =
   | { type: "frontierWaiveReasonChanged"; reason: string }
   | { type: "frontierWaiveClosed" }
   | { type: "frontierWaived"; frontier: CoverageFrontierReport }
-  | { type: "tokensLoaded"; models: ModelTokenStat[] }
+  | { type: "tokensLoaded"; models: ModelTokenStat[]; side?: SideTokens }
   | { type: "rerunMarked"; key: string; on: boolean }
   | { type: "intentRerun"; id: string }
   | { type: "blockedIntentsRerun" }
@@ -133,6 +140,7 @@ export const initialOverviewTabState: OverviewTabState = {
   rerunning: new Set(),
   scope: { rows: [], form: { kind: "root_domain", value: "" } },
   modelTokens: [],
+  sideTokens: { btw: 0, reporter: 0 },
   goals: { items: [], form: { text: "", vulnclass: "" }, editor: closedGoalEditor },
   constraints: { items: [], form: { text: "", kind: "deny" }, editor: closedConstraintEditor },
   frontierWaive: closedFrontierWaive,
@@ -179,7 +187,7 @@ export function overviewTabReducer(state: OverviewTabState, action: OverviewTabA
         frontierWaive: closedFrontierWaive,
       };
     case "tokensLoaded":
-      return { ...state, modelTokens: action.models };
+      return { ...state, modelTokens: action.models, sideTokens: action.side ?? state.sideTokens };
     case "rerunMarked":
       return setSlice(
         state,
@@ -192,7 +200,9 @@ export function overviewTabReducer(state: OverviewTabState, action: OverviewTabA
         ...state,
         data: {
           ...state.data,
-          intents: state.data.intents.map((i) => (i.id === action.id ? { ...i, state: "open" } : i)),
+          intents: state.data.intents.map((i) =>
+            i.id === action.id ? { ...i, state: "open", cut_by_budget: false } : i,
+          ),
         },
       };
     case "blockedIntentsRerun":
@@ -200,7 +210,7 @@ export function overviewTabReducer(state: OverviewTabState, action: OverviewTabA
         ...state,
         data: {
           ...state.data,
-          intents: state.data.intents.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)),
+          intents: state.data.intents.map((i) => (isRerunnable(i) ? { ...i, state: "open", cut_by_budget: false } : i)),
         },
       };
     case "scopeLoaded":

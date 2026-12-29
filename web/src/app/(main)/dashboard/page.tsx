@@ -16,15 +16,20 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
+import { PendingApprovalsPanel, SystemStateBadge } from "@/components/dashboard-status";
+import { ReadErrorNotice } from "@/components/read-error-notice";
+import { UnknownValue } from "@/components/read-state";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { usePendingApprovalsRead } from "@/hooks/use-pending-approvals";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
+import { combineReads, isCurrent, readSources } from "@/lib/read-status";
 import type { Activity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useActiveCompany } from "@/stores/company/company-store";
@@ -119,12 +124,19 @@ export default function DashboardPage() {
   const company = useActiveCompany();
   const [state, dispatch] = React.useReducer(dashboardPageReducer, initialDashboardPageState);
   const { tasks, live, system, tokenView } = state;
-  const { findings, stats, settings, pending, activity, convTokens } = live;
+  const { findings, stats, settings, activity, convTokens } = live;
+  const { reads } = state;
+  const { pending, read: pendingRead } = usePendingApprovalsRead();
+  // When each source last answered, kept across polls and retries.
+  const lastOkRef = React.useRef(new Map<string, number>());
+  const [attempt, retry] = React.useReducer((n: number) => n + 1, 0);
+  const companyRef = React.useRef(company);
   const { traffic, assetCounts, tools, llmProfiles, usageStats } = system;
   const { version: tokenVersion, tab: tokenTab, days: tokenDays } = tokenView;
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a retry reads again at once.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -133,15 +145,15 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const tr = await api.tasks();
+        const { values, reads } = await readSources({ tasks: () => api.tasks() }, lastOkRef.current);
         if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
+        dispatch({ type: "readsChanged", reads });
+        if (!values.tasks) return;
+        const nextSignature = JSON.stringify(values.tasks.tasks);
         if (nextSignature !== signature) {
           signature = nextSignature;
-          dispatch({ type: "tasksLoaded", tasks: tr.tasks });
+          dispatch({ type: "tasksLoaded", tasks: values.tasks.tasks });
         }
-      } catch {
-        /* transient errors — next poll retries */
       } finally {
         loading = false;
       }
@@ -152,40 +164,37 @@ export default function DashboardPage() {
       alive = false;
       stopPolling();
     };
-  }, []);
+  }, [attempt]);
 
   // The remaining fast sources stay batched so one poll causes a single render.
+  // Each is read on its own: one failure does not hide the others.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a retry reads again at once.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
+    if (companyRef.current !== company) {
+      companyRef.current = company;
+      lastOkRef.current.delete("findings");
+      dispatch({ type: "companyChanged" });
+    }
     const load = async () => {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findings(undefined, company),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
-        ]);
-        if (!alive) return;
-        dispatch({
-          type: "liveLoaded",
-          live: {
-            findings,
-            stats,
-            settings,
-            pending,
-            activity: activity.items,
-            tokens: tokens.total ?? null,
-            convTokens: conversationTokens,
+        const { values, reads } = await readSources(
+          {
+            findings: () => api.findings(undefined, company),
+            stats: () => api.stats(),
+            settings: () => api.settings(),
+            activity: async () => (await api.activity(undefined, { limit: 30 })).items,
+            tokens: async () => (await api.tokenStats()).total ?? null,
+            convTokens: () => api.conversationTokens(),
           },
-        });
-      } catch {
-        // Preserve stale data and retry on the next interval.
+          lastOkRef.current,
+        );
+        if (!alive) return;
+        dispatch({ type: "liveLoaded", live: values });
+        dispatch({ type: "readsChanged", reads });
       } finally {
         loading = false;
       }
@@ -196,40 +205,29 @@ export default function DashboardPage() {
       alive = false;
       stopPolling();
     };
-  }, [company]);
+  }, [company, attempt]);
 
   // slow poll: traffic, assets, system-static (every 15s)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a retry reads again at once.
   React.useEffect(() => {
     let alive = true;
     const load = async () => {
-      try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        dispatch({
-          type: "systemLoaded",
-          system: {
-            traffic: traf.exchanges ?? [],
-            assetCounts: counts ?? {},
-            agents: agentList,
-            mcpServers: mcpList,
-            skills: skillList,
-            tools: toolList,
-            llmProfiles: profileList,
-            usageStats: usage,
-          },
-        });
-      } catch {
-        /* transient errors */
-      }
+      const { values, reads } = await readSources(
+        {
+          traffic: async () => (await api.traffic(0, 50)).exchanges ?? [],
+          assetCounts: async () => (await api.assetCounts()) ?? {},
+          agents: () => api.agents(),
+          mcpServers: () => api.mcpServers(),
+          skills: () => api.skills(),
+          tools: () => api.tools(),
+          llmProfiles: () => api.llmProfiles(),
+          usageStats: () => api.usageStats(365),
+        },
+        lastOkRef.current,
+      );
+      if (!alive) return;
+      dispatch({ type: "systemLoaded", system: values });
+      dispatch({ type: "readsChanged", reads });
     };
     void load();
     const stopPolling = setVisibleInterval(load, 15000);
@@ -237,7 +235,7 @@ export default function DashboardPage() {
       alive = false;
       stopPolling();
     };
-  }, []);
+  }, [attempt]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -307,7 +305,6 @@ export default function DashboardPage() {
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
   const enabledTools = tools.filter((t) => t.enabled);
-  const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────
   // tasks whose llm_profile_id is null/undefined used the active default profile
@@ -448,6 +445,17 @@ export default function DashboardPage() {
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
+  // A zero or a "none" is only an answer when its source was just read.
+  const tasksUnknown = tasks.length === 0 && !isCurrent(reads.tasks);
+  const runningUnknown = !tasksByStatus.running && !isCurrent(reads.tasks);
+  const findingsUnknown = findings.length === 0 && !isCurrent(reads.findings);
+  const assetsUnknown = totalAssets === 0 && !isCurrent(reads.assetCounts);
+  const trafficUnknown = traffic.length === 0 && !isCurrent(reads.traffic);
+  const activityUnknown = recentActivity.length === 0 && !isCurrent(reads.activity);
+  const tokenRead = tokenVersion === "new" ? reads.usageStats : combineReads(reads.tasks, reads.convTokens);
+  const tokensUnknown = displayedTokens.input + displayedTokens.output === 0 && !isCurrent(tokenRead);
+  const failedRead = Object.values(reads).find((read) => read && !read.ok);
+
   // activity kind label
   function kindLabel(a: Activity): string {
     if (a.kind === "tool_use") return a.tool ?? t("tool_use");
@@ -479,6 +487,8 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {failedRead && !failedRead.ok && <ReadErrorNotice error={new Error(failedRead.error)} onRetry={retry} />}
+
       {/* ── Row 1: 5 stat cards ── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {/* Active tasks */}
@@ -488,8 +498,14 @@ export default function DashboardPage() {
               <TargetIcon className="size-3" /> {t("Active tasks")}
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              {runningUnknown ? (
+                <UnknownValue read={reads.tasks} />
+              ) : (
+                <>
+                  <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
+                  <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+                </>
+              )}
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
@@ -502,7 +518,7 @@ export default function DashboardPage() {
             {(tasksByStatus.done ?? 0) > 0 && (
               <span className="text-emerald-400">{t("Completed {count}", { count: tasksByStatus.done })}</span>
             )}
-            {tasks.length === 0 && <span className="text-muted-foreground">{t("No tasks")}</span>}
+            {tasks.length === 0 && !tasksUnknown && <span className="text-muted-foreground">{t("No tasks")}</span>}
           </CardContent>
         </Card>
 
@@ -512,9 +528,11 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> {t("Confirmed findings")}
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {findingsUnknown ? <UnknownValue read={reads.findings} /> : findings.length}
+            </div>
           </CardHeader>
-          <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
+          <CardContent className={cn("flex flex-wrap gap-2.5 text-[10px]", findingsUnknown && "hidden")}>
             <span className="text-rose-500">{t("Critical {count}", { count: findingsBySev.critical })}</span>
             <span className="text-red-400">{t("High {count}", { count: findingsBySev.high })}</span>
             <span className="text-amber-400">{t("Medium {count}", { count: findingsBySev.medium })}</span>
@@ -528,7 +546,9 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <NetworkIcon className="size-3" /> {t("Asset nodes")}
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {assetsUnknown ? <UnknownValue read={reads.assetCounts} /> : totalAssets}
+            </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">{t("Shared across tasks")}</CardContent>
         </Card>
@@ -539,10 +559,14 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ActivityIcon className="size-3" /> {t("Traffic exchanges")}
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
+            <div className="text-2xl font-semibold tabular-nums">
+              {trafficUnknown ? <UnknownValue read={reads.traffic} /> : traffic.length}
+            </div>
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-            {settings?.traffic_capture ? (
+            {!isCurrent(reads.settings) ? (
+              <UnknownValue read={reads.settings} />
+            ) : settings?.traffic_capture ? (
               <>
                 <LiveDot />
                 <span>{t("Recording")}</span>
@@ -562,10 +586,14 @@ export default function DashboardPage() {
               <ZapIcon className="size-3" /> {t("Token usage")}
             </div>
             <div className="text-2xl font-semibold tabular-nums">
-              {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
+              {tokensUnknown ? (
+                <UnknownValue read={tokenRead} />
+              ) : (
+                formatTokens(displayedTokens.input + displayedTokens.output) || "—"
+              )}
             </div>
           </CardHeader>
-          <CardContent className="text-[10px] text-muted-foreground">
+          <CardContent className={cn("text-[10px] text-muted-foreground", tokensUnknown && "hidden")}>
             {t("In {input} (incl. cache {cache}) · Out {output}", {
               input: formatTokens(displayedTokens.input),
               cache: formatTokens(displayedTokens.cacheRead),
@@ -676,15 +704,19 @@ export default function DashboardPage() {
             <div>
               <div className="text-[10px] text-muted-foreground">{t("Total (input+output)")}</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
+                {tokensUnknown ? (
+                  <UnknownValue read={tokenRead} />
+                ) : (
+                  formatTokens(displayedTokens.input + displayedTokens.output) || "—"
+                )}
               </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">
+              <div className={cn("mt-0.5 text-[10px] text-muted-foreground", tokensUnknown && "hidden")}>
                 {t("{count} tasks", { count: displayedTokens.taskCount })}
               </div>
             </div>
 
             {/* Per-type bars */}
-            <div className="space-y-3">
+            <div className={cn("space-y-3", tokensUnknown && "hidden")}>
               {(() => {
                 // input already includes cache; split into three non-overlapping segments: uncached input + cache hits + output = total.
                 const total = displayedTokens.input + displayedTokens.output;
@@ -733,7 +765,12 @@ export default function DashboardPage() {
               const denominator = displayedTokens.input;
               const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
               return (
-                <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
+                <div
+                  className={cn(
+                    "flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]",
+                    tokensUnknown && "hidden",
+                  )}
+                >
                   <span className="text-muted-foreground">{t("Cache hit rate")}</span>
                   <span
                     className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}
@@ -791,7 +828,7 @@ export default function DashboardPage() {
                 className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
                 style={{ minHeight: 180 }}
               >
-                {t("No data")}
+                {isCurrent(tokenRead) ? t("No data") : <UnknownValue read={tokenRead} />}
               </div>
             ) : (
               <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
@@ -850,7 +887,9 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-center gap-2">
               <span className="text-[10px] text-muted-foreground">
-                {t("{count} events", { count: activity.filter((a) => a.kind !== "usage").length })}
+                {t("{count} events", {
+                  count: activityUnknown ? "?" : activity.filter((a) => a.kind !== "usage").length,
+                })}
               </span>
               <Link
                 href="/function/tasks"
@@ -875,7 +914,9 @@ export default function DashboardPage() {
 
           <div className="divide-y">
             {recentActivity.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">{t("No activity records")}</div>
+              <div className="py-4 text-center text-xs text-muted-foreground">
+                {activityUnknown ? <UnknownValue read={reads.activity} /> : t("No activity records")}
+              </div>
             ) : (
               recentActivity.map((a) => (
                 <div key={a.seq} className="flex gap-2.5 py-2">
@@ -920,7 +961,9 @@ export default function DashboardPage() {
 
           <div className="divide-y">
             {recentFindings.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">{t("No findings")}</div>
+              <div className="py-4 text-center text-xs text-muted-foreground">
+                {findingsUnknown ? <UnknownValue read={reads.findings} /> : t("No findings")}
+              </div>
             ) : (
               recentFindings.map((f) => (
                 <div key={f.id} className="flex items-start gap-2 py-2">
@@ -956,7 +999,9 @@ export default function DashboardPage() {
             {t("Tasks")}
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{t("{count} tasks", { count: tasks.length })}</span>
+            <span className="text-[10px] text-muted-foreground">
+              {t("{count} tasks", { count: tasksUnknown ? "?" : tasks.length })}
+            </span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
@@ -982,7 +1027,7 @@ export default function DashboardPage() {
             {sortedTasks.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
-                  {t("No tasks")}
+                  {tasksUnknown ? <UnknownValue read={reads.tasks} /> : t("No tasks")}
                 </td>
               </tr>
             ) : (
@@ -1045,7 +1090,9 @@ export default function DashboardPage() {
           </SectionTitle>
 
           {assetByType.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">{t("No asset data")}</div>
+            <div className="py-6 text-center text-xs text-muted-foreground">
+              {assetsUnknown ? <UnknownValue read={reads.assetCounts} /> : t("No asset data")}
+            </div>
           ) : (
             <div className="flex flex-col gap-2">
               {assetByType.map(([type, count]) => (
@@ -1066,19 +1113,24 @@ export default function DashboardPage() {
           )}
 
           <div className="mt-3 border-t pt-3 text-[10px] text-muted-foreground">
-            {t("{count} nodes in total", { count: totalAssets })}
+            {t("{count} nodes in total", { count: assetsUnknown ? "?" : totalAssets })}
           </div>
         </Card>
 
         {/* Traffic status codes */}
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={t("{count} requests", { count: traffic.length })}>
+          <SectionTitle
+            icon={ActivityIcon}
+            sub={t("{count} requests", { count: trafficUnknown ? "?" : traffic.length })}
+          >
             {t("Traffic status codes")}
           </SectionTitle>
 
           {/* bar chart */}
           {trafficByCodes.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">{t("No traffic data")}</div>
+            <div className="py-6 text-center text-xs text-muted-foreground">
+              {trafficUnknown ? <UnknownValue read={reads.traffic} /> : t("No traffic data")}
+            </div>
           ) : (
             <>
               <div className="mb-3 flex items-end gap-2" style={{ height: 52 }}>
@@ -1129,35 +1181,29 @@ export default function DashboardPage() {
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
               <div className="text-[10px] text-muted-foreground">{t("LLM config")}</div>
-              <Badge
-                variant="outline"
-                className={cn(
-                  "text-[10px]",
-                  stats?.llm_configured
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                    : "border-red-500/30 bg-red-500/10 text-red-400",
-                )}
-              >
-                {stats?.llm_configured ? t("Configured") : t("Not configured")}
-              </Badge>
+              <SystemStateBadge
+                read={reads.stats}
+                on={!!stats?.llm_configured}
+                onText={t("Configured")}
+                offText={t("Not configured")}
+                onClass="border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                offClass="border-red-500/30 bg-red-500/10 text-red-400"
+              />
             </div>
 
             <div className="rounded-lg border bg-muted/20 px-3 py-2">
               <div className="flex items-center justify-between">
                 <div className="text-[10px] text-muted-foreground">{t("Traffic capture")}</div>
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    "text-[10px]",
-                    settings?.traffic_capture
-                      ? "border-violet-500/30 bg-violet-500/10 text-violet-400"
-                      : "border-amber-500/30 bg-amber-500/10 text-amber-500",
-                  )}
-                >
-                  {settings?.traffic_capture ? t("On") : t("Off")}
-                </Badge>
+                <SystemStateBadge
+                  read={reads.settings}
+                  on={!!settings?.traffic_capture}
+                  onText={t("On")}
+                  offText={t("Off")}
+                  onClass="border-violet-500/30 bg-violet-500/10 text-violet-400"
+                  offClass="border-amber-500/30 bg-amber-500/10 text-amber-500"
+                />
               </div>
-              {settings && !settings.traffic_capture && (
+              {isCurrent(reads.settings) && settings && !settings.traffic_capture && (
                 <p className="mt-1.5 text-[10px] leading-relaxed text-amber-500">
                   {t(
                     "Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.",
@@ -1178,43 +1224,7 @@ export default function DashboardPage() {
           </div>
 
           {/* pending approvals */}
-          {pendingCount > 0 && (
-            <div className="mt-3">
-              <div className="mb-1.5 text-[10px] font-medium text-amber-400">
-                {t("Pending approvals ({count})", { count: pendingCount })}
-              </div>
-              <div className="flex flex-col gap-1.5">
-                {pending.slice(0, 3).map((p) => (
-                  <Link
-                    key={p.id}
-                    href="/system/intercept/approvals"
-                    className="flex items-center justify-between rounded-lg border border-amber-500/20 bg-amber-500/5 px-2.5 py-2 hover:bg-amber-500/10"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[10px] font-medium">{p.tool_name}</div>
-                      <div className="text-[9px] text-muted-foreground">{p.agent_name}</div>
-                    </div>
-                    <ArrowUpRightIcon className="size-3 shrink-0 text-amber-400" />
-                  </Link>
-                ))}
-                {pendingCount > 3 && (
-                  <Link
-                    href="/system/intercept/approvals"
-                    className="text-center text-[10px] text-muted-foreground hover:text-foreground"
-                  >
-                    {t("{count} more…", { count: pendingCount - 3 })}
-                  </Link>
-                )}
-              </div>
-            </div>
-          )}
-
-          {pendingCount === 0 && (
-            <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-3 text-center text-[10px] text-muted-foreground">
-              <ShieldCheckIcon className="mx-auto mb-1 size-4 text-emerald-500/50" />
-              {t("No pending interception approvals")}
-            </div>
-          )}
+          <PendingApprovalsPanel pending={pending} read={pendingRead} />
         </Card>
       </div>
     </div>

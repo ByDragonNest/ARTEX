@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"maps"
+	"slices"
 	"sort"
 )
 
@@ -13,6 +14,28 @@ import (
 type DirectSourceStore struct {
 	Task  TaskSource
 	Store *ExplorationStore
+}
+
+// OnlySources returns a copy of s that inherits from no source outside ids, for
+// a reader of another task who may not see all that task inherits.
+func (s *ExplorationStore) OnlySources(ids []int64) *ExplorationStore {
+	out := *s
+	out.onlySources = append([]int64{}, ids...)
+	return &out
+}
+
+// UnconfirmedSources names the direct sources whose content this task does not
+// inherit until the operator confirms the link.
+func (s *ExplorationStore) UnconfirmedSources(ctx context.Context) ([]TaskSourceLink, error) {
+	owner, err := s.TaskID()
+	if err != nil || owner == 0 {
+		return nil, err
+	}
+	links, err := s.db.TaskSourceLinks(ctx, []int64{owner})
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(links, func(l TaskSourceLink) bool { return l.Shared }), nil
 }
 
 // DirectSourceStores resolves the live, direct task relations for this
@@ -29,7 +52,7 @@ SELECT source.id, source.exploration_id, source.description, source.goal, source
 FROM tasks owner
 JOIN task_relations relation ON relation.task_id=owner.id
 JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-WHERE owner.exploration_id=$1 AND owner.deleted_at IS NULL
+WHERE owner.exploration_id=$1 AND owner.deleted_at IS NULL AND `+sharedRelationSQL+`
 ORDER BY relation.created_at, source.id`, s.expID)
 	if err != nil {
 		return nil, err
@@ -40,6 +63,9 @@ ORDER BY relation.created_at, source.id`, s.expID)
 		var source TaskSource
 		if err := rows.Scan(&source.TaskID, &source.ExplorationID, &source.Description, &source.Goal, &source.Status); err != nil {
 			return nil, err
+		}
+		if s.onlySources != nil && !slices.Contains(s.onlySources, source.TaskID) {
+			continue
 		}
 		out = append(out, DirectSourceStore{Task: source, Store: s.db.Exploration(source.ExplorationID)})
 	}

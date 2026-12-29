@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
@@ -46,6 +46,7 @@ var (
 	ErrTaskArchiveState          = errors.New("task archive state does not allow this operation")
 	ErrTaskArchiveDeleteBlocked  = errors.New("task archive is required by another archive")
 	ErrTaskArchiveFormatMismatch = errors.New("task archive format is not supported")
+	ErrTaskArchiveRetestRunning  = errors.New("a retest of this task is running; wait for it or stop it before archiving")
 )
 
 // TaskArchive is the compact PostgreSQL record retained while a task is cold.
@@ -127,6 +128,8 @@ type TaskArchivePage struct {
 	Total int           `json:"total"`
 	Page  int           `json:"page"`
 	Size  int           `json:"size"`
+	// Warnings are the working files of the archive that need the operator.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // TaskArchiveSnapshot is serialized into manifest.json inside the cold package.
@@ -282,6 +285,9 @@ LIMIT 1`, taskID).Scan(&dependent)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if err := refuseRunningRetest(tx, taskID); err != nil {
+		return nil, err
+	}
 	var sources []int64
 	rows, err := tx.Query(`SELECT source_task_id FROM task_relations WHERE task_id=$1 ORDER BY created_at, source_task_id`, taskID)
 	if err != nil {
@@ -377,6 +383,30 @@ WHERE id=$1 RETURNING `+taskArchiveCols, id, DeleteQueued))
 		return nil, err
 	}
 	return item, tx.Commit()
+}
+
+func refuseRunningRetest(tx *sql.Tx, taskID int64) error {
+	var running bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_retests r JOIN findings f ON f.id=r.finding_id
+WHERE f.task_id=$1 AND r.status IN ('pending','running'))`, taskID).Scan(&running); err != nil {
+		return err
+	}
+	if running {
+		return ErrTaskArchiveRetestRunning
+	}
+	return nil
+}
+
+// BlockTaskArchiveJob fails a queued or active job whose working files need the
+// operator, so that neither the worker nor a restart takes it up again.
+func (d *DB) BlockTaskArchiveJob(id int64, reason string) error {
+	_, err := d.Exec(`UPDATE task_archives SET
+	 state=CASE WHEN state IN ('archive_queued','archiving') THEN 'archive_failed'
+	            WHEN state IN ('restore_queued','restoring') THEN 'restore_failed'
+	            WHEN state IN ('delete_queued','deleting') THEN 'delete_failed' ELSE state END,
+	 phase='blocked', error=$2
+	WHERE id=$1 AND state<>'ready'`, id, reason)
+	return err
 }
 
 // RecoverTaskArchiveJobs keeps restore/delete resumable after an unclean shutdown.
@@ -583,6 +613,12 @@ func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Write
 	return d.snapshotTaskArchive(taskID, llmRecords)
 }
 
+// The final transaction of an archive reads these again and compares.
+const (
+	archiveFindings       = `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`
+	archiveFindingRetests = `SELECT r.* FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1 ORDER BY r.id`
+)
+
 // Leases are process-local and must never survive an archive round trip.
 const archiveDreamerState = `SELECT task_id,enabled,revision,cursor_id,
 '' AS lease_token,NULL::timestamptz AS lease_until,next_at,budget_day,passes_today,
@@ -595,6 +631,9 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	}
 	defer tx.Rollback() //nolint:errcheck
 	if err := coordinateWithSchemaMigration(tx); err != nil {
+		return nil, err
+	}
+	if err := refuseRunningRetest(tx, taskID); err != nil {
 		return nil, err
 	}
 	var expID int64
@@ -624,7 +663,9 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_dreamer_activity", `SELECT * FROM task_dreamer_activity WHERE task_id=$1 ORDER BY activity_id`, []any{taskID}},
 		{"task_dreamer_batches", `SELECT * FROM task_dreamer_batches WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
-		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"findings", archiveFindings, []any{taskID}},
+		{"finding_retests", archiveFindingRetests, []any{taskID}},
+		{"planner_progress", `SELECT * FROM planner_progress WHERE exploration_id=$1`, []any{expID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
 		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
 		{"llm_records", `SELECT * FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
@@ -802,6 +843,7 @@ FROM skill_usage WHERE (task_id=$1 OR exploration_id=$2) AND NOT found GROUP BY 
  'accepted',count(*) FILTER (WHERE report_state='accepted'),
  'critical',count(*) FILTER (WHERE severity='critical'),'high',count(*) FILTER (WHERE severity='high'),
  'medium',count(*) FILTER (WHERE severity='medium'),'low',count(*) FILTER (WHERE severity='low'),
+ 'info',count(*) FILTER (WHERE lower(severity)='info'),
  'vulnclasses',COALESCE(jsonb_agg(DISTINCT vulnclass) FILTER (WHERE vulnclass<>''),'[]'::jsonb))
 FROM findings WHERE task_id=$1`, []any{taskID}},
 	} {

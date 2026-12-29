@@ -779,14 +779,23 @@ func TestSkillWriteFileSymlinkConfinement(t *testing.T) {
 		}
 	}
 
-	t.Run("allow_inside_file_symlink", func(t *testing.T) {
+	// A write never follows a link: the link becomes a file, its target is left alone.
+	t.Run("inside_file_symlink_is_replaced_not_followed", func(t *testing.T) {
+		before, _ := os.ReadFile(filepath.Join(f.skillRoot, "SKILL.md"))
 		rr := httptest.NewRecorder()
 		s.fsWriteFile(rr, skillReq(http.MethodPut, "demo", "in-file-rel.md", map[string]string{"content": "UPDATED_SKILL"}))
 		if rr.Code != http.StatusOK {
 			t.Fatalf("fsWriteFile(in-file-rel.md) = %d (%s), want 200", rr.Code, rr.Body.String())
 		}
-		if got, _ := os.ReadFile(filepath.Join(f.skillRoot, "SKILL.md")); string(got) != "UPDATED_SKILL" {
-			t.Fatalf("SKILL.md = %q, want UPDATED_SKILL", got)
+		if got, _ := os.ReadFile(filepath.Join(f.skillRoot, "SKILL.md")); string(got) != string(before) {
+			t.Fatalf("SKILL.md = %q, written through the link", got)
+		}
+		link := filepath.Join(f.skillRoot, "in-file-rel.md")
+		if fi, err := os.Lstat(link); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("link not replaced: %v", err)
+		}
+		if got, _ := os.ReadFile(link); string(got) != "UPDATED_SKILL" {
+			t.Fatalf("content = %q", got)
 		}
 	})
 	t.Run("allow_nonexistent_under_inside_symlink_parent", func(t *testing.T) {

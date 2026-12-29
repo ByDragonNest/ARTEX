@@ -41,15 +41,37 @@ func (d *DB) EnsureLLMUsageTable() error {
 // task and never enter the ledger, so they are left out: counting them would
 // tighten the turn cap after a restart. Cache read and write are not added:
 // input_tokens already includes them. Every status counts, because a failed call
-// is metered too.
-func (d *DB) TaskLLMSpend(taskID string) (tokens, turns int64, err error) {
+// is metered too. maxCall is the largest single row, which sizes the budget
+// reserve.
+func (d *DB) TaskLLMSpend(taskID string) (tokens, turns, maxCall int64, err error) {
 	if d == nil || taskID == "" {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
-	err = d.QueryRow(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COUNT(*)
+	err = d.QueryRow(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COUNT(*), COALESCE(MAX(input_tokens + output_tokens), 0)
 FROM llm_usage
-WHERE task_id=$1 AND worker IN ('planner', 'worker', 'judge', 'compactor')`, taskID).Scan(&tokens, &turns)
-	return tokens, turns, err
+WHERE task_id=$1 AND worker IN ('planner', 'worker', 'judge', 'compactor')`, taskID).Scan(&tokens, &turns, &maxCall)
+	return tokens, turns, maxCall, err
+}
+
+// TaskSideSpend is the tokens of a task's lanes that stay outside its budget and
+// are shown apart: side questions ("btw") and the reporter.
+func (d *DB) TaskSideSpend(taskID string) (map[string]int64, error) {
+	out := map[string]int64{"btw": 0, "reporter": 0}
+	rows, err := d.Query(`SELECT worker, COALESCE(SUM(input_tokens + output_tokens), 0) FROM llm_usage
+WHERE task_id=$1 AND worker IN ('btw', 'reporter') GROUP BY worker`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var worker string
+		var tokens int64
+		if err := rows.Scan(&worker, &tokens); err != nil {
+			return nil, err
+		}
+		out[worker] = tokens
+	}
+	return out, rows.Err()
 }
 
 // InsertLLMUsage appends one metering row. Best-effort: callers log and continue on

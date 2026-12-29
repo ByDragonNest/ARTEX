@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -103,10 +104,10 @@ func (t *ToolSet) checkCitedTraffic(ctx context.Context, evidence string) error 
 				return tc.TrafficExistsForTask(ctx, taskID, id)
 			}
 		} else if t.trafficProofChecker != nil {
-			check = t.trafficProofChecker
+			check = proofForTask(t.trafficProofChecker, taskID)
 		}
 	case t.trafficProofChecker != nil:
-		check = t.trafficProofChecker
+		check = proofForTask(t.trafficProofChecker, taskID)
 	}
 	if check == nil {
 		return nil
@@ -266,4 +267,11 @@ func renderCoverageLedger(l *db.CoverageLedger, wrapup bool, env dataEnvelope) s
 		s += "\n…"
 	}
 	return s
+}
+
+// proofForTask asks a proof checker about the traffic of one task.
+func proofForTask(check db.ProofChecker, taskID int64) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, id string) (bool, error) {
+		return check(ctx, id, []string{strconv.FormatInt(taskID, 10)})
+	}
 }

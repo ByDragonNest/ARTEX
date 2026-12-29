@@ -69,6 +69,7 @@ type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
+	proxy  func() string // the recording proxy, "" while capture is off
 
 	// sandboxPolicy returns the task's egress policy while the panel runs in
 	// ARTEX_SANDBOX=required mode, nil otherwise. It is set once, before jobs.
@@ -99,6 +100,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		as:     as,
 		resolv: resolv,
 		client: buildClient(proxy),
+		proxy:  proxy,
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 	}
@@ -235,6 +237,15 @@ func buildClient(proxy func() string) *http.Client {
 		DialContext:         intercept.PinnedDialer("enrich", true),
 	}
 	if proxy != nil {
+		// proxy is the recording proxy: with the gate off its address is a hop
+		// the transport dials, not a target.
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if u, err := url.Parse(proxy()); err == nil && u.Host == addr && !intercept.GateOn(ctx) {
+				ctx = intercept.WithPanelHop(ctx, addr)
+			}
+			return dial(ctx, network, addr)
+		}
 		tr.Proxy = func(req *http.Request) (*url.URL, error) {
 			if intercept.GateOn(req.Context()) {
 				return nil, nil // direct: the dialer decides on the target
@@ -355,33 +366,109 @@ func (e *Engine) worker() {
 		case <-e.closed:
 			return
 		case j := <-e.jobs:
-			if e.onCooldown(j) {
-				continue
-			}
-			switch j.kind {
-			case jobDNS:
-				if err := e.lookupAllowed(j.ctx, j.arg); err != nil {
-					slog.Info("[enrich] DNS lookup refused", "host", j.arg, "err", err)
-				} else {
-					e.doDNS(j.id, j.arg)
-				}
-			case jobHTTP:
-				e.doHTTP(j.ctx, j.id, j.arg)
-			}
+			e.run(j)
 		}
 	}
 }
 
-// onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
+// run executes one job. The cooldown is shared by all tasks, so it is taken
+// only after the job's own scope let it through: a task that may not look an
+// asset up must not hold off one that may.
+func (e *Engine) run(j job) {
+	switch j.kind {
+	case jobDNS:
+		if err := e.lookupAllowed(j.ctx, j.arg); err != nil {
+			slog.Info("[enrich] DNS lookup refused", "host", j.arg, "err", err)
+		} else if !e.onCooldown(j) {
+			e.doDNS(j.id, j.arg)
+		}
+	case jobHTTP:
+		// A refusal frees the shared cooldown, not the refused scope's own: that
+		// one would resolve the name, and ask the operator, again at every call.
+		// An approval given meanwhile ends it.
+		refused := e.refusedKey(j)
+		if v, held := e.cool.Load(refused); held && !v.(refusal).over(j.ctx, j.arg) {
+			return
+		}
+		e.probe(j.ctx, j.id, j.arg, func() (func(), bool) {
+			release, ok := e.reserve(j)
+			if !ok {
+				return release, false
+			}
+			// Read before the attempt: an approval given during it counts.
+			before := refusal{gated: intercept.GateOn(j.ctx), pins: activePins(j.ctx, j.arg)}
+			return func() {
+				release()
+				before.at = time.Now()
+				e.cool.Store(refused, before)
+			}, true
+		})
+	}
+}
+
+// refusedKey names the cooldown of one asset for the scope of j alone.
+func (e *Engine) refusedKey(j job) string {
+	scope, _ := intercept.TargetScopeFromContext(j.ctx)
+	return "refused:" + scope.TaskID + ":" + itoa(scope.ConversationID) + ":" + itoa(j.id)
+}
+
+// refusal is the wait of one scope after the target gate refused its probe.
+type refusal struct {
+	at    time.Time
+	gated bool    // the gate was on
+	pins  []int64 // approvals of the target that did not let it through
+}
+
+// over reports that the wait ended: its time passed, the gate was switched off,
+// or the scope got an approval of the target it did not have. It reads the
+// active approvals only, so asking costs no lookup, request or log row.
+func (r refusal) over(ctx context.Context, rawURL string) bool {
+	if time.Since(r.at) >= cooldown || (r.gated && !intercept.GateOn(ctx)) {
+		return true
+	}
+	return slices.ContainsFunc(activePins(ctx, rawURL), func(id int64) bool { return !slices.Contains(r.pins, id) })
+}
+
+// activePins are the approvals of rawURL the scope of ctx holds; none when the
+// scope is not gated or they cannot be read.
+func activePins(ctx context.Context, rawURL string) []int64 {
+	scope, ok := intercept.TargetScopeFromContext(ctx)
+	if !ok || scope.Interceptor == nil || !intercept.GateOn(ctx) {
+		return nil
+	}
+	ids, err := scope.Interceptor.ActivePinIDs(scope, rawURL)
+	if err != nil {
+		slog.Warn("[enrich] target approvals unreadable", "url", rawURL, "err", err)
+	}
+	return ids
+}
+
+// onCooldown returns true (skip) if this (kind,id) ran within the cooldown
+// window, and starts the window otherwise.
 func (e *Engine) onCooldown(j job) bool {
+	_, ok := e.reserve(j)
+	return !ok
+}
+
+// reserve starts the cooldown window of j in one step, so that of two workers
+// with the same asset only one proceeds. release gives the window back, for a
+// job that was refused before it reached the network.
+func (e *Engine) reserve(j job) (release func(), ok bool) {
 	key := string(rune(j.kind)) + ":" + itoa(j.id)
-	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
-			return true
+	now := time.Now()
+	for {
+		v, held := e.cool.LoadOrStore(key, now)
+		if !held {
+			break
+		}
+		if t, isTime := v.(time.Time); isTime && time.Since(t) < cooldown {
+			return nil, false
+		}
+		if e.cool.CompareAndSwap(key, v, now) {
+			break
 		}
 	}
-	e.cool.Store(key, time.Now())
-	return false
+	return func() { e.cool.CompareAndDelete(key, now) }, true
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
@@ -451,7 +538,12 @@ func (e *Engine) doDNS(id int64, host string) {
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
+// doHTTP probes rawURL, whatever the cooldown says.
 func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
+	e.probe(ctx, id, rawURL, func() (func(), bool) { return func() {}, true })
+}
+
+func (e *Engine) probe(ctx context.Context, id int64, rawURL string, reserve func() (func(), bool)) {
 	host := hostOf(rawURL)
 	if host == "" {
 		return
@@ -462,21 +554,57 @@ func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
 	}
 	intercept.ApplyAssessmentUserAgent(req)
 	client := e.client
+	var policy *sandbox.EgressPolicy
 	if e.sandboxPolicy != nil {
-		if policy := e.sandboxPolicy(ctx); policy != nil {
+		policy = e.sandboxPolicy(ctx)
+	}
+	blocked := func(err error) {
+		slog.Warn("[enrich] HTTP probe blocked by sandbox egress policy", "url", rawURL, "err", err)
+	}
+	// First what the sandbox scope decides without the network: the name, or
+	// the address when the URL holds one. A refusal here takes no cooldown.
+	_, literalErr := netip.ParseAddr(host)
+	literal := literalErr == nil
+	if policy != nil {
+		if literal {
 			if err := policy.CheckURL(ctx, rawURL); err != nil {
-				slog.Warn("[enrich] HTTP probe blocked by sandbox egress policy", "url", rawURL, "err", err)
+				blocked(err)
 				return
 			}
-			client = sandboxClient(policy)
+		} else if !policy.AllowsDomain(host) {
+			blocked(fmt.Errorf("domain %q is not in the task scope", host))
+			return
 		}
+	}
+	release, ok := reserve()
+	if !ok {
+		return
+	}
+	if policy != nil {
+		// Resolves a name: from here on the network was used, and a refusal
+		// keeps the cooldown.
+		if err := policy.CheckURL(ctx, rawURL); err != nil {
+			blocked(err)
+			return
+		}
+		client = sandboxClient(policy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// The target gate refused the connection without opening it.
+		if code, refused := intercept.IsTargetBlocked(err); refused && code != intercept.TargetResolveFailed {
+			release()
+		}
 		return
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	// The recording proxy answers an empty 502 when it cannot connect (global
+	// proxy down or unusable, refused target): that is not the site's status.
+	if resp.StatusCode == http.StatusBadGateway && len(body) == 0 && client == e.client &&
+		e.proxy != nil && e.proxy() != "" && !intercept.GateOn(ctx) {
+		return
+	}
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)

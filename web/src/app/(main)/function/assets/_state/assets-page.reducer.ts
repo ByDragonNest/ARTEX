@@ -61,6 +61,8 @@ export type AssetsPageState = {
   meta: AssetsMeta;
   /** Selected asset IDs. */
   selection: Set<number>;
+  /** Rows loaded on this tab, so a selected one can be named after paging away from it. */
+  seen: Map<number, Asset>;
   assetDelete: AssetsDeleteDialog;
   companyDelete: CompanyDeleteDialog;
 };
@@ -95,6 +97,7 @@ export const initialAssetsPageState: AssetsPageState = {
   listInfo: { rowsTab: "", dslError: "", refreshKey: 0 },
   meta: { companies: [], counts: {} },
   selection: new Set(),
+  seen: new Map(),
   assetDelete: { ids: [], open: false, deleting: false },
   companyDelete: { target: null, deleteAssets: false, deleting: false },
 };
@@ -130,11 +133,14 @@ export function assetsPageReducer(state: AssetsPageState, action: AssetsPageActi
         list: listReducer(state.list, { type: "list/cleared" }),
         listInfo: { ...state.listInfo, rowsTab: "", dslError: "" },
         selection: selectionReducer(state.selection, { type: "selection/cleared" }),
+        seen: new Map(),
       };
     case "queryChanged":
       if (action.query === state.filters.query) return state;
+      // A new search drops the selection: what it held may no longer be shown.
+      // The rows stay known: the old ones are on screen until the new ones load.
       return {
-        ...state,
+        ...withSelection(state, { type: "selection/cleared" }),
         filters: { ...state.filters, query: action.query },
         pagination: toFirstPage(state.pagination),
       };
@@ -154,6 +160,7 @@ export function assetsPageReducer(state: AssetsPageState, action: AssetsPageActi
       return {
         ...withList(state, { type: "list/loaded", items: action.rows, total: action.total }),
         listInfo: { ...state.listInfo, rowsTab: action.tab, dslError: "" },
+        seen: new Map([...state.seen, ...action.rows.map((row) => [row.id, row] as const)]),
       };
     case "listLoadFailed":
       return {
@@ -195,4 +202,20 @@ export function assetsPageReducer(state: AssetsPageState, action: AssetsPageActi
     case "companyDeleteFinished":
       return { ...state, companyDelete: { target: null, deleteAssets: false, deleting: false } };
   }
+}
+
+/** What the confirmation of a deletion of `ids` has to say, from the rows loaded so far. */
+export function deletionSummary(state: AssetsPageState) {
+  const visible = new Set(state.list.items.map((row) => row.id));
+  const assets = state.assetDelete.ids.flatMap((id) => state.seen.get(id) ?? []);
+  const hidden = state.assetDelete.ids.filter((id) => !visible.has(id));
+  return {
+    hidden: hidden.length,
+    hiddenNames: hidden.map((id) => {
+      const a = state.seen.get(id);
+      return a?.url || a?.domain || a?.app_name || a?.ip || `#${id}`;
+    }),
+    tasks: new Set(assets.flatMap((a) => a.task_ids ?? [])).size,
+    companies: new Set(assets.flatMap((a) => a.company_id ?? [])).size,
+  };
 }

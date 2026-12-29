@@ -157,7 +157,7 @@ func TestProveGoalRefusesLinkedTaskFactPG(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(taskA.ID) })
-	taskB, err := d.CreateTaskWithOptions("linked-task-602", "linked task", db.TaskCreateOptions{SourceTaskIDs: []int64{taskA.ID}})
+	taskB, err := d.CreateTaskWithOptions("linked-task-602", "linked task", db.TaskCreateOptions{SourceTaskIDs: []int64{taskA.ID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}

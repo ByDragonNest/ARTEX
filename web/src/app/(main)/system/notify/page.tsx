@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellIcon, PlusIcon, SendIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirmDelete } from "@/components/confirm-delete";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -232,8 +233,10 @@ export default function NotifyPage() {
     onError: (e) => toast.error(t("Test failed: {error}", { error: e.message }), { duration: 12000 }),
   });
 
+  const { confirm: confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   async function removeChannel(ch: NotificationChannel) {
     if (!channelsRead.seen) return;
+    if (!(await confirmDelete(ch.name))) return;
     try {
       await api.notifyDeleteChannel(ch.id);
       toast.success(t("Deleted: {name}", { name: ch.name }));
@@ -503,7 +506,13 @@ export default function NotifyPage() {
                     <Badge variant="outline">{KIND_LABEL[ch.kind] ?? ch.kind}</Badge>
                     <Badge variant="outline">{ch.mode === "digest" ? t("Digest") : t("Realtime")}</Badge>
                     {!ch.enabled && <Badge variant="outline">{t("Disabled")}</Badge>}
+                    {ch.config_error && <Badge variant="destructive">{t("Configuration unreadable")}</Badge>}
                   </div>
+                  {ch.config_error && (
+                    <p className="text-destructive text-xs">
+                      {t("Nothing is sent. Enter the configuration again, secrets included; deliveries wait.")}
+                    </p>
+                  )}
                   <FilterSummary filter={ch.filter} />
                 </CardContent>
               </Card>
@@ -642,6 +651,9 @@ export default function NotifyPage() {
                         ))}
                       </SelectContent>
                     </Select>
+                    <p className="text-muted-foreground text-xs">
+                      {t("A finding whose severity is not recognized is always sent, whatever the minimum.")}
+                    </p>
                   </div>
                   <div className="grid gap-2">
                     <Label htmlFor="n-inc">{t("Only these vulnerability types")}</Label>
@@ -718,6 +730,7 @@ export default function NotifyPage() {
           </div>
         </SheetContent>
       </Sheet>
+      {deleteDialog}
     </div>
   );
 }

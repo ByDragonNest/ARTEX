@@ -306,6 +306,9 @@ func (s *Server) recordDNSLogOOBHits(ctx context.Context, task *Task, handle dns
 	if firstReq := parsed[0].RawRequest; firstReq != "" {
 		detail += "\nraw_request_preview: " + stripNUL(preview(firstReq, 240))
 	}
+	if handle.Unreadable > 0 {
+		detail += fmt.Sprintf("\n[dnslog: %d entries could not be read and were skipped; they are not callbacks]", handle.Unreadable)
+	}
 	if handle.UnreadDropped > 0 || handle.NotifiedCapped {
 		detail += fmt.Sprintf("\n[dnslog buffer/dedupe cap reached: unread_dropped=%d notified_capped=%v]", handle.UnreadDropped, handle.NotifiedCapped)
 	}

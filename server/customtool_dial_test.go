@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,11 +129,12 @@ func TestCustomHTTPGateOffTransportUnchanged(t *testing.T) {
 		return intercept.WithTargetScope(context.Background(), intercept.TargetScope{TaskID: "7", Enabled: func() bool { return on }})
 	}
 	for name, ctx := range map[string]context.Context{"no scope": context.Background(), "flag off": scope(false)} {
-		if tr, recorder := s.httpToolTransport(ctx, "probe", s.chooseHTTPToolProxy(direct)); tr != nil || recorder {
-			t.Fatalf("%s: transport %+v, want nil (http.DefaultTransport)", name, tr)
+		// Gate off too, the pinned dialer applies the bans and the global proxy.
+		if tr, recorder := s.httpToolTransport(ctx, "probe", s.chooseHTTPToolProxy(direct)); tr == nil || recorder || tr.Proxy != nil || tr.DialContext == nil || !tr.DisableKeepAlives {
+			t.Fatalf("%s: transport %+v, want the pinned dialer without a proxy", name, tr)
 		}
-		if tr, recorder := s.httpToolTransport(ctx, "probe", s.chooseHTTPToolProxy(proxied)); tr == nil || recorder || tr.Proxy == nil || tr.DialContext != nil || tr.DisableKeepAlives {
-			t.Fatalf("%s, operator proxy: transport %+v, want the proxy transport without a dialer", name, tr)
+		if tr, recorder := s.httpToolTransport(ctx, "probe", s.chooseHTTPToolProxy(proxied)); tr == nil || recorder || tr.Proxy == nil || tr.DialContext == nil || !tr.DisableKeepAlives {
+			t.Fatalf("%s, operator proxy: transport %+v, want the proxy transport with the pinned dialer", name, tr)
 		}
 	}
 	if tr, recorder := s.httpToolTransport(scope(true), "probe", s.chooseHTTPToolProxy(proxied)); tr == nil || recorder || tr.Proxy == nil || tr.DialContext == nil || !tr.DisableKeepAlives {
@@ -152,7 +154,6 @@ func TestHTTPProxyTransportProxyScheme(t *testing.T) {
 		spec              httpExec
 		want              string
 	}{
-		{"recording proxy, global proxy with a scheme", "http://127.0.0.1:3128", httpExec{UseRecordingProxy: true}, "http://127.0.0.1:3128"},
 		{"operator proxy with a scheme", "", httpExec{Proxy: "http://10.0.0.5:8080"}, "http://10.0.0.5:8080"},
 		{"operator proxy as bare host:port", "", httpExec{Proxy: " 10.0.0.5:8080 "}, "http://10.0.0.5:8080"},
 	} {
@@ -220,6 +221,16 @@ func TestCustomHTTPRedirectHopDialPinned(t *testing.T) {
 	}
 	if got := dialer.calls()[before:]; !slices.Equal(got, []string{"203.0.113.7:" + startPort, "203.0.113.8:" + finalPort}) {
 		t.Fatalf("dialled %v, want the origin's then the hop's pinned address", got)
+	}
+}
+
+// With capture off the global proxy is not the transport's proxy: the pinned
+// dialer goes through it after checking the target.
+func TestHTTPToolGlobalProxyIsNotTheTransportProxy(t *testing.T) {
+	s := &Server{m: &Manager{globalProxy: "http://127.0.0.1:3128"}}
+	choice := s.chooseHTTPToolProxy(httpExec{UseRecordingProxy: true, Proxy: "http://10.0.0.5:8080"})
+	if choice.url != "" || choice.own != "" || choice.invalid {
+		t.Fatalf("choice = %+v, want no transport proxy", choice)
 	}
 }
 
@@ -293,10 +304,26 @@ func TestCustomHTTPOwnProxyGated(t *testing.T) {
 		t.Fatalf("dialled %v, want the pinned proxy only; the pinned address 203.0.113.7 is never dialled through a proxy", got)
 	}
 
-	// use_recording_proxy through the global proxy: not checked here, as before.
-	// The global proxy carries a scheme, as in production (ProxyAddr returns it
-	// as is with capture off); httpProxyTransport must not write a second one.
-	global := httptest.NewServer(proxy.Config.Handler)
+	// use_recording_proxy with capture off and a global proxy: the target is
+	// checked like a direct call's and the proxy is asked for its pinned
+	// address, never for its name.
+	var asked atomic.Value
+	global := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Store(r.Method + " " + r.Host)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		up, err := net.Dial("tcp", peer)
+		if err != nil {
+			return
+		}
+		defer up.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() { _, _ = io.Copy(up, conn) }()
+		_, _ = io.Copy(conn, up)
+	}))
 	t.Cleanup(global.Close)
 	g.m.mu.Lock()
 	g.m.globalProxy = global.URL
@@ -310,6 +337,9 @@ func TestCustomHTTPOwnProxyGated(t *testing.T) {
 	tool := g.s.buildCustomTool(&db.Tool{Key: "probe_bypass", Kind: "http", Exec: execJSON(t, map[string]any{"url": url, "use_recording_proxy": true})})
 	if out, isErr := callTool(t, tool, gatedCtx(task, 0), `{}`, nil); isErr || !strings.Contains(out, "probe-reached") || hits.Load() != before+1 {
 		t.Fatalf("use_recording_proxy: error=%v out=%q", isErr, out)
+	}
+	if got, want := asked.Load(), "CONNECT 203.0.113.7:"+port; got != want {
+		t.Fatalf("global proxy was asked %v, want %s", got, want)
 	}
 	if got := dialer.calls(); len(got) != dialled {
 		t.Fatalf("dialled %v; the global proxy is not dialled through the gate", got[dialled:])

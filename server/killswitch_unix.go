@@ -233,7 +233,7 @@ func selectTaskProcs(procs []procEntry, self, selfPGID int, taskDir string, priv
 // (well within the 5s pause SLA).
 func KillLocalTaskProcesses(taskDir string, priv ExecPrivilege) error {
 	if runtime.GOOS != "linux" {
-		return nil
+		return errLocalStopUnsupported
 	}
 	// Sweep once immediately, and if nothing matched yet, wait briefly for
 	// cancelExec to trigger child reparenting before declaring clean.

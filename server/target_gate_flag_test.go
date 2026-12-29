@@ -455,6 +455,7 @@ func TestTriggeredConversationInheritsGate(t *testing.T) {
 		t.Fatalf("pin the gated task: %+v ok=%v err=%v", p, ok, err)
 	}
 	gatedID, openID := taskRef(t, gated).TaskID, taskRef(t, open).TaskID
+	sameCustomer(t, g.m, gatedID, openID) // only such tasks share a chat (D-21)
 
 	// The server context is cancelled, so StartTriggeredRun only queues. The test
 	// takes the next run with the merge mode under test and runs it as the pump would.

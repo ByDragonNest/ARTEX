@@ -202,7 +202,13 @@ func intentLooksMutating(summary string) bool {
 	return mutatingIntentSummaryRe.MatchString(summary)
 }
 
+// extractIntentTargetHosts reads every anchored asset, for the lease check,
+// which must miss none. It is not for text a model reads.
 func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
+	return t.intentHosts(it, func(ids []int64) ([]*db.Asset, error) { return t.as.GetByIDs(ids) })
+}
+
+func (t *ToolSet) intentHosts(it intentItem, lookup func([]int64) ([]*db.Asset, error)) []string {
 	seen := map[string]bool{}
 	var hosts []string
 	add := func(h string) {
@@ -220,7 +226,7 @@ func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
 	}
 	if t.as != nil {
 		if ids := pidList(it.AssetIDs); len(ids) > 0 {
-			if assets, err := t.as.GetByIDs(ids); err == nil {
+			if assets, err := lookup(ids); err == nil {
 				for _, a := range assets {
 					if a == nil {
 						continue

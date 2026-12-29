@@ -21,10 +21,14 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/testnet"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/traffic/rewrite"
 )
+
+// fixtureTask is the capture owner of the exchanges seeded after evidenceFixture.
+var fixtureTask string
 
 func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	t.Helper()
@@ -49,6 +53,7 @@ func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	}
 	t.Cleanup(func() { tr.Close() })
 	store := New(pg, tr, filepath.Join(dir, "evidence"))
+	fixtureTask = fmt.Sprint(task.ID)
 	in := db.RecordFindingInput{TaskID: task.ID, ExplorationID: task.ExplorationID, Worker: "test", VulnClass: "TEST", Name: "Evidence fixture", Severity: "low", Summary: "local test"}
 	return store, in, dir
 }
@@ -70,7 +75,7 @@ func seedExchange(t *testing.T, s *Store, id string, body []byte, spill bool) {
 		}
 		inline = []byte("TRUNCATED PREVIEW")
 	}
-	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,'fixture.local','POST','/test',?,200,'application/octet-stream',2,?,'')`, id, time.Now().Unix(), "https://fixture.local/"+id, len(body))
+	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,?,'fixture.local','POST','/test',?,200,'application/octet-stream',2,?,'',?)`, id, time.Now().Unix(), "https://fixture.local/"+id, len(body), fixtureTask)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +222,7 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 	os.MkdirAll(legacy, 0o700)
 	os.WriteFile(filepath.Join(legacy, "request.http"), []byte("GET / HTTP/1.1\nHost: old.local\n"), 0o600)
 	os.WriteFile(filepath.Join(legacy, "response.http"), []byte("HTTP 200\n\nlegacy body"), 0o600)
-	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES('old',1,'old.local','GET','/','http://old.local/',200,'text/plain',0,11,'legacy')`)
+	_, err := s.Traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES('old',1,'old.local','GET','/','http://old.local/',200,'text/plain',0,11,'legacy',?)`, fixtureTask)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +347,8 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 
 func startRewriteProxy(t *testing.T, dir string) (*traffic.Traffic, string) {
 	t.Helper()
+	// The target is served on loopback, which the panel refuses.
+	t.Cleanup(intercept.AllowLoopbackTargetsForTest(true))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -441,6 +448,10 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 	}
 	rewrittenID := exchangeID("/rewritten")
 	plainID := exchangeID("/plain")
+	// This client carries no task identity: give the captures to the task.
+	if _, err := tr.DB().Exec(`UPDATE exchanges SET task_id=?`, fmt.Sprint(task.ID)); err != nil {
+		t.Fatal(err)
+	}
 
 	store := New(pg, tr, filepath.Join(dir, "evidence"))
 	in := db.RecordFindingInput{
@@ -483,7 +494,7 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 	if _, err := tr.DB().Exec(`DROP TABLE exchange_rewrites`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.prepare(ctx, []db.TrafficRef{{TrafficID: plainID, Role: "proof"}}); err == nil || !strings.Contains(err.Error(), "rewrite provenance") {
+	if _, err := store.prepare(ctx, []db.TrafficRef{{TrafficID: plainID, Role: "proof"}}, []string{fmt.Sprint(task.ID)}); err == nil || !strings.Contains(err.Error(), "rewrite provenance") {
 		t.Fatalf("prepare with broken exchange_rewrites = %v, want rewrite provenance error", err)
 	}
 }

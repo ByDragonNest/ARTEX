@@ -61,3 +61,7 @@ func joinPrefixes(ps []netip.Prefix) string {
 	}
 	return strings.Join(out, ",")
 }
+
+// NeverPrefixes returns a copy of the fixed bans, for the panel's own tools,
+// which refuse the same target addresses.
+func NeverPrefixes() []netip.Prefix { return mustParsePrefixes(neverCIDRs) }

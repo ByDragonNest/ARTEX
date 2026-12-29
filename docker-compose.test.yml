@@ -1,0 +1,216 @@
+# Throwaway build and test containers. Start it through scripts/test-docker.ps1
+# (Windows) or scripts/test-docker.sh, not by hand: they sync the source first,
+# keep the repository .env out and remove what they created.
+#
+# It shares nothing with an installation: no .env, no installation volume, no
+# Docker socket, no published port. The checkout is mounted read-only in the
+# sync container only; everything else works on the copy in the "work" volume.
+# Databases live in memory. Only the *-deps services and the image builds reach
+# the internet; the databases and every test run on an internal network.
+name: artex-citest
+
+x-limits: &limits
+  cpus: ${ARTEX_TEST_CPUS:-2}
+  mem_limit: ${ARTEX_TEST_MEMORY:-4g}
+
+# The Go release of the Dockerfile build stage, plus what the tests look for.
+x-go: &go
+  <<: *limits
+  image: artex-citest-go:local
+  pull_policy: never
+  user: "1001:1001"
+  volumes:
+    - work:/work
+    - gomod:/cache/mod
+    - gocache:/cache/build
+
+x-go-env: &go-env
+  # As in the worker image: without a UTF-8 locale tmux prints "_" for a tab.
+  LANG: C.UTF-8
+  GOMODCACHE: /cache/mod
+  GOCACHE: /cache/build
+  GOFLAGS: -buildvcs=false
+
+x-go-offline-env: &go-offline-env
+  <<: *go-env
+  GOPROXY: "off"
+
+# What the go-test job of ci.yml sets, and a missing database fails the run.
+x-go-pg-env: &go-pg-env
+  <<: *go-offline-env
+  ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+  ARTEX_TEST_REQUIRE_PG: "1"
+  ARTEX_TEST_VERBOSE: ${ARTEX_TEST_VERBOSE:-0}
+
+# PostgreSQL 16, as in docker-compose.yml and ci.yml. Data in memory.
+x-db: &db
+  image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+  networks: [offline]
+  environment:
+    POSTGRES_USER: artex
+    POSTGRES_PASSWORD: testpass
+    POSTGRES_DB: artextest
+    # The image trusts loopback, and here the tests connect over loopback: ask for
+    # the password as CI does (TestConnectWithoutPasswordRealPG).
+    POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+  tmpfs:
+    - /var/lib/postgresql/data
+  cpus: 1
+  mem_limit: 1g
+  healthcheck:
+    # Over TCP: the temporary server of the first initialization listens on the
+    # socket only, and must not count as ready.
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "artex", "-d", "artextest"]
+    interval: 2s
+    timeout: 5s
+    retries: 30
+
+services:
+  go-image:
+    image: artex-citest-go:local
+    build:
+      context: ./scripts
+      dockerfile_inline: |
+        FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff
+        RUN apt-get update && apt-get install -y --no-install-recommends python3 tmux && rm -rf /var/lib/apt/lists/*
+        # The CLI only, for the tests that render the compose files: no socket is mounted.
+        COPY --from=docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 /usr/local/bin/docker /usr/local/bin/docker
+        COPY --from=docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+        RUN useradd --uid 1001 --create-home tester && install -d -o 1001 -g 1001 /work /cache/mod /cache/build
+
+  node-image:
+    image: artex-citest-node:local
+    build:
+      context: ./scripts
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+        RUN install -d -o 1001 -g 1001 /work /cache/npm
+
+  sync:
+    <<: *go
+    network_mode: none
+    volumes:
+      - ./:/src:ro
+      - work:/work
+    command: ["bash", "/src/scripts/test-docker-inner.sh", "sync"]
+
+  go-deps:
+    <<: *go
+    environment: *go-env
+
+  web-deps: &node
+    <<: *limits
+    image: artex-citest-node:local
+    pull_policy: never
+    user: "1001:1001"
+    environment:
+      HOME: /tmp
+      npm_config_cache: /cache/npm
+    volumes:
+      - work:/work
+      - npm:/cache/npm
+
+  web:
+    <<: *node
+    networks: [offline]
+    environment:
+      HOME: /tmp
+      npm_config_cache: /cache/npm
+      npm_config_offline: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+      CI: "true"
+
+  checks:
+    <<: *go
+    networks: [offline]
+    environment: *go-offline-env
+
+  embed:
+    <<: *go
+    networks: [offline]
+    environment: *go-offline-env
+
+  root:
+    <<: *go
+    user: root
+    networks: [offline]
+    environment:
+      <<: *go-offline-env
+      ARTEX_TEST_VERBOSE: ${ARTEX_TEST_VERBOSE:-}
+
+  # The three groups of ci.yml, each with its own PostgreSQL. A test container
+  # shares its database's network namespace, so the DSN is localhost as in CI.
+  db-server: *db
+  db-trafficdb: *db
+  db-other: *db
+  db-pkg: *db
+  db-sql: *db
+
+  shard-server:
+    <<: *go
+    network_mode: service:db-server
+    depends_on:
+      db-server: { condition: service_healthy }
+    environment: *go-pg-env
+    command: ["bash", "/work/src/scripts/test-docker-inner.sh", "shard", "server"]
+
+  shard-trafficdb:
+    <<: *go
+    network_mode: service:db-trafficdb
+    depends_on:
+      db-trafficdb: { condition: service_healthy }
+    environment: *go-pg-env
+    command: ["bash", "/work/src/scripts/test-docker-inner.sh", "shard", "traffic-db"]
+
+  shard-other:
+    <<: *go
+    network_mode: service:db-other
+    depends_on:
+      db-other: { condition: service_healthy }
+    environment: *go-pg-env
+    command: ["bash", "/work/src/scripts/test-docker-inner.sh", "shard", "other"]
+
+  pkg:
+    <<: *go
+    network_mode: service:db-pkg
+    depends_on:
+      db-pkg: { condition: service_healthy }
+    environment: *go-pg-env
+
+  # The "online index scripts" step of ci.yml.
+  sql:
+    <<: *limits
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    network_mode: service:db-sql
+    depends_on:
+      db-sql: { condition: service_healthy }
+    working_dir: /work/src
+    volumes:
+      - work:/work:ro
+    entrypoint: ["sh", "-euc"]
+    command:
+      - |
+        base=postgres://artex:testpass@localhost:5432
+        psql "$$base/artextest" -X -v ON_ERROR_STOP=1 -c 'CREATE DATABASE artextest_sqlscripts'
+        db="$$base/artextest_sqlscripts"
+        psql "$$db" -X -q -v ON_ERROR_STOP=1 -f db/schema.sql
+        for f in db/migrations/*.sql; do psql "$$db" -X -q -v ON_ERROR_STOP=1 -f "$$f"; done
+        psql "$$db" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.sql
+        psql "$$db" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.rollback.sql
+
+networks:
+  offline:
+    internal: true
+
+volumes:
+  work:
+  # Caches kept between runs. The scripts create them; "clean-cache" removes them.
+  gomod:
+    name: artex-citest-gomod
+    external: true
+  gocache:
+    name: artex-citest-gocache
+    external: true
+  npm:
+    name: artex-citest-npm
+    external: true

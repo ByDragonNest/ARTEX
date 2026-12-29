@@ -71,7 +71,12 @@ func TestFingerprintRefusesReboundTargetAtDial(t *testing.T) {
 			g, task, res, dialer, goal, _, hits := fingerprintGate(t)
 			res.set("app.example.com", ip)
 			fp, _, err := g.s.FingerprintTarget(t.Context(), task, goal)
-			if err == nil || fp != nil || !strings.Contains(err.Error(), intercept.TargetApprovalPending+": the connection to") ||
+			// A metadata address is never a target: no approval is asked for it.
+			want := intercept.TargetApprovalPending
+			if ip == "169.254.169.254" {
+				want = intercept.TargetRuleBlocked
+			}
+			if err == nil || fp != nil || !strings.Contains(err.Error(), want+": the connection to") ||
 				!strings.Contains(err.Error(), "was not opened") {
 				t.Fatalf("rebound to %s: fp=%+v err=%v, want a refusal at the dial", ip, fp, err)
 			}

@@ -44,6 +44,13 @@ export const initialInterceptCardState: InterceptCardState = {
   requests: createRequests(["decide"]),
 };
 
+// canAllow is true only once the request being approved (interceptGetOne, not the
+// activity detail) has been loaded and is still open. Denying never needs it.
+export function canAllow(state: InterceptCardState, pendingId: number | null): boolean {
+  const { pending, decided } = state.approval;
+  return pendingId !== null && !decided && pending?.id === pendingId && pending.status === "pending";
+}
+
 export function interceptCardReducer(state: InterceptCardState, action: InterceptCardAction): InterceptCardState {
   if (isRequestAction<InterceptCardRequest>(action)) {
     return setSlice(state, "requests", requestReducer(state.requests, action));

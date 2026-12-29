@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -60,6 +62,35 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 // agent re-registering the same account overwrites the password in place instead
 // of piling up a second row.
 func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCredential, error) {
+	return upsertTaskCredential(d, taskID, in)
+}
+
+// TaskCredentialError names the entry of a new task's list that was refused, by
+// position. It never carries the entry's values: one of them is a password.
+type TaskCredentialError struct {
+	Row int // 1-based position in TaskCreateOptions.Credentials
+	Err error
+}
+
+func (e *TaskCredentialError) Error() string {
+	return fmt.Sprintf("invalid credential in row %d: %v", e.Row, e.Err)
+}
+
+func (e *TaskCredentialError) Unwrap() error { return e.Err }
+
+// checkTaskCredentials validates a new task's list before anything is written.
+func checkTaskCredentials(list []TaskCredentialInput) error {
+	for i, in := range list {
+		if _, err := in.normalize(); err != nil {
+			return &TaskCredentialError{Row: i + 1, Err: err}
+		}
+	}
+	return nil
+}
+
+func upsertTaskCredential(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, taskID int64, in TaskCredentialInput) (TaskCredential, error) {
 	in, err := in.normalize()
 	if err != nil {
 		return TaskCredential{}, err
@@ -69,7 +100,7 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		return TaskCredential{}, err
 	}
 	var c TaskCredential
-	err = d.QueryRow(`
+	err = q.QueryRow(`
 		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE

@@ -28,11 +28,11 @@ func TestSandboxRunInfoFailsClosedWhenDenyRulesCannotBeRead(t *testing.T) {
 		TaskID:       "deny-unavailable",
 		ScopeDomains: []string{"example.com"},
 		DenyRules:    stale,
-		ResolveDeny: func(context.Context) ([]sandbox.DenyRule, error) {
+		RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
 			if failing {
-				return nil, readErr
+				return sandbox.EgressSpec{}, readErr
 			}
-			return stale, nil
+			return sandbox.EgressSpec{Domains: []string{"example.com"}, DenyRules: stale}, nil
 		},
 	})
 	runner := &countingRunner{}

@@ -24,12 +24,18 @@ type workerExemptionsKey struct{}
 
 type runtimeEgressKey struct{}
 
-// WithRuntimeEgress marks mandatory sandbox execution. Only trusted context
+// WithRuntimeEgress marks mandatory execution in the sandbox identified by
+// sandboxID (a task id, or "retest-<conversation id>"). Only trusted context
 // setup may set this; tool arguments cannot opt out of the target gate. It
 // applies to Bash preflight and rendered command/script handlers, never to a
 // custom tool's generic preflight: its kind can change during an intent.
-func WithRuntimeEgress(ctx context.Context) context.Context {
-	return context.WithValue(ctx, runtimeEgressKey{}, true)
+func WithRuntimeEgress(ctx context.Context, sandboxID string) context.Context {
+	return context.WithValue(ctx, runtimeEgressKey{}, sandboxID)
+}
+
+func runtimeEgressSandbox(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(runtimeEgressKey{}).(string)
+	return id, ok
 }
 
 // WithWorkerCommandExemptions attaches exact host:port platform endpoints
@@ -123,7 +129,7 @@ func runtimeEgressOwnsCall(ctx context.Context, tool string, input []byte) bool 
 	if inner, _, ok := UnwrapExtraTool(tool, input); ok {
 		tool = inner
 	}
-	enabled, _ := ctx.Value(runtimeEgressKey{}).(bool)
+	_, enabled := runtimeEgressSandbox(ctx)
 	return enabled && tool == "Bash"
 }
 
@@ -132,8 +138,7 @@ func runtimeEgressOwnsCall(ctx context.Context, tool string, input []byte) bool 
 // but those do not replace a target-gate pin; retain the classic scan for them.
 // Until #821 covers runtime denies, all block kinds also require the scan.
 func (i *Interceptor) runtimeEgressMayOwnCall(ctx context.Context, scope TargetScope) (bool, TargetResult) {
-	enabled, _ := ctx.Value(runtimeEgressKey{}).(bool)
-	if !enabled {
+	if _, enabled := runtimeEgressSandbox(ctx); !enabled {
 		return false, TargetResult{}
 	}
 	ref, err := scope.ref()
@@ -166,22 +171,28 @@ func (i *Interceptor) runtimeEgressMayOwnCall(ctx context.Context, scope TargetS
 	return true, TargetResult{}
 }
 
-// ownProxyExemptions are the HTTP and SOCKS ports of the task's own egress
-// proxy, for a call the sandbox runs for that task. The worker reaches the
-// network only through that proxy, which enforces the task's egress policy
-// itself, and its name resolves only on the task network: an approval for it
-// could never succeed.
+// ownProxyExemptions are the HTTP and SOCKS ports of the caller's own egress
+// proxy, for a call the sandbox runs for that task or retest. The worker reaches
+// the network only through that proxy, which enforces the egress policy itself,
+// and its name resolves only on the sandbox network: an approval for it could
+// never succeed. A retest must also run in the sandbox of its own conversation.
 func ownProxyExemptions(ctx context.Context, ref db.TargetScopeRef) []string {
-	enabled, _ := ctx.Value(runtimeEgressKey{}).(bool)
-	if !enabled || ref.TaskID <= 0 {
+	id, enabled := runtimeEgressSandbox(ctx)
+	if !enabled {
 		return nil
 	}
-	name := sandbox.ProxyName(strconv.FormatInt(ref.TaskID, 10))
+	switch {
+	case ref.TaskID > 0:
+		id = strconv.FormatInt(ref.TaskID, 10)
+	case ref.ConversationID <= 0 || id != "retest-"+strconv.FormatInt(ref.ConversationID, 10):
+		return nil
+	}
+	name := sandbox.ProxyName(id)
 	return []string{db.TargetKey(name, sandbox.DefaultProxyPort), db.TargetKey(name, sandbox.DefaultSocksPort)}
 }
 
 // workerCommandExemptions returns all derived target keys exempt for a worker
-// command: the task's own sandbox egress proxy ports plus any operator-configured
+// command: the caller's own sandbox egress proxy ports plus any operator-configured
 // worker platform endpoints (such as ADB device endpoints) from
 // SetWorkerCommandExemptions or trusted context setup.
 func (i *Interceptor) workerCommandExemptions(ctx context.Context, ref db.TargetScopeRef) []string {

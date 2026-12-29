@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -293,7 +293,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		}
 	}
 	if canonicalHost != "" {
-		warnings = append(warnings, fmt.Sprintf("page references canonical/alternate host %s (task target host is %s) — verify vhost alignment", canonicalHost, rootHost))
+		warnings = append(warnings, fmt.Sprintf("page references canonical/alternate host (target text %q; task target host is %s) — verify vhost alignment", targetText(canonicalHost), rootHost))
 	}
 
 	fp := &TargetFingerprint{
@@ -316,8 +316,10 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		probeDesc = fmt.Sprintf("probes=/login:%d /signup:%d /app:%d /docs:%d",
 			probePaths["/login"], probePaths["/signup"], probePaths["/app"], probePaths["/docs"])
 	}
-	summary := fmt.Sprintf("Target fingerprint %s: HTTP %d (%s), title=%q, server=%q, %s",
-		sanitizedURL, fp.Status, fp.ContentType, fp.Title, fp.Server, probeDesc)
+	// The summary is read as a system-confirmed fact: what the target wrote goes
+	// in short and labelled. The full values stay in the fingerprint details.
+	summary := fmt.Sprintf("Target fingerprint %s: HTTP %d (target text %q), title=target text %q, server=target text %q, %s",
+		sanitizedURL, fp.Status, targetText(fp.ContentType), targetText(fp.Title), targetText(fp.Server), probeDesc)
 	if len(warnings) > 0 {
 		summary += "; WARNING: " + strings.Join(warnings, " | ")
 	}
@@ -353,14 +355,12 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 // fingerprintTransport routes through the recording proxy while capture is on,
 // attributing each exchange to the task. The recorder's pinned upstream leg
 // preserves the target-gate and sandbox address checks and leaves through the
-// configured global proxy. With capture off, gate and sandbox checks choose a
-// pinned target address before a tunnel to that address is opened through the
-// global proxy, so the external proxy never resolves the target name. Without
-// either proxy, the same pinned direct transport is retained.
+// configured global proxy. With capture off the pinned dialer does the same: it
+// opens the checked address over the global proxy route, so the external proxy
+// never resolves the target name.
 func (s *Server) fingerprintTransport(taskID string, policy *sandbox.EgressPolicy) *fingerprintProxyTransport {
 	if s != nil && s.m != nil {
-		configuredProxy := strings.TrimSpace(s.m.GlobalProxy())
-		if recorder := s.m.Traffic(); recorder != nil && s.m.TrafficEnabled() && recorder.UsesUpstreamProxy(configuredProxy) {
+		if recorder := s.m.Traffic(); recorder != nil && s.m.TrafficEnabled() && recorder.UsesUpstreamProxy(strings.TrimSpace(s.m.GlobalProxy())) {
 			proxy := httpToolProxy{url: proxyURLString(recorder.ProxyAddr()), caFile: recorder.CACertPath()}
 			if tr, _ := s.httpProxyTransport(proxy); tr != nil {
 				transport := &fingerprintProxyTransport{Transport: tr}
@@ -408,16 +408,6 @@ func (s *Server) fingerprintTransport(taskID string, policy *sandbox.EgressPolic
 				}
 				return transport
 			}
-		}
-		if configuredProxy != "" {
-			proxy := proxyURLString(configuredProxy)
-			open, err := traffic.ProxyDialer(proxy)
-			if err != nil {
-				open = func(context.Context, string, string) (net.Conn, error) {
-					return nil, errors.New("target fingerprint: configured global proxy is invalid")
-				}
-			}
-			return &fingerprintProxyTransport{Transport: fingerprintTransportVia(policy, open)}
 		}
 	}
 	return &fingerprintProxyTransport{Transport: directFingerprintTransport(policy)}
@@ -501,27 +491,19 @@ func (c *fingerprintPinnedConn) Close() error {
 	return c.Conn.Close()
 }
 
+// directFingerprintTransport leaves HTTP proxying disabled deliberately:
+// net/http dials the target, the sandbox and gate replace its name with an
+// approved IP, and the pinned dialer opens that IP over the global proxy route.
+// The request still keeps the original URL host for the HTTP Host header and
+// TLS ServerName.
 func directFingerprintTransport(policy *sandbox.EgressPolicy) *http.Transport {
-	return fingerprintTransportVia(policy, nil)
-}
-
-// fingerprintTransportVia leaves HTTP proxying disabled deliberately: net/http
-// dials the target, the sandbox and gate replace its name with an approved IP,
-// and open then tunnels that IP through global_proxy. The request still keeps
-// the original URL host for the HTTP Host header and TLS ServerName.
-func fingerprintTransportVia(policy *sandbox.EgressPolicy, open func(context.Context, string, string) (net.Conn, error)) *http.Transport {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		base = &http.Transport{}
 	}
 	tr := base.Clone()
 	tr.Proxy = nil
-	var dial func(context.Context, string, string) (net.Conn, error)
-	if open == nil {
-		dial = intercept.PinnedDialer("target_fingerprint", true)
-	} else {
-		dial = intercept.PinnedDialerVia("target_fingerprint", true, open)
-	}
+	dial := intercept.PinnedDialer("target_fingerprint", true)
 	if policy != nil {
 		dial = agent.SandboxScopeDialContext("target_fingerprint", policy, dial)
 	}
@@ -582,4 +564,22 @@ func (s *Server) fingerprintTaskAsync(t *Task, seedText string) {
 			log.Printf("[fingerprint] task %s (%q): %v", t.ID, urlStr, err)
 		}
 	}()
+}
+
+// targetTextMax bounds a string written by the target inside a fact summary.
+const targetTextMax = 120
+
+// targetText strips control and formatting characters from a string the target
+// wrote, collapses its spaces and cuts it at targetTextMax runes.
+func targetText(s string) string {
+	s = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return ' '
+		}
+		return r
+	}, s)), " ")
+	if r := []rune(s); len(r) > targetTextMax {
+		return string(r[:targetTextMax])
+	}
+	return s
 }

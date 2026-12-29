@@ -30,11 +30,11 @@ func TestTaskLLMSpendCountsJudgeNotChat(t *testing.T) {
 	insert("judge", 30, 10)
 	insert("chat", 1000, 1000)
 
-	tokens, turns, err := d.TaskLLMSpend(taskID)
+	tokens, turns, maxCall, err := d.TaskLLMSpend(taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tokens != 40 || turns != 1 {
+	if tokens != 40 || turns != 1 || maxCall != 40 {
 		t.Fatalf("tokens=%d turns=%d, want the judge row only (40 tokens, 1 turn)", tokens, turns)
 	}
 }

@@ -265,16 +265,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if n, err := backend.Recover(ctx); err != nil {
-		log.Printf("[runner] startup container recovery warning: %v", err)
-	} else {
-		log.Printf("[runner] recovered %d managed task container(s) by label", n)
-	}
-
 	rs, err := sandbox.NewRunnerServer(token, version, backend)
 	if err != nil {
 		log.Fatalf("[runner] init failed: %v", err)
 	}
+	rs.StartRecovery(ctx)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           rs.Handler(),

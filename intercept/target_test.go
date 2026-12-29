@@ -534,8 +534,10 @@ func TestExtractDoesNotTreatFileNamesAsHosts(t *testing.T) {
 // connection. Each asserts that no target is extracted, which is the gap. They
 // change only if that decision changes.
 
+// A name without a dot stays unread, and so does one a program that is not
+// listed takes.
 func TestBypass_BareHostnameNotExtracted(t *testing.T) {
-	for _, cmd := range []string{"nmap app.example.com", "ping -c1 app.example.com", "curl app.example.com/login", "ssh root@app.example.com", "nc db 5432"} {
+	for _, cmd := range []string{"nc db 5432", "curl intranet", "dig app.example.com", "whois app.example.com", "curl $HOST", "H=app.example.com; ssh $H"} {
 		wantTargets(t, cmd, targetsOf("Bash", command(cmd)))
 	}
 }

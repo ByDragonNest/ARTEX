@@ -100,6 +100,14 @@ func ExportEgressGuardScope(pg *db.DB, taskIDs []int64) (EgressGuardScope, error
 				out.Domains = append(out.Domains, d)
 			}
 		}
+		// The overlay matches suffixes only, so an exact name is left out.
+		for _, d := range info.ExactDomains {
+			if !egressGuardDomainRE.MatchString(d) {
+				skip(d, "not a hostname suffix")
+				continue
+			}
+			skip(d, "exact domain, egress-guard matches suffixes only")
+		}
 		for _, p := range pol.CIDRs {
 			c := p.String()
 			if !p.Addr().Is4() {

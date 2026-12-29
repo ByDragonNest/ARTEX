@@ -146,6 +146,19 @@ func TestSandboxedWebFetchHonorsLiteralIPGrant(t *testing.T) {
 	// No resolver override: the dialed host is already a literal IP
 	// (httptest always binds 127.0.0.1), so there is nothing to resolve.
 
+	// With the production bans no grant opens loopback: refused, nothing asked.
+	restore := intercept.AllowLoopbackTargetsForTest(false)
+	defer restore()
+	if body, isErr := callWebFetch(t, ctx, "", srv.URL+"/ok"); !isErr || strings.Contains(body, "LITERAL_IP_OK") {
+		t.Fatalf("sandboxed WebFetch to a granted loopback address: isError=%v body=%q, want a refusal", isErr, body)
+	}
+	if open := openRedirectRequests(t, d, taskID); len(open) != 0 {
+		t.Fatalf("approval requests for a banned target: %v", open)
+	}
+
+	// The grant itself still covers a literal address: the sandbox identity
+	// keeps its IP kind.
+	restore()
 	body, isErr := callWebFetch(t, ctx, "", srv.URL+"/ok")
 	if isErr || !strings.Contains(body, "LITERAL_IP_OK") {
 		t.Fatalf("sandboxed WebFetch to a literal-IP target covered by an IP/CIDR grant: isError=%v body=%q, want the grant to be honored", isErr, body)

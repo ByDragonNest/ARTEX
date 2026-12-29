@@ -50,8 +50,8 @@ INSERT INTO findings(task_id,vulnclass,name,summary,severity,status) VALUES
 		t.Fatal(err)
 	}
 	if _, err := m.pg.Exec(`
-INSERT INTO finding_retests(finding_id,status,verdict,snapshot)
-SELECT id,'completed','fixed','{}'::jsonb FROM findings WHERE task_id=$1 AND name='Invoice IDOR'`, taskID); err != nil {
+INSERT INTO finding_retests(finding_id,status,verdict,snapshot,decision)
+SELECT id,'completed','fixed','{}'::jsonb,'confirmed' FROM findings WHERE task_id=$1 AND name='Invoice IDOR'`, taskID); err != nil {
 		t.Fatal(err)
 	}
 

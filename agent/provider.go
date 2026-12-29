@@ -641,15 +641,12 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	capt := llmrec.CaptureFrom(req.Context())
 	capt.SetRequest(requestBodySnapshot(req))
 
-	resp, err := t.base.RoundTrip(req)
+	// Waits out an in-flight 402 here, outside the base transport's header
+	// timeout. A 429 rewritten to 402 below never waits.
+	resp, err := roundTripWaiting(t.base, req, capt)
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
-	// 429 branch below reads through this wrapper, so its body lands in the
-	// capture before being replaced.
-	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
-
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
@@ -798,6 +795,8 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// A test reports what the provider answers, it never waits to retry.
+	ctx = llmpolicy.WithWaitLimit(ctx, 0, nil)
 	// Capture the raw wire messages: what a connection test most needs to see is
 	// exactly what the gateway returned (status code + response body), which is gone
 	// once norma decodes the response into StreamEvents. quotaAwareTransport finds

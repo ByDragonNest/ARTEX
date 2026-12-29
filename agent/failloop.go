@@ -24,6 +24,10 @@ var ErrFailLoopDetected = errors.New("failure loop detected")
 type FailLoopError struct {
 	Tool  string
 	Count int
+	// AwaitsTarget marks a call the platform itself refused because its target
+	// waits for an approval: only an operator can unblock it. It is set from the
+	// refusal record, never from the output text, which a target can write.
+	AwaitsTarget bool
 }
 
 func (e *FailLoopError) Error() string {
@@ -71,7 +75,8 @@ type failCall struct {
 // The count is per (tool, input, error) signature, so interleaved calls to
 // other tools do not hide the loop, and a later success on the same call
 // clears its count (the failure was intermittent, not deterministic).
-// Budget wrap-up refusals (WorkerBudgetWrapup) are never counted: once the
+// Wrap-up refusals (WorkerWrapupRefusal) are not counted either, and budget
+// wrap-up refusals (WorkerBudgetWrapup) are never counted: once the
 // intent's budget is spent the hook refuses every non-write-back call with
 // the same message by design, and a resumed run gets a fresh budget meter,
 // so counting those refusals would pause the intent on its own wrap-up.
@@ -105,9 +110,9 @@ func (d *failLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	if !ok {
 		return nil
 	}
-	if isError && strings.Contains(output, WorkerBudgetWrapup) {
-		// The harness's budget wrap-up refusal (hook-prepended
-		// "Blocked by hook: " + WorkerBudgetWrapup): the call never ran,
+	if isError && (strings.Contains(output, WorkerBudgetWrapup) || strings.Contains(output, WorkerWrapupRefusal)) {
+		// The harness's wrap-up refusals (hook-prepended "Blocked by hook: "
+		// + WorkerBudgetWrapup or WorkerWrapupRefusal): the call never ran,
 		// so this is not a tool failure. It neither counts toward the
 		// threshold nor clears an existing count.
 		return nil

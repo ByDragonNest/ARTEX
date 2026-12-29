@@ -53,6 +53,8 @@ const transpile = (file) =>
 const sources = {
   "@/lib/auth": output,
   "@/lib/api-fetch": transpile("../src/lib/api-fetch.ts"),
+  "@/lib/egress": transpile("../src/lib/egress.ts"),
+  "@/lib/skill-path": transpile("../src/lib/skill-path.ts"),
   "@/lib/api": transpile("../src/lib/api.ts"),
 };
 
@@ -95,6 +97,7 @@ function browser(respond, protocol = "https:") {
         // Empty base keeps sseUrl same-origin; the test checks the constructor arguments.
         process: { env: { NEXT_PUBLIC_SSE_BASE: "" } },
         document,
+        Event,
         FormData,
         URLSearchParams,
         URL: class extends URL {
@@ -120,6 +123,9 @@ function browser(respond, protocol = "https:") {
             text: async () => body,
             blob: async () => body,
             headers: { get: () => null },
+            clone() {
+              return this;
+            },
           };
         },
       });
@@ -145,6 +151,7 @@ function browser(respond, protocol = "https:") {
     ...load("@/lib/auth"),
     ...load("@/lib/api-fetch"),
     ...load("@/lib/api"),
+    ...load("@/lib/egress"),
     sseCalls,
     storage,
     window,
@@ -292,6 +299,19 @@ test("other errors from http() are unchanged", async () => {
   assert.equal(b.window.location.href, "/tasks");
 });
 
+test("a 409 naming a broad value to confirm carries it on the error", async () => {
+  const b = browser(() => ({
+    status: 409,
+    body: '{"error":"confirm it","confirm_value":"github.io","confirm_reason":"private suffix"}',
+  }));
+  await assert.rejects(b.http("/tasks"), (e) => {
+    assert.equal(e.message, "confirm it");
+    assert.equal(e.confirm.value, "github.io");
+    assert.equal(e.confirm.reason, "private suffix");
+    return true;
+  });
+});
+
 test("openSSE wires the token getter and clearSession into SSEStream", () => {
   const b = browser(() => assert.fail("no request expected"));
   b.openSSE("/events");
@@ -400,4 +420,35 @@ test("no other source file calls the network directly", () => {
     if (direct(file, readFileSync(new URL(file, src), "utf8"))) offenders.push(file);
   }
   assert.deepEqual(offenders, []);
+});
+
+test("a 428 direct_egress is confirmed once and repeated, with or without a body", async () => {
+  const calls = [
+    ["resume_planning", (api) => api.controlTask("7", "resume_planning"), { action: "resume_planning" }],
+    ["rerun", (api) => api.rerunIntent("7", "3"), {}],
+    ["rerun-blocked", (api) => api.rerunBlocked("7"), {}],
+    ["new goal", (api) => api.addGoal("7", "goal"), { text: "goal", vulnclass: "" }],
+    ["edited goal", (api) => api.updateGoal("7", "2", "goal"), { text: "goal", vulnclass: "" }],
+    ["follow-up", (api) => api.deepenFinding("5", "more"), { description: "more" }],
+    ["retest", (api) => api.startFindingRetest("5", "notes", false), undefined],
+  ];
+  for (const [name, call, sent] of calls) {
+    for (const answer of [true, false]) {
+      const bodies = [];
+      const app = browser((_url, init) => {
+        bodies.push(init.body ? JSON.parse(init.body) : {});
+        return bodies.length === 1 ? { status: 428, body: '{"code":"direct_egress"}' } : { status: 200, body: "{}" };
+      });
+      app.window.dispatchEvent = () => true;
+      app.setDirectEgressAsker(async () => answer);
+      const done = call(app.api);
+      if (answer) await done;
+      else await assert.rejects(done, (error) => error.status === 428, name);
+      assert.equal(bodies.length, answer ? 2 : 1, name);
+      if (answer) {
+        assert.deepEqual(bodies[1], { ...bodies[0], confirm_direct_egress: true }, name);
+        if (sent) assert.deepEqual(bodies[0], sent, name);
+      }
+    }
+  }
 });

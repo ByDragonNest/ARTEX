@@ -129,8 +129,9 @@ func TestArgvRejectsWrappers(t *testing.T) {
 		"env FOO=1 nmap", "/usr/bin/env nmap", "exec nmap x", "eval nmap x", `"command" rm x`)
 }
 
-// A command that does not parse is no match, never an error: Match reports
-// no rule and the normal flow (judge, approval) continues.
+// A command that does not parse never satisfies an allow rule, and is no
+// error: Match reports no rule and the normal flow (judge, approval) continues.
+// Deny and ask rules may match it, see unparsed_test.go.
 func TestArgvParseFailureIsNoMatch(t *testing.T) {
 	ic := New(nil)
 	ic.SetRulesForTest([]db.InterceptRule{{ID: 1, Name: "argv allow whois", Enabled: true, MatchTarget: "tool_input",

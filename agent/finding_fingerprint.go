@@ -21,6 +21,8 @@ type findingFingerprintMatch struct {
 	FindingID   int64
 	NodeID      int64
 	Fingerprint string
+	// TaskID is the other task that owns the finding, 0 when it is this task's.
+	TaskID int64
 }
 
 var (
@@ -251,6 +253,7 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 			}
 		}
 	}
+	nodes = t.ts.DropUnseenFindings(t.taskID, nodes)
 	if len(nodes) == 0 {
 		return findingFingerprintMatch{}, false
 	}
@@ -307,11 +310,15 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		if existingFP != "" && existingFP == candFP {
 			slog.Info("[dedup] deterministic fingerprint matched existing finding",
 				"finding_id", n.FindingID, "node_id", n.ID, "fingerprint", candFP)
-			return findingFingerprintMatch{
+			match := findingFingerprintMatch{
 				FindingID:   n.FindingID,
 				NodeID:      n.ID,
 				Fingerprint: candFP,
-			}, true
+			}
+			if n.Inherited {
+				match.TaskID = n.SourceTaskID
+			}
+			return match, true
 		}
 	}
 	return findingFingerprintMatch{}, false

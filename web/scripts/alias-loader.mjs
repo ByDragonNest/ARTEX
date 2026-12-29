@@ -9,6 +9,8 @@ import { readFile } from "node:fs/promises";
 const SRC = new URL("../src/", import.meta.url);
 
 export async function resolve(specifier, context, nextResolve) {
+  // next has no "exports" map, so Node needs the file name the bundler infers.
+  if (specifier === "next/link") return nextResolve("next/link.js", context);
   if (specifier.startsWith("@/")) {
     const base = new URL(specifier.slice(2), SRC).href;
     for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`]) {

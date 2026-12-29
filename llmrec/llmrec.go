@@ -66,6 +66,17 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+type sideAccountContextKey struct{}
+
+type sideAccount struct{ taskID, worker string }
+
+// WithSideAccount books the calls under ctx to a task under their own lane, so
+// their spend shows with the task. A call that names its lane itself (the judge)
+// is left as it was: its lane counts against the task budget.
+func WithSideAccount(ctx context.Context, taskID, worker string) context.Context {
+	return context.WithValue(ctx, sideAccountContextKey{}, sideAccount{taskID, worker})
+}
+
 type usageSinkContextKey struct{}
 
 // WithUsageSink attaches a callback that receives the usage of every metered
@@ -146,6 +157,24 @@ func parseSession(s string) (taskID, worker string) {
 	return taskID, worker
 }
 
+// attribution is the task, lane and exploration a call under ctx is booked to.
+func attribution(ctx context.Context, session string) (taskID, worker string, expID int64) {
+	parsedID, worker := parseSession(session)
+	expID = db.ParseExpID(parsedID)
+	taskID = TaskIDFrom(ctx)
+	if taskID == "" {
+		// Backward compatibility for non-task callers. For task calls, the task
+		// runtime always supplies the registry id explicitly.
+		taskID = parsedID
+	}
+	if ov := workerFrom(ctx); ov != "" {
+		worker = ov
+	} else if a, ok := ctx.Value(sideAccountContextKey{}).(sideAccount); ok {
+		taskID, worker = a.taskID, a.worker
+	}
+	return taskID, worker, expID
+}
+
 // Stream implements llm.Provider. It delegates to the inner provider, accumulates
 // the streamed events to reconstruct the response, and records the full exchange.
 //
@@ -161,17 +190,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
-	parsedID, worker := parseSession(session)
-	if ov := workerFrom(ctx); ov != "" {
-		worker = ov
-	}
-	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		// Backward compatibility for non-task callers. For task calls, the task
-		// runtime always supplies the registry id explicitly.
-		taskID = parsedID
-	}
+	taskID, worker, expID := attribution(ctx, session)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -291,15 +310,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
-	parsedID, worker := parseSession(session)
-	if ov := workerFrom(ctx); ov != "" {
-		worker = ov
-	}
-	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		taskID = parsedID
-	}
+	taskID, worker, expID := attribution(ctx, session)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {

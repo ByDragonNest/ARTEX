@@ -335,8 +335,14 @@ func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return "", &recordError{"clearing rewrite trace", err}
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`, id, now.Unix(), host, method, tmpl, display, status, ct, len(rq.body), 0, taskID)
+	// An event stream is incomplete until it ends with its events recorded
+	// (finishSSE): an open or abandoned one proves nothing.
+	incomplete, wireErr := 0, ""
+	if kind == "sse" {
+		incomplete, wireErr = 1, wireStreamOpen
+	}
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,incomplete,wire_error)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`, id, now.Unix(), foldHost(host), method, tmpl, display, status, ct, len(rq.body), 0, taskID, incomplete, wireErr)
 	if err != nil {
 		return "", &recordError{"writing index", err}
 	}

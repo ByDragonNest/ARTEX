@@ -62,7 +62,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if i > 0 {
 			b.WriteString("---\n\n")
 		}
-		fmt.Fprintf(&b, "### %d. %s\n\n", i+1, findingHeading(f.Severity, findingTitle(f)))
+		fmt.Fprintf(&b, "### %d. %s\n\n", i+1, printedHeading(f.Severity, findingTitle(f)))
 		writeExportDetails(&b, f, nil)
 	}
 	return b.String()
@@ -71,7 +71,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 // SingleFindingMarkdown renders one Markdown document for a ZIP archive.
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\n", findingHeading(f.Severity, findingTitle(f)))
+	fmt.Fprintf(&b, "# %s\n\n", printedHeading(f.Severity, findingTitle(f)))
 	writeExportDetails(&b, f, &generatedAt)
 	return b.String()
 }
@@ -87,12 +87,12 @@ func writeExportDetails(b *strings.Builder, f *db.DBFinding, generatedAt *time.T
 	name := findingTitle(f)
 	writeFindingSummary(b, name, f.Summary, single)
 	if f.VulnClass != "" && f.VulnClass != name {
-		fmt.Fprintf(b, "- **Class**: %s\n", f.VulnClass)
+		fmt.Fprintf(b, "- **Class**: %s\n", inline(f.VulnClass))
 	}
-	fmt.Fprintf(b, "- **Status**: %s\n", nz(f.Status, "pending"))
-	fmt.Fprintf(b, "- **Report stage**: %s\n", nz(f.ReportState, "none"))
+	fmt.Fprintf(b, "- **Status**: %s\n", nz(inline(f.Status), "pending"))
+	fmt.Fprintf(b, "- **Report stage**: %s\n", nz(inline(f.ReportState), "none"))
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
-		fmt.Fprintf(b, "- **Task**: %s\n", desc)
+		fmt.Fprintf(b, "- **Task**: %s\n", inline(desc))
 	}
 	fmt.Fprintf(b, "- **Found at**: %s\n", reportTime(f.CreatedAt))
 	if single {
@@ -245,9 +245,17 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 	}
 	fmt.Fprintf(&out, "Evidence version: %d · bindings: %d\n\n", f.EvidenceVersion, len(f.TrafficBindings))
 	for i, b := range f.TrafficBindings {
-		fmt.Fprintf(&out, "%d. **Evidence #%d · %s** — `%s %s`, status %d\n", i+1, b.ID, b.Role, b.Snapshot.Method, strings.ReplaceAll(b.Snapshot.URL, "`", "%60"), b.Snapshot.Status)
+		if b.Foreign {
+			fmt.Fprintf(&out, "%d. **Evidence #%d · %s** — not included: %s\n", i+1, b.ID, inline(b.Role), inline(b.Invalid))
+			continue
+		}
+		fmt.Fprintf(&out, "%d. **Evidence #%d · %s** — `%s %s`, status %d\n", i+1, b.ID, inline(b.Role), codeText(b.Snapshot.Method), codeText(b.Snapshot.URL), b.Snapshot.Status)
+		if warning := b.Invalid + b.Unchecked; warning != "" {
+			fmt.Fprintf(&out, "   **Warning:** %s\n", inline(warning))
+		}
 		if b.Note != "" {
-			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(b.Note, "\n", "\n   "))
+			note := strings.ReplaceAll(strings.ReplaceAll(b.Note, "\r\n", "\n"), "\r", "\n")
+			fmt.Fprintf(&out, "   %s\n", strings.ReplaceAll(inertBlock(note, true, true), "\n", "\n   "))
 		}
 		if attachments {
 			fmt.Fprintf(&out, "   [Request message](evidence/%d/%d/request.http) · [Response message](evidence/%d/%d/response.http)\n", f.ID, b.ID, f.ID, b.ID)
@@ -255,6 +263,12 @@ func findingTrafficMarkdown(f *db.DBFinding, attachments bool) string {
 	}
 	out.WriteString("\n")
 	return out.String()
+}
+
+// codeText fits s into a one-line code span.
+func codeText(s string) string {
+	s = strings.Join(strings.Fields(visible(s)), " ")
+	return strings.ReplaceAll(s, "`", "%60")
 }
 
 // fencedBlock wraps s in a Markdown code fence that is longer than any run of

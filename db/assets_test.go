@@ -1176,7 +1176,7 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		cleanupErr(t, "source task", d.DeleteTask(src.ID))
 	})
 	// task ← src is a direct source relation.
-	if _, err := d.Exec(`INSERT INTO task_relations(task_id, source_task_id) VALUES ($1,$2)`, task.ID, src.ID); err != nil {
+	if _, err := d.Exec(`INSERT INTO task_relations(task_id, source_task_id, trusted) VALUES ($1,$2,true)`, task.ID, src.ID); err != nil {
 		t.Fatal(err)
 	}
 

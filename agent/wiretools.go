@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
@@ -22,26 +24,32 @@ type WireRecorder interface {
 	RecordWireExchange(traffic.WireExchange) (string, error)
 }
 
-// withWireTools adds RawHTTP and RaceHTTP to an agent's tool list when a task
-// traffic recorder is attached to the run. Like WebFetch they are execution
-// tools, not domain tools, so they are assembled per run instead of living in
-// the domain tool catalog.
+// withWireTools adds RawHTTP and RaceHTTP to an agent's tool list when they can
+// work: a task traffic recorder is attached to the run and the run carries a
+// sandbox egress policy, without which every call is refused. Like WebFetch
+// they are execution tools, not domain tools, so they are assembled per run
+// instead of living in the domain tool catalog.
 func withWireTools(ctx context.Context, tsx *ToolSet, tools []actool.CoreTool) []actool.CoreTool {
-	if WireRecorderFrom(ctx) == nil {
+	if !wireToolsUsable(ctx) {
 		return tools
 	}
 	return append(tools, tsx.rawHTTPTool(), tsx.raceHTTPTool())
 }
 
+// wireToolsUsable reports whether a raw HTTP tool of this run could send and
+// record anything.
+func wireToolsUsable(ctx context.Context) bool {
+	_, sandboxed := SandboxRunInfoFromContext(ctx)
+	return sandboxed && WireRecorderFrom(ctx) != nil
+}
+
 type wireRecorderKey struct{}
-type wireUpstreamProxyKey struct{}
 type wireRuntimeKey struct{}
 
 // WireRuntime resolves the live recorder and global proxy for wire-enabled runs.
 // Returning nil from Recorder revokes wire tools when capture is switched off.
 type WireRuntime interface {
 	Recorder() WireRecorder
-	UpstreamProxy() string
 }
 
 // WithWireRuntime attaches a live runtime resolver to ctx.
@@ -66,25 +74,6 @@ func WireRecorderFrom(ctx context.Context) WireRecorder {
 	}
 	r, _ := ctx.Value(wireRecorderKey{}).(WireRecorder)
 	return r
-}
-
-// WithWireUpstreamProxy records the operator's global egress proxy for wire
-// tools. Empty means direct connection to the validated target address.
-func WithWireUpstreamProxy(ctx context.Context, proxy string) context.Context {
-	proxy = strings.TrimSpace(proxy)
-	if proxy == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, wireUpstreamProxyKey{}, proxy)
-}
-
-// WireUpstreamProxyFrom returns the global egress proxy configured for ctx.
-func WireUpstreamProxyFrom(ctx context.Context) string {
-	if rt := wireRuntimeFrom(ctx); rt != nil {
-		return strings.TrimSpace(rt.UpstreamProxy())
-	}
-	p, _ := ctx.Value(wireUpstreamProxyKey{}).(string)
-	return strings.TrimSpace(p)
 }
 
 type rawHTTPInput struct {
@@ -140,10 +129,7 @@ func wireTaskID(ctx context.Context) string {
 	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.TrimSpace(info.TaskID) != "" {
 		return strings.TrimSpace(info.TaskID)
 	}
-	if ri := RunInfoFrom(ctx); ri.TaskID > 0 {
-		return strconv.FormatInt(ri.TaskID, 10)
-	}
-	return ""
+	return TrafficTaskID(ctx)
 }
 
 func validateWireRequests(ctx context.Context, toolName string, reqs []wire.RawHTTPRequest) error {
@@ -152,7 +138,9 @@ func validateWireRequests(ctx context.Context, toolName string, reqs []wire.RawH
 			return fmt.Errorf("request %d: url is required", i)
 		}
 		if res := intercept.GateRenderedURL(ctx, toolName, req.URL); res.Code != "" {
-			return errors.New(guard.TargetBlockMessage(res))
+			msg := guard.TargetBlockMessage(res)
+			hookRefusalTrackerFromContext(ctx).recordPlatformRefusal(toolName, msg)
+			return errors.New(msg)
 		}
 		pol := SandboxEgressPolicy(ctx)
 		if pol == nil {
@@ -165,20 +153,38 @@ func validateWireRequests(ctx context.Context, toolName string, reqs []wire.RawH
 	return nil
 }
 
+// requestURLs are the URLs of already validated requests, for the noise
+// governor.
+func requestURLs(reqs ...wire.RawHTTPRequest) []*url.URL {
+	out := make([]*url.URL, len(reqs))
+	for i, r := range reqs {
+		u, err := url.Parse(strings.TrimSpace(r.URL))
+		if err != nil {
+			u = &url.URL{}
+		}
+		out[i] = u
+	}
+	return out
+}
+
+// noResponseNote tells the model what the id of an unanswered request is worth.
+const noResponseNote = "request sent, no response: the exchange is recorded as incomplete and is not evidence of anything"
+
+// noResponse marks the failure of a request whose bytes left and got no answer.
+func noResponse(cause string) string {
+	const mark = "sent, no response"
+	if cause == "" || cause == mark {
+		return mark
+	}
+	return mark + ": " + cause
+}
+
 func wirePolicyDial(ctx context.Context, toolName string) wire.DialContext {
 	_, scoped := intercept.TargetScopeFromContext(ctx)
 	return func(dctx context.Context, network, addr string) (net.Conn, error) {
+		// The pinned dialer resolves and checks the target, then opens that
+		// exact address over the global proxy route.
 		gateDial := intercept.PinnedDialer(toolName, scoped)
-		if proxy := WireUpstreamProxyFrom(dctx); proxy != "" {
-			open, err := traffic.ProxyDialer(proxy)
-			if err != nil {
-				return nil, fmt.Errorf("sandbox %s blocked: invalid global egress proxy", toolName)
-			}
-			// The operator's Global Proxy is the route for target traffic.
-			// Resolve and pin the target first, then open that exact address
-			// through the proxy so the proxy never resolves the name itself.
-			gateDial = intercept.PinnedDialerVia(toolName, scoped, open)
-		}
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid target %q: %w", addr, err)
@@ -196,10 +202,19 @@ func wirePolicyDial(ctx context.Context, toolName string) wire.DialContext {
 		}
 		pinned, err := pol.Check(dctx, host, port, strings.ToLower(toolName))
 		if err != nil {
+			if pinned.IsValid() && intercept.PanelBanned(pinned) {
+				err = intercept.BannedTargetError(addr)
+			}
 			return nil, fmt.Errorf("sandbox %s blocked: %w", toolName, err)
 		}
 		dctx = intercept.WithSandboxIdentity(dctx, host, pinned)
-		return gateDial(dctx, network, net.JoinHostPort(pinned.String(), strconv.Itoa(port)))
+		conn, err := gateDial(dctx, network, net.JoinHostPort(pinned.String(), strconv.Itoa(port)))
+		if err != nil {
+			// Recorded so that a block at the connection is known to be the
+			// platform's; anything without its banner is ignored.
+			hookRefusalTrackerFromContext(ctx).recordPlatformRefusal(toolName, err.Error())
+		}
+		return conn, err
 	}
 }
 
@@ -243,6 +258,11 @@ func recordWireExchange(ctx context.Context, req wire.RawHTTPRequest, res wire.R
 	})
 }
 
+// embeddedRequestNote tells the model about the confirmation of a second
+// request written in a body, and its limits.
+const embeddedRequestNote = "A request written inside a body that names another host waits for the operator's confirmation. " +
+	"Compressed or encoded bodies, HTTP/2 and pieces sent in separate calls are not recognized."
+
 func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: "RawHTTP",
@@ -250,7 +270,8 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 			"(including duplicate Content-Length / Transfer-Encoding) and the exact body bytes are preserved. " +
 			"Follows no redirects and never uses the recording proxy; when the operator configured a Global Proxy, the " +
 			"validated target address is reached through that proxy. Validates every target through the task egress policy " +
-			"and records the raw request/response in task traffic; returns the exchange_id, status and response.",
+			"and records the raw request/response in task traffic; returns the exchange_id, status and response. " +
+			embeddedRequestNote,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -289,7 +310,11 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 			req.SendCheck = func() error {
 				return intercept.CheckStatefulTool(ctx, "RawHTTP", input, "", "")
 			}
-			res, err := wire.DoRawHTTP(ctx, req, wirePolicyDial(ctx, "RawHTTP"))
+			// The pace of the noise profile, after every check and before the
+			// request's own deadline starts; a stop or pause ends the wait.
+			res, err := egress.Do(egressGovernor(), ctx, requestURLs(req)[0], func() (wire.RawHTTPResult, error) {
+				return wire.DoRawHTTP(ctx, req, wirePolicyDial(ctx, "RawHTTP"))
+			})
 			if err != nil && len(res.RequestHead) == 0 {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -301,7 +326,12 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 			}
 			var id string
 			var rerr error
-			if len(res.ResponseHead) > 0 && res.StatusCode > 0 {
+			answered := len(res.ResponseHead) > 0 && res.StatusCode > 0
+			if answered || res.MaybeSent {
+				if !answered {
+					failure = noResponse(failure)
+					res.Error = noResponse(res.Error)
+				}
 				id, rerr = recordWireExchange(ctx, req, res, failure)
 				if rerr == nil {
 					res.ExchangeID = id
@@ -323,6 +353,9 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 			}
 			if id != "" {
 				out["exchange_id"] = id
+				if !answered {
+					out["note"] = noResponseNote
+				}
 			}
 			if rerr != nil {
 				out["recording_error"] = rerr.Error()
@@ -333,6 +366,8 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 					msg = res.Error
 				}
 				out["error"] = msg
+			} else if res.Error != "" {
+				out["error"] = res.Error
 			}
 			b, _ := json.Marshal(out)
 			if err != nil || res.Truncated || res.Error != "" {
@@ -357,7 +392,7 @@ func (t *ToolSet) raceHTTPTool() actool.CoreTool {
 			"all requests must share one scheme://host:port and equal timeout_ms. Follows no redirects, never uses the " +
 			"recording proxy; when the operator configured a Global Proxy, the validated target addresses are reached through " +
 			"that proxy. Validates every request through the task egress policy, records each exchange in task traffic and " +
-			"returns a compact status/header/time summary.",
+			"returns a compact status/header/time summary. " + embeddedRequestNote,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -416,7 +451,13 @@ func (t *ToolSet) raceHTTPTool() actool.CoreTool {
 			rr.SendCheck = func() error {
 				return intercept.CheckStatefulTool(ctx, "RaceHTTP", input, "", "")
 			}
+			release, err := egressGovernor().Group(ctx, requestURLs(reqs...))
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			defer release()
 			res, err := wire.RaceHTTP(ctx, rr, wirePolicyDial(ctx, "RaceHTTP"))
+			release()
 			if err != nil && len(res.Attempts) == 0 {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -425,7 +466,10 @@ func (t *ToolSet) raceHTTPTool() actool.CoreTool {
 			for i := range res.Attempts {
 				a := &res.Attempts[i]
 				if len(a.ResponseHead) == 0 || a.StatusCode == 0 {
-					continue
+					if !a.MaybeSent {
+						continue // nothing of it left this host
+					}
+					a.Error = noResponse(a.Error)
 				}
 				id, rerr := recordWireExchange(ctx, reqs[i], *a, a.Error)
 				if rerr != nil {

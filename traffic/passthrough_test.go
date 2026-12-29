@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+	"golang.org/x/net/http2"
 )
 
 func TestHostOnly(t *testing.T) {
@@ -24,59 +25,75 @@ func TestHostOnly(t *testing.T) {
 	}
 }
 
-func TestProxyCausedErr(t *testing.T) {
-	proxy := []string{
-		"protocol error: received DATA on a HEAD request",
-		"http2: server sent GOAWAY",
-		"malformed HTTP response",
+// openRecorder is a recorder that is not started.
+func openRecorder(t *testing.T) *Traffic {
+	t.Helper()
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	target := []string{ // target-side failures must NOT trigger passthrough
-		"dial tcp 1.2.3.4:443: connect: connection refused",
-		"read: connection reset by peer",
-		"context deadline exceeded",
-	}
-	for _, s := range proxy {
-		if !proxyCausedErr(errors.New(s)) {
-			t.Errorf("expected proxy-caused: %q", s)
+	t.Cleanup(func() { _ = tr.Close() })
+	return tr
+}
+
+// protocolErr is what a client sees when a target resets an HTTP/2 stream.
+var protocolErr = &url.Error{Op: "Get", URL: "https://target.test/", Err: http2.StreamError{StreamID: 1, Code: http2.ErrCodeProtocol}}
+
+func TestPassthroughClass(t *testing.T) {
+	for _, err := range []error{
+		protocolErr,
+		http2.ConnectionError(http2.ErrCodeProtocol),
+		errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug="x"`),
+		errors.New("http2: client connection lost"),
+	} {
+		if _, ok := passthroughClass(err); !ok {
+			t.Errorf("expected an HTTP/2 error: %q", err)
 		}
 	}
-	for _, s := range target {
-		if proxyCausedErr(errors.New(s)) {
-			t.Errorf("expected NOT proxy-caused: %q", s)
+	for _, err := range []error{
+		errors.New("malformed HTTP response"),
+		errors.New(`net/http: HTTP/1.x transport connection broken: malformed HTTP response "http2: protocol error"`),
+		errors.New(`unsupported transfer encoding: "protocol_error http/2"`),
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeProtocol, Cause: errors.New("malformed response from server: missing status pseudo header")},
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeCancel},
+		&url.Error{Op: "Get", URL: "https://t.test/http2/protocol_error/malformed/head request", Err: errors.New("EOF")},
+		errors.New("dial tcp 1.2.3.4:443: connect: connection refused"),
+		errors.New("context deadline exceeded"),
+	} {
+		if class, ok := passthroughClass(err); ok {
+			t.Errorf("expected no passthrough for %q, got %s", err, class)
 		}
 	}
 }
 
 func TestMaybePassthroughFlagsHostOnce(t *testing.T) {
-	tr := &Traffic{}
-	f := &mproxy.Flow{Request: &mproxy.Request{URL: &url.URL{Host: "target.test:443"}}}
+	tr := openRecorder(t)
+	f := &mproxy.Flow{Request: &mproxy.Request{URL: &url.URL{Scheme: "https", Host: "target.test:443"}}}
 
 	// Target-caused error → do NOT flag (keep MITM + recording).
-	tr.maybePassthrough(f, errors.New("connection refused"))
-	if _, ok := tr.pass.Load("target.test"); ok {
+	tr.maybePassthrough(f, "target.test", "1", errors.New("connection refused"))
+	if tr.tunneling("target.test", "1") {
 		t.Fatal("target-caused error must not flag passthrough")
 	}
 
-	// Proxy-caused error → flag the host for transparent passthrough.
-	tr.maybePassthrough(f, errors.New("protocol error: received DATA on a HEAD request"))
-	if _, ok := tr.pass.Load("target.test"); !ok {
-		t.Fatal("proxy-caused error must flag passthrough")
+	tr.maybePassthrough(f, "target.test", "1", protocolErr)
+	tr.maybePassthrough(f, "target.test", "1", protocolErr)
+	// The CONNECT form with port is the same host; another task is not.
+	if !tr.tunneling("Target.test:443", "1") {
+		t.Fatal("an HTTP/2 error must flag the host, port form included")
 	}
-
-	// The shouldIntercept rule uses hostOnly(req.Host); the CONNECT host carries a
-	// port, so it must resolve to the same flagged key → intercept=false (tunnel).
-	if _, tunnel := tr.pass.Load(hostOnly("target.test:443")); !tunnel {
-		t.Fatal("flagged host must be recognized for the CONNECT form with port")
+	if tr.tunneling("target.test", "2") || tr.tunneling("target.test", "") {
+		t.Fatal("a window leaked to another task")
 	}
-	if !tr.tunneling("target.test") {
-		t.Fatal("a fresh passthrough mark must tunnel")
+	if ws, err := tr.PassthroughWindows("1", 10); err != nil || len(ws) != 1 || ws[0].ErrorClass != "h2_protocol_error" || ws[0].EndsAt-ws[0].StartedAt != 60 {
+		t.Fatalf("windows = %+v, %v; want one of 60 s", ws, err)
 	}
 }
 
 func TestFingerprintFailureDoesNotMarkHostForPassthrough(t *testing.T) {
 	tr := &Traffic{}
 	cc := &mproxy.ClientConn{Id: uuid.New()}
-	wantErr := errors.New("malformed HTTP response")
+	wantErr := errors.New("http2: client connection lost")
 	reported := make(chan error, 1)
 	tr.routes.Store(cc.Id, &upstreamRoute{bypassRewrites: true, reportOriginFailure: func(err error) { reported <- err }})
 	u, _ := url.Parse("https://target.test/")
@@ -98,7 +115,7 @@ func TestFingerprintFailureDoesNotMarkHostForPassthrough(t *testing.T) {
 	default:
 		t.Fatal("late fingerprint failure was not reported after disconnect")
 	}
-	if tr.tunneling("target.test") {
+	if tr.tunneling("target.test", "") {
 		t.Fatal("fingerprint origin failure marked the host for shared passthrough")
 	}
 	if _, ok := tr.fingerprintFlows.Load(keyOf(f)); ok {
@@ -108,16 +125,16 @@ func TestFingerprintFailureDoesNotMarkHostForPassthrough(t *testing.T) {
 
 func TestPassthroughMarkExpires(t *testing.T) {
 	tr := &Traffic{}
-	host := "expired.example"
-	tr.pass.Store(host, time.Now().Add(-time.Second))
-	if tr.tunneling(host) {
+	key := passKey{host: "expired.example"}
+	tr.pass.Store(key, passWindow{until: time.Now().Add(-time.Second)})
+	if tr.tunneling(key.host, "") {
 		t.Fatal("expired passthrough mark still tunnels")
 	}
-	if _, ok := tr.pass.Load(host); ok {
+	if _, ok := tr.pass.Load(key); ok {
 		t.Fatal("expired mark was kept")
 	}
-	tr.pass.Store(host, time.Now().Add(time.Minute))
-	if !tr.tunneling(host) {
+	tr.pass.Store(key, passWindow{until: time.Now().Add(time.Minute)})
+	if !tr.tunneling(key.host, "") {
 		t.Fatal("fresh passthrough mark should tunnel")
 	}
 }

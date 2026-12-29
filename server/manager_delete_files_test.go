@@ -277,8 +277,8 @@ func TestManagerDeleteTaskRestoresFilesAndTrafficWhenPostgresDeleteFails(t *test
 	if err := os.WriteFile(trafficMarker, []byte("original traffic"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, "1-0001", 1, host, "GET", "/", "https://"+host+"/", 200, "text/plain", 0, 0, host+"/GET/1-0001"); err != nil {
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, "1-0001", 1, host, "GET", "/", "https://"+host+"/", 200, "text/plain", 0, 0, host+"/GET/1-0001", task.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,5 +340,55 @@ func assertPathExists(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("expected %s to remain: %v", path, err)
+	}
+}
+
+// Deleting a task takes only its own traffic: another task on the same host,
+// even one that registered no asset for it, and unassigned rows stay.
+func TestManagerDeleteTaskKeepsOtherTasksTraffic(t *testing.T) {
+	dataDir := t.TempDir()
+	m, err := NewManager(dataDir, "")
+	if err != nil {
+		pgdb.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	tr, err := traffic.Open(filepath.Join(dataDir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.traffic = tr
+	create := func(name string) string {
+		task, err := m.CreateTask(name, name, nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true}) })
+		return task.ID
+	}
+	first, second := create("owner bounded delete a"), create("owner bounded delete b")
+	host := fmt.Sprintf("shared-%s.example.test", first)
+	if _, err := m.Assets().UpsertHTTPService(pgdb.UpsertHTTPServiceReq{URL: "https://" + host, TaskID: mustTaskID(t, first)}); err != nil {
+		t.Fatal(err)
+	}
+	for id, owner := range map[string]string{"own": first, "other": second, "unassigned": ""} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,1,?,'GET','/','https://x/',200,'text/plain',0,0,'',?)`, id, host, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := m.DeleteTask(first, DeleteTaskOptions{DeleteTraffic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.TrafficDeleted != 1 || result.TrafficUnassigned != 1 {
+		t.Fatalf("deleted=%d unassigned=%d, want 1 and 1", result.TrafficDeleted, result.TrafficUnassigned)
+	}
+	var left string
+	if err := tr.DB().QueryRow(`SELECT group_concat(id) FROM (SELECT id FROM exchanges ORDER BY id)`).Scan(&left); err != nil {
+		t.Fatal(err)
+	}
+	if left != "other,unassigned" {
+		t.Fatalf("rows left = %q, want other,unassigned", left)
 	}
 }

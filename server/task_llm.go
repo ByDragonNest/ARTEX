@@ -149,6 +149,8 @@ type taskLLMSelection struct {
 	healthProfileID int64
 	revision        int64
 	provider        llm.Provider
+	// hasFallback: the task chain has another usable profile to switch to.
+	hasFallback bool
 	// retry holds the retry parameters resolved for the profile selected this time (profile override → global policy → built-in default).
 	// Same-provider safe-window retries follow it, so switching profiles switches the retry cadence.
 	retry agent.RetryConfig
@@ -243,6 +245,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		sel.healthProfileID = sel.profileID // chain selections never go through the Pool
+		sel.hasFallback = r.s.taskChainHasFallback(pt, sel.profileID)
 		return sel, nil
 	}
 	prov, cfg, id, ok := r.s.globalProviderWithProfile()
@@ -252,6 +255,48 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	sel.provider, sel.retry = prov, cfg.Retry
 	sel.healthProfileID = healthIDFor(prov, id)
 	return sel, nil
+}
+
+// taskChainHasFallback mirrors the choice of the next profile made when used is
+// marked exhausted: the active one if it differs, else a later ready one (any
+// ready one with rotation on).
+func (s *Server) taskChainHasFallback(pt *db.Task, used int64) bool {
+	after := false
+	for _, id := range pt.LLMProfileIDs {
+		if id == used {
+			after = true
+			continue
+		}
+		active := pt.ActiveLLMProfileID != nil && *pt.ActiveLLMProfileID == id
+		if !slices.Contains(pt.ReadyLLMProfileIDs, id) || !(active || after || pt.LLMRotate) {
+			continue
+		}
+		if _, _, ok := s.providerForProfile(id); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// context marks a provider call of this selection for the model transport.
+func (sel taskLLMSelection) context(ctx context.Context) context.Context {
+	if sel.hasFallback {
+		return llmpolicy.WithFallback(ctx)
+	}
+	return ctx
+}
+
+// waitNotice shows on the task page that a call is waiting for the provider.
+func (r *taskLLMRuntime) waitNotice(ctx context.Context) context.Context {
+	return llmpolicy.WithWaitNotice(ctx, func(d time.Duration) {
+		if r.s.engine == nil {
+			return
+		}
+		if t, ok := r.s.m.Task(r.taskID); ok {
+			r.s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: fmt.Sprintf(
+				"LLM provider has too many requests in flight: retrying in %s", d.Round(time.Second))})
+		}
+	})
 }
 
 // activeCfg resolves the task's currently-active LLM config, mirroring current()'s
@@ -337,7 +382,7 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 }
 
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	ctx = r.waitNotice(llmrec.WithTaskID(ctx, r.taskID))
 	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
@@ -347,7 +392,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // duplicated model output or tool execution (the "committed" bookkeeping the
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	ctx = llmrec.WithTaskID(ctx, r.taskID)
+	ctx = r.waitNotice(llmrec.WithTaskID(ctx, r.taskID))
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
 }
 
@@ -375,7 +420,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		selReq := req
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
-			msg, sr, usage, callErr = selection.provider.Complete(ctx, selReq)
+			msg, sr, usage, callErr = selection.provider.Complete(selection.context(ctx), selReq)
 			total.Add(usage)
 			// A between_tools compatibility 400 is recoverable on the same
 			// provider with the corrected thinking mode. Retry it here, before
@@ -389,7 +434,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 				llmpolicy.IsThinkingBetweenToolsError(callErr) {
 				compatReq := selReq
 				compatReq.Thinking = "between_tools"
-				msg, sr, usage, callErr = selection.provider.Complete(ctx, compatReq)
+				msg, sr, usage, callErr = selection.provider.Complete(selection.context(ctx), compatReq)
 				total.Add(usage)
 				selReq = compatReq
 			}
@@ -509,7 +554,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				pending = nil
 				streamErr = nil
 				attemptUsage = llm.Usage{}
-				for event, err := range selection.provider.Stream(ctx, req) {
+				for event, err := range selection.provider.Stream(selection.context(ctx), req) {
 					if err != nil {
 						streamErr = err
 						break
@@ -840,13 +885,6 @@ func (r liveWireRuntime) Recorder() agent.WireRecorder {
 	return r.s.m.traffic
 }
 
-func (r liveWireRuntime) UpstreamProxy() string {
-	if r.s == nil || r.s.m == nil {
-		return ""
-	}
-	return r.s.m.GlobalProxy()
-}
-
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	s.taskAgentMu.Lock()
 	defer s.taskAgentMu.Unlock()
@@ -860,8 +898,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
-	wk.SetFindingRecorder(s.evidenceStore())
-	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (nil = off)
+	wk.SetFindingRecorder(s.agentEvidence())
+	wk.SetTriageClient(s.triageClient()) // advisory dedup on report_finding (follows the setting)
 	s.applyTriageThreshold()             // stored suppression threshold (cheap, idempotent)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // per the task's currently active profile streaming switch (read every turn)
@@ -878,7 +916,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // operation-constraint injection into the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
-	pl.SetFindingRecorder(s.evidenceStore())
+	pl.SetFindingRecorder(s.agentEvidence())
 	pl.SetTriageClient(s.triageClient()) // the planner registers findings too (wrap-up paths)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
@@ -901,7 +939,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// default; shadow logs what would be shown, inject appends the block.
 	s.wireTaskLessons(t, wk, pl)
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
-	main.SetFindingRecorder(s.evidenceStore())
+	main.SetFindingRecorder(s.agentEvidence())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)

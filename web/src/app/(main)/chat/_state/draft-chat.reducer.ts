@@ -15,6 +15,9 @@ export type DraftChatForm = {
   /** null = the default LLM profile. */
   llmProfileId: number | null;
   input: string;
+  /** Modes of the conversation to be created; both off unless switched on. */
+  turbo: boolean;
+  targetGate: boolean;
 };
 
 export type DraftChatState = {
@@ -38,10 +41,12 @@ export type DraftChatAction =
       filterChanged: boolean;
     }
   | { type: "llmProfileChanged"; llmProfileId: number | null }
-  | { type: "inputChanged"; input: string };
+  | { type: "inputChanged"; input: string }
+  | { type: "turboChanged"; turbo: boolean }
+  | { type: "targetGateChanged"; targetGate: boolean };
 
 export const initialDraftChatState: DraftChatState = {
-  form: { agentKey: "", llmProfileId: null, input: "" },
+  form: { agentKey: "", llmProfileId: null, input: "", turbo: false, targetGate: false },
   requests: createRequests<DraftChatRequest>(["send", "upload"]),
 };
 
@@ -72,5 +77,9 @@ export function draftChatReducer(state: DraftChatState, action: DraftChatAction)
       return patchForm(state, { llmProfileId: action.llmProfileId });
     case "inputChanged":
       return patchForm(state, { input: action.input });
+    case "turboChanged":
+      return patchForm(state, { turbo: action.turbo });
+    case "targetGateChanged":
+      return patchForm(state, { targetGate: action.targetGate });
   }
 }

@@ -137,9 +137,12 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 	return bb, nil
 }
 
+const uncheckedKept = "unchanged: the origin of its proof traffic can no longer be checked, so it cannot be read again"
+
 // assessFindingVerification computes the verification state of a finding from
 // its bound traffic and the quotes the agent supplied. poe is the declared POE
 // level (0 when absent). It never returns "verified" unless every rule passes.
+// An empty status leaves the finding as it is.
 func (s *Server) assessFindingVerification(ctx context.Context, findingID int64, poe int, quotes []string) (status, note string) {
 	finding, err := s.m.pg.GetFinding(findingID)
 	if err != nil {
@@ -148,18 +151,34 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if finding == nil {
 		return db.VerificationNotAssessed, "finding not found"
 	}
-	tr, err := s.m.pg.GetFindingTraffic(ctx, findingID)
+	tr, err := s.findingTrafficList(ctx, findingID)
 	if err != nil {
 		return db.VerificationNotAssessed, "binding read error: " + err.Error()
 	}
 	var proofs []db.FindingTrafficBinding
+	excluded, bound, unchecked := "", 0, 0
 	for _, b := range tr.Bindings {
-		if b.Role == "proof" || b.Role == "verification" {
+		if b.Role != "proof" && b.Role != "verification" {
+			continue
+		}
+		bound++
+		switch {
+		case b.Invalid != "":
+			excluded = ": " + b.Invalid
+		case b.Unchecked != "":
+			excluded = ": " + b.Unchecked
+			unchecked++
+		default:
 			proofs = append(proofs, b)
 		}
 	}
+	// The agent cannot read unchecked proofs, so it has nothing to quote: that
+	// alone does not take a verification away.
+	if bound > 0 && unchecked == bound && finding.VerificationStatus == db.VerificationVerified {
+		return "", uncheckedKept
+	}
 	if len(proofs) == 0 {
-		return db.VerificationUnverified, "no proof traffic bound"
+		return db.VerificationUnverified, "no proof traffic bound" + excluded
 	}
 	if db.IsCORSFinding(finding.VulnClass) {
 		for _, proof := range proofs {

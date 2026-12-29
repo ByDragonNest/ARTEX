@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -14,6 +15,8 @@ import (
 // server test suite so cross-package DELETE cleanup races with db/agent
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	// The tests serve their targets on loopback, which the panel tools refuse.
+	intercept.AllowLoopbackTargetsForTest(true)
 	// The executor tests (execpriv_root_linux_test.go) start this binary as the bash
 	// shim and as the MCP drop shim, the way cmd/artex's main does.
 	RunExecShimIfRequested(os.Args)
@@ -36,16 +39,18 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(tmp)
 		return code
 	}
+	// The sealed-environment helper process (envseal_linux_test.go) gets a
+	// deliberately malformed ARTEX_PG_DSN and an empty ARTEX_SECRET_KEY, which it
+	// must see unchanged, and opens no database.
+	if os.Getenv("ARTEX_SEAL_TEST_HELPER") == "1" {
+		os.Exit(run())
+	}
 	// Own database per package (#80): with separate databases, packages stop
 	// contending on shared tables and the advisory lock below stops
 	// serializing go test ./... across packages.
 	db.SuffixTestDatabase("server")
 	// Fixed test key via env: NewManager's InitSecrets then writes no key file.
-	// Not in the sealed-environment helper process (envseal_linux_test.go): it must see
-	// the empty ARTEX_SECRET_KEY the parent test set.
-	if os.Getenv("ARTEX_SEAL_TEST_HELPER") != "1" {
-		os.Setenv("ARTEX_SECRET_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
-	}
+	os.Setenv("ARTEX_SECRET_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	dsn, _, err := db.DSN()
 	if err != nil {
 		os.Exit(run())
@@ -62,9 +67,9 @@ func TestMain(m *testing.M) {
 	os.Exit(run())
 }
 
-// skipWithoutDSN skips the test when neither ARTEX_PG_DSN nor a config file
-// supplies a database, so fixtures that t.Fatal on a NewManager error skip
-// instead of failing. A configured database that cannot be reached still fails.
+// skipWithoutDSN skips the test when ARTEX_PG_DSN supplies no database, so
+// fixtures that t.Fatal on a NewManager error skip instead of failing. A
+// configured database that cannot be reached still fails.
 func skipWithoutDSN(t *testing.T) {
 	t.Helper()
 	if _, _, err := db.DSN(); err != nil {

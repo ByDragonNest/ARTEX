@@ -21,6 +21,28 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
+// startupContext is cancelled until started is set, then live.
+type startupContext struct {
+	context.Context
+	started atomic.Bool
+}
+
+func (c *startupContext) Done() <-chan struct{} {
+	if c.started.Load() {
+		return nil
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (c *startupContext) Err() error {
+	if c.started.Load() {
+		return nil
+	}
+	return context.Canceled
+}
+
 func TestRemoteArchiveLifecycle(t *testing.T) {
 	if os.Getenv("ARTEX_PG_DSN") == "" {
 		t.Skip("requires isolated PostgreSQL")
@@ -31,11 +53,13 @@ func TestRemoteArchiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	// The background loops of New must find a cancelled context, the requests
+	// below a live one. Goroutines of New still read s.ctx, so the context
+	// changes its answer instead of the field being replaced.
+	ctx := &startupContext{Context: context.Background()}
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	s.archiveWG.Wait()
-	s.ctx = context.Background()
+	ctx.started.Store(true)
 	client := &stubSandboxClient{}
 	s.sandboxClient, s.sandboxMode = client, sandbox.ModeRequired
 	var mu sync.Mutex

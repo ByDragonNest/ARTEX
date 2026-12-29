@@ -99,7 +99,8 @@ func TestEgressGuardExportMatchesSandboxPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportEgressGuardScope: %v", err)
 	}
-	wantDomains := []string{opDom, otherDom, ruleDom}
+	// The exact_domain allow rule is skipped: the overlay matches suffixes only.
+	wantDomains := []string{opDom, otherDom}
 	if strings.Join(got.Domains, ",") != strings.Join(wantDomains, ",") {
 		t.Fatalf("Domains = %v, want %v", got.Domains, wantDomains)
 	}
@@ -110,8 +111,9 @@ func TestEgressGuardExportMatchesSandboxPolicy(t *testing.T) {
 	if len(got.TaskIDs) != 2 {
 		t.Fatalf("TaskIDs = %v, want the two tasks once each", got.TaskIDs)
 	}
-	if len(got.Skipped) != 1 || !strings.Contains(got.Skipped[0], "2001:db8::7/128") || !strings.Contains(got.Skipped[0], "IPv6") {
-		t.Fatalf("Skipped = %v, want the IPv6 entry", got.Skipped)
+	skipped := strings.Join(got.Skipped, "\n")
+	if len(got.Skipped) != 2 || !strings.Contains(skipped, "2001:db8::7/128") || !strings.Contains(skipped, "IPv6") || !strings.Contains(skipped, ruleDom) {
+		t.Fatalf("Skipped = %v, want the IPv6 entry and the exact domain", got.Skipped)
 	}
 
 	// No second derivation: every exported entry is one the proxy policy of one
@@ -156,7 +158,7 @@ func TestEgressGuardExportMatchesSandboxPolicy(t *testing.T) {
 			t.Fatalf("rendered export lacks %q:\n%s", want, out)
 		}
 	}
-	if !strings.HasSuffix(out, "# end domains=3 cidrs=2\n") {
+	if !strings.HasSuffix(out, "# end domains=2 cidrs=2\n") {
 		t.Fatalf("rendered export lacks the trailer:\n%s", out)
 	}
 

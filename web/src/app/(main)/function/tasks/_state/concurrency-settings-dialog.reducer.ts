@@ -18,6 +18,8 @@ export type ConcurrencySettingsRequest = "load" | "save";
 export type ConcurrencySettingsDialogState = {
   open: boolean;
   form: ConcurrencySettingsForm;
+  /** The form holds what the server sent since the dialog opened; Save needs it. */
+  loaded: boolean;
   requests: Requests<ConcurrencySettingsRequest>;
 };
 
@@ -30,6 +32,7 @@ export type ConcurrencySettingsDialogAction =
 export const initialConcurrencySettingsDialogState: ConcurrencySettingsDialogState = {
   open: false,
   form: { enabled: false, limit: "5" },
+  loaded: false,
   requests: createRequests(["load", "save"]),
 };
 
@@ -43,10 +46,10 @@ export function concurrencySettingsDialogReducer(
   switch (action.type) {
     case "openChanged":
       if (action.open === state.open) return state;
-      return { ...state, open: action.open };
+      return { ...state, open: action.open, loaded: false };
     case "formChanged":
       return { ...state, form: { ...state.form, ...action.patch } };
     case "settingsLoaded":
-      return { ...state, form: action.form };
+      return { ...state, form: action.form, loaded: true };
   }
 }

@@ -180,6 +180,9 @@ func markdownBatchIntro(m Message, items []Item, total int) string {
 			parts = append(parts, fmt.Sprintf("%s %d", SeverityLabel(sev), n))
 		}
 	}
+	if n := otherSeverities(items, counts); n > 0 {
+		parts = append(parts, fmt.Sprintf("Unrecognized severity %d", n))
+	}
 	if len(parts) > 0 {
 		b.WriteString("\n" + strings.Join(parts, " · "))
 	}

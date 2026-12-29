@@ -1,13 +1,18 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -88,6 +93,8 @@ type AssetStore struct {
 	db      *DB
 	company *CompanyStore
 	tx      *sql.Tx
+	// reviewed is the CompanyEgressVersion a company approval must still match.
+	reviewed string
 }
 
 // Assets returns the asset store.
@@ -124,11 +131,11 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 	return id, nil
 }
 
-func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
+func (s *AssetStore) resolveCompanyWithICP(rootDomain, host, ipStr, icp string) (*int64, error) {
 	if s.tx != nil {
-		return resolveCompanyWithICP(s.tx, rootDomain, ipStr, icp)
+		return resolveCompanyWithICP(s.tx, rootDomain, host, ipStr, icp)
 	}
-	return s.company.ResolveCompanyWithICP(rootDomain, ipStr, icp)
+	return resolveCompanyWithICP(s.company.db, rootDomain, host, ipStr, icp)
 }
 
 // =====================================================================
@@ -222,6 +229,7 @@ func marshalJSONBArray(items []map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		b = jsonbClean(b)
 		// PostgreSQL array literal for jsonb[]: each element must be
 		// double-quoted with internal backslashes and double-quotes escaped.
 		s := strings.ReplaceAll(string(b), `\`, `\\`)
@@ -229,6 +237,15 @@ func marshalJSONBArray(items []map[string]any) (string, error) {
 		parts[i] = `"` + s + `"`
 	}
 	return "{" + strings.Join(parts, ",") + "}", nil
+}
+
+// cleanStrings is utf8Clean over a list, leaving the caller's slice alone.
+func cleanStrings(items []string) []string {
+	out := make([]string, len(items))
+	for i, v := range items {
+		out[i] = utf8Clean(v)
+	}
+	return out
 }
 
 func marshalStringArray(items []string) string {
@@ -273,6 +290,10 @@ type UpsertRootDomainReq struct {
 
 // UpsertRootDomain idempotently inserts or merges a root domain asset.
 func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
+	if err := rejectNUL("domain", req.Domain); err != nil {
+		return 0, err
+	}
+	req.ICP = utf8Clean(req.ICP)
 	domain := DomainKey(req.Domain)
 	if domain == "" {
 		return 0, fmt.Errorf("domain is required")
@@ -282,7 +303,7 @@ func (s *AssetStore) UpsertRootDomain(req UpsertRootDomainReq) (int64, error) {
 			return scoped.UpsertRootDomain(req)
 		})
 	}
-	companyID, err := s.resolveCompanyWithICP(domain, "", req.ICP)
+	companyID, err := s.resolveCompanyWithICP(domain, domain, "", req.ICP)
 	if err != nil {
 		return 0, err
 	}
@@ -305,7 +326,7 @@ INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, t
 VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
 ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     icp        = COALESCE(EXCLUDED.icp, assets.icp),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
@@ -363,6 +384,14 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 	if req.IP == "" {
 		return 0, fmt.Errorf("ip is required")
 	}
+	if err := rejectNUL("bound_domains", req.BoundDomains...); err != nil {
+		return 0, err
+	}
+	for _, p := range req.OpenPorts {
+		if err := rejectNUL("open_ports.service", p.Service); err != nil {
+			return 0, err
+		}
+	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
@@ -373,7 +402,7 @@ func (s *AssetStore) UpsertIP(req UpsertIPReq) (int64, error) {
 		})
 	}
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP("", req.IP, "")
+	companyID, err := s.resolveCompanyWithICP("", "", req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -411,7 +440,7 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
         )
     ),
     c_segment  = COALESCE(assets.c_segment, EXCLUDED.c_segment),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
 RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
@@ -422,6 +451,9 @@ RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs)
 func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) error {
 	if ipStr == "" || port == 0 {
 		return nil
+	}
+	if err := rejectNUL("service_name", serviceName); err != nil {
+		return err
 	}
 	entry, _ := json.Marshal(map[string]any{"port": port, "service": serviceName})
 	_, err := s.db.Exec(`
@@ -443,6 +475,9 @@ WHERE type = 'ip' AND ip = $2`, string(entry), ipStr)
 func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
 	if ipStr == "" || domain == "" {
 		return nil
+	}
+	if err := rejectNUL("domain", domain); err != nil {
+		return err
 	}
 	_, err := s.db.Exec(`
 UPDATE assets SET
@@ -468,6 +503,13 @@ type UpsertSubdomainReq struct {
 // UpsertSubdomain idempotently inserts or merges a subdomain asset and triggers
 // side effects: root_domain upsert + IP bound_domains update.
 func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err error) {
+	if err := rejectNUL("domain", req.Domain); err != nil {
+		return 0, err
+	}
+	if err := rejectNUL("record_value", append([]string{req.RecordType}, req.RecordValue...)...); err != nil {
+		return 0, err
+	}
+	req.ICP = utf8Clean(req.ICP)
 	domain := DomainKey(req.Domain)
 	if domain == "" {
 		return 0, fmt.Errorf("domain is required")
@@ -484,16 +526,18 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	}
 
 	// Resolve by root domain first, then the asset's exact normalized ICP.
-	companyID, err := s.resolveCompanyWithICP(rootDomain, "", req.ICP)
+	companyID, err := s.resolveCompanyWithICP(rootDomain, domain, "", req.ICP)
 	if err != nil {
 		return 0, err
 	}
 
 	// side effect 1: ensure root domain exists
-	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+	if _, err := s.UpsertRootDomain(UpsertRootDomainReq{
 		Domain: rootDomain,
 		TaskID: req.TaskID,
-	})
+	}); err != nil {
+		return 0, fmt.Errorf("register root domain: %w", err)
+	}
 
 	// side effect 2: if A/AAAA record, upsert each IP + bind domain.
 	// RecordValue is []string; each element may itself be comma-separated (legacy).
@@ -508,18 +552,22 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 				if ipStr == "" {
 					ipStr = candidate
 				}
-				_, _ = s.UpsertIP(UpsertIPReq{
+				if _, err := s.UpsertIP(UpsertIPReq{
 					IP:           candidate,
 					BoundDomains: []string{domain},
 					TaskID:       req.TaskID,
-				})
+				}); err != nil {
+					return 0, fmt.Errorf("register record IP: %w", err)
+				}
 			}
 		}
 	}
 
 	cseg := calcCSegment(ipStr)
 	if companyID == nil && ipStr != "" {
-		companyID, _ = s.resolveCompanyWithICP("", ipStr, "")
+		if companyID, err = s.resolveCompanyWithICP("", "", ipStr, ""); err != nil {
+			return 0, err
+		}
 	}
 
 	var taskIDs string
@@ -549,7 +597,7 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp          = COALESCE(EXCLUDED.icp, assets.icp),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     task_ids     = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
@@ -569,7 +617,7 @@ type UpsertAppReq struct {
 	Category    string
 	Description string
 	ICP         string
-	CompanyID   *int64 // explicit override; nil = exact ICP auto-attribution when available
+	CompanyID   *int64 // explicit, for an app with no company; nil = exact ICP auto-attribution
 	TaskID      int64
 }
 
@@ -578,6 +626,10 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 	if req.Name == "" {
 		return 0, fmt.Errorf("app name is required")
 	}
+	if err := rejectNUL("app_name/bundle_id", req.Name, req.BundleID); err != nil {
+		return 0, err
+	}
+	req.Category, req.Description, req.ICP = utf8Clean(req.Category), utf8Clean(req.Description), utf8Clean(req.ICP)
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
 			return scoped.UpsertApp(req)
@@ -609,7 +661,7 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 		companyIDVal = *req.CompanyID
 		companySource = "explicit"
 	} else {
-		companyID, err := s.resolveCompanyWithICP("", "", req.ICP)
+		companyID, err := s.resolveCompanyWithICP("", "", "", req.ICP)
 		if err != nil {
 			return 0, err
 		}
@@ -630,7 +682,7 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    `+upsertCompanyIncomingExplicitWins+`
+    `+upsertCompanyKeepExistingExplicit+`
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -642,7 +694,7 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    `+upsertCompanyIncomingExplicitWins+`
+    `+upsertCompanyKeepExistingExplicit+`
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -673,10 +725,15 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if req.URL == "" {
 		return 0, fmt.Errorf("url is required")
 	}
+	if err := rejectNUL("url", req.URL); err != nil {
+		return 0, err
+	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
 	req.IP = canonicalAssetIP(req.IP)
+	req.PageTitle, req.FaviconMMH3 = utf8Clean(req.PageTitle), utf8Clean(req.FaviconMMH3)
+	req.Technologies = cleanStrings(req.Technologies)
 	if s.tx == nil {
 		return s.withCompanyScopeMutation(func(scoped *AssetStore) (int64, error) {
 			return scoped.UpsertHTTPService(req)
@@ -690,7 +747,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -752,7 +809,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
         )
     ),
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     last_seen      = now()
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
@@ -764,7 +821,9 @@ RETURNING id`,
 	}
 
 	// side effects: register root_domain + subdomain as their own assets too
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	if req.IP != "" {
 		var boundDomains []string
 		if domain != "" {
@@ -774,12 +833,14 @@ RETURNING id`,
 		if port > 0 {
 			openPorts = []PortService{{Port: port, Service: serviceName}}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    openPorts,
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			return 0, fmt.Errorf("register service IP: %w", err)
+		}
 	}
 	return id, nil
 }
@@ -802,6 +863,9 @@ type UpsertOtherServiceReq struct {
 func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error) {
 	if req.Domain == "" && req.IP == "" {
 		return 0, fmt.Errorf("domain or ip is required")
+	}
+	if err := rejectNUL("domain/service_name", req.Domain, req.ServiceName); err != nil {
+		return 0, err
 	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
@@ -832,7 +896,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -881,7 +945,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
         )
     ),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
@@ -897,27 +961,36 @@ RETURNING id`,
 		if domain != "" {
 			boundDomains = []string{domain}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			return 0, fmt.Errorf("register service IP: %w", err)
+		}
 	}
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	return id, nil
 }
 
 // linkHostAssets ensures a service/endpoint's host is also registered as its own
 // root_domain and (when it's a real subdomain, not the apex or an IP) subdomain
-// asset — so those asset types stay populated and can anchor task scope. Best-effort.
-func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
-	if rootDomain != "" {
-		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
+// asset — so those asset types stay populated and can anchor task scope.
+func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) error {
+	if DomainKey(rootDomain) != "" {
+		if _, err := s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID}); err != nil {
+			return fmt.Errorf("register root domain: %w", err)
+		}
 	}
-	if domain != "" && domain != rootDomain && net.ParseIP(domain) == nil {
-		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+	if DomainKey(domain) != "" && domain != rootDomain && net.ParseIP(domain) == nil {
+		if _, err := s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID}); err != nil {
+			return fmt.Errorf("register subdomain: %w", err)
+		}
 	}
+	return nil
 }
 
 // =====================================================================
@@ -942,6 +1015,9 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if req.Method == "" {
 		return 0, fmt.Errorf("method is required")
 	}
+	if err := rejectNUL("url/method", req.URL, req.Method); err != nil {
+		return 0, err
+	}
 	if err := ValidateAssetIP(req.IP); err != nil {
 		return 0, err
 	}
@@ -960,7 +1036,7 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -1009,7 +1085,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     ip         = COALESCE(EXCLUDED.ip,        assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    `+upsertCompanyKeepExplicit+`
+    `+upsertCompanyKeepExisting+`
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
@@ -1020,9 +1096,13 @@ RETURNING id`,
 	}
 	// side effects: endpoint previously registered none — register its host as
 	// root_domain + subdomain(+IP) so those asset types get populated too.
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	if req.IP != "" {
-		_, _ = s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID})
+		if _, err := s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID}); err != nil {
+			return 0, fmt.Errorf("register endpoint IP: %w", err)
+		}
 	}
 	return id, nil
 }
@@ -1359,6 +1439,101 @@ RETURNING type`, h)
 	return counts, rows.Err()
 }
 
+// HostDeletion is what DeleteByHost(Host) would delete at this moment.
+type HostDeletion struct {
+	Host      string // normalized
+	IDs       []int64
+	ByType    map[string]int64
+	Names     []string // domains and IPs covered, other than Host
+	Tasks     int      // tasks that hold at least one of the assets
+	Companies []string // companies that own at least one of the assets
+}
+
+// Fingerprint identifies the set of assets and the companies the card names,
+// so an approval of one set cannot delete another, nor assets that changed
+// owner. The task count is left out: tasks pick assets up while they run.
+func (p HostDeletion) Fingerprint() string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%q", p.Host, joinIDs(p.IDs), p.Companies))
+	return hex.EncodeToString(sum[:])
+}
+
+func joinIDs(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+// PlanHostDeletion lists the assets DeleteByHost(host) matches, deleting nothing.
+func (s *AssetStore) PlanHostDeletion(host string) (HostDeletion, error) {
+	plan := HostDeletion{Host: DomainKey(host), ByType: map[string]int64{}}
+	if plan.Host == "" {
+		return plan, fmt.Errorf("host is required")
+	}
+	rows, err := s.db.Query(`
+SELECT a.id, a.type, COALESCE(a.domain, ''), COALESCE(a.ip, ''), array_to_string(a.task_ids, ','), COALESCE(c.name, '')
+FROM assets a LEFT JOIN companies c ON c.id = a.company_id
+WHERE a.domain = $1 OR a.root_domain = $1 OR a.ip = $1
+ORDER BY a.id`, plan.Host)
+	if err != nil {
+		return plan, err
+	}
+	defer rows.Close()
+	names, tasks, companies := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for rows.Next() {
+		var id int64
+		var typ, domain, ip, taskIDs, company string
+		if err := rows.Scan(&id, &typ, &domain, &ip, &taskIDs, &company); err != nil {
+			return plan, err
+		}
+		plan.IDs = append(plan.IDs, id)
+		plan.ByType[typ]++
+		name := domain
+		if name == "" {
+			name = ip
+		}
+		if name != "" && name != plan.Host {
+			names[name] = true
+		}
+		for _, task := range strings.Split(taskIDs, ",") {
+			if task != "" {
+				tasks[task] = true
+			}
+		}
+		if company != "" {
+			companies[company] = true
+		}
+	}
+	plan.Names = slices.Sorted(maps.Keys(names))
+	plan.Companies = slices.Sorted(maps.Keys(companies))
+	plan.Tasks = len(tasks)
+	return plan, rows.Err()
+}
+
+// DeletePlanned deletes the assets of a plan and no other: one that appeared
+// under the host since the plan was made stays. Returns the rows this call
+// deleted, grouped by type; some of the plan may be gone already.
+func (s *AssetStore) DeletePlanned(plan HostDeletion) (map[string]int64, error) {
+	counts := map[string]int64{}
+	if len(plan.IDs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.db.Query(`DELETE FROM assets WHERE id = ANY(string_to_array($1, ',')::bigint[]) RETURNING type`, joinIDs(plan.IDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		counts[t]++
+	}
+	return counts, rows.Err()
+}
+
 // DeleteByIDs hard-deletes assets by their IDs. Returns the number of rows deleted.
 func (s *AssetStore) DeleteByIDs(ids []int64) (int64, error) {
 	if len(ids) == 0 {
@@ -1468,24 +1643,18 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 	return out, rows.Err()
 }
 
-const upsertCompanyKeepExplicit = `company_id = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
+// An asset that already has a company keeps it when it is written again: a
+// change of company is applied only by a scope save the operator confirms.
+const upsertCompanyKeepExisting = `company_id = COALESCE(assets.company_id, EXCLUDED.company_id),
     company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
+        WHEN assets.company_id IS NULL AND EXCLUDED.company_id IS NOT NULL THEN 'scope'
         ELSE assets.company_source
     END,`
 
-const upsertCompanyIncomingExplicitWins = `company_id = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN EXCLUDED.company_id
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
+// upsertCompanyKeepExistingExplicit is the same for apps, whose company may be
+// named by the caller (an agent): the name claims only an app with no company.
+const upsertCompanyKeepExistingExplicit = `company_id = COALESCE(assets.company_id, EXCLUDED.company_id),
     company_source = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN 'explicit'
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
+        WHEN assets.company_id IS NULL AND EXCLUDED.company_id IS NOT NULL THEN EXCLUDED.company_source
         ELSE assets.company_source
     END,`

@@ -28,7 +28,9 @@ func TestTaskMCPRefreshesScopeOnEveryRequest(t *testing.T) {
 	domains, cidrs := []string{"approved.test"}, []string{"198.51.100.7/32"}
 	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{
 		TaskID: "17", ScopeDomains: []string{"stale.test"}, ScopeCIDRs: []string{"192.0.2.1/32"},
-		ResolveScope: func() ([]string, []string) { return domains, cidrs },
+		RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+			return sandbox.EgressSpec{Domains: domains, CIDRs: cidrs}, nil
+		},
 	})
 	client := &taskMCPClient{runner: r, taskID: "17", name: "fixture", timeout: 1000}
 	tools, err := client.Tools(ctx)
@@ -216,7 +218,9 @@ func TestTaskMCPCarriesCurrentDenyRules(t *testing.T) {
 	var readErr error
 	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{
 		TaskID: "17", ScopeDomains: []string{"example.test"},
-		ResolveDeny: func(context.Context) ([]sandbox.DenyRule, error) { return rules, readErr },
+		RefreshScope: func(context.Context) (sandbox.EgressSpec, error) {
+			return sandbox.EgressSpec{Domains: []string{"example.test"}, DenyRules: rules}, readErr
+		},
 	})
 	client := &taskMCPClient{runner: r, taskID: "17", name: "fixture", timeout: 1000}
 	tools, err := client.Tools(ctx)

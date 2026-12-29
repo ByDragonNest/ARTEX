@@ -1,3 +1,4 @@
+import { mergeTemplateRules } from "@/lib/intercept-safety";
 import {
   createRequests,
   isRequestAction,
@@ -61,7 +62,7 @@ export type CreateTaskForm = {
    * targets at all. "auto" sends nothing, so the backend keeps its default (on for scoped tasks, off otherwise).
    */
   targetGateMode: "auto" | "on" | "off";
-  /** Turbo mode: approvals of this task are accepted automatically; off by default, and only sent when on. */
+  /** Turbo mode: approvals of this task are accepted automatically; off by default, and always sent. */
   turbo: boolean;
   /** Test accounts declared at creation (#3); an empty password = the agent registers that account and records it. */
   credentials: TaskCredentialInput[];
@@ -120,7 +121,7 @@ export const initialCreateTaskForm: CreateTaskForm = {
   coverageProfile: "web_api",
   interceptRules: [],
   targetGateMode: "auto",
-  turbo: true,
+  turbo: false,
   credentials: [],
 };
 
@@ -157,7 +158,14 @@ export function createTaskSheetReducer(
     }
     case "templateApplied":
       // A template replaces the description, so the uploaded-files note no longer applies.
-      return { ...withForm(state, action.template), upload: { ...state.upload, count: 0 } };
+      // Its rules are added to those in the form: none is removed.
+      return {
+        ...withForm(state, {
+          ...action.template,
+          interceptRules: mergeTemplateRules(state.form.interceptRules, action.template.interceptRules),
+        }),
+        upload: { ...state.upload, count: 0 },
+      };
     case "credentialAdded":
       return withForm(state, {
         credentials: [...state.form.credentials, { domain: "", username: "", password: "", note: "" }],
@@ -182,4 +190,17 @@ export function createTaskSheetReducer(
     case "taskCreated":
       return { ...state, open: false, form: initialCreateTaskForm, upload: { ...state.upload, count: 0 } };
   }
+}
+
+// The first test account that was started but lacks a domain or a username. A row
+// left entirely empty is ignored; an incomplete one must not be dropped silently.
+export function incompleteCredential(
+  credentials: TaskCredentialInput[],
+): { row: number; field: "domain" | "username" } | null {
+  for (const [i, c] of credentials.entries()) {
+    if (![c.domain, c.username, c.password, c.note ?? ""].some((v) => v.trim() !== "")) continue;
+    if (c.domain.trim() === "") return { row: i + 1, field: "domain" };
+    if (c.username.trim() === "") return { row: i + 1, field: "username" };
+  }
+  return null;
 }

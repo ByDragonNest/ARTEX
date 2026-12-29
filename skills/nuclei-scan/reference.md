@@ -39,7 +39,8 @@ gates there govern everything below.
 ```
 nuclei -l targets.txt \
   -severity critical,high,medium \
-  -etags dos,intrusive,fts,brute-force \
+  -etags dos,intrusive,fuzz,fts,brute-force,default-login,network,headless,oast,oob \
+  -ept headless,tcp,javascript -eid CVE-2026-1890,CVE-2026-54236,CVE-2025-12101,CVE-2026-0257,CVE-2026-1731 \
   -rl 50 -c 25 -bulk-size 25 \
   -duc -ni -nc -stats \
   -jsonl -o nuclei-out/baseline.jsonl
@@ -47,8 +48,8 @@ nuclei -l targets.txt \
 
 - `-severity critical,high,medium` — skip the `info`/`low` noise unless you specifically want
   fingerprints (then run a separate quiet pass).
-- `-etags dos,intrusive,fts,brute-force` — the families most likely to disrupt a target or
-  trip abuse controls (see C).
+- `-etags` / `-ept` / `-eid` — the families most likely to disrupt a target, trip abuse
+  controls or bypass the recording proxy (see C and the common tail in the SKILL).
 - `-rl 50` — a conservative default; **lower** it to the program's stated limit.
 - `-duc -ni` — offline templates, no third-party OOB (see the SKILL hard gates).
 

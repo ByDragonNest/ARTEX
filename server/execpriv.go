@@ -42,6 +42,26 @@ type ExecPrivilege struct {
 	// PrepareExecPrivilege creates it and sets it: root-owned, outside the workspace
 	// tree the executor can write.
 	ScriptDir string
+	// SkippedHardLinks is set by PrepareExecPrivilege when the startup migration
+	// left files untouched because they have another hard link; nil otherwise.
+	SkippedHardLinks *SkippedHardLinks
+}
+
+// maxSkippedPaths bounds the paths named in the log and the directories named in
+// GET /api/health.
+const maxSkippedPaths = 10
+
+// SkippedHardLinks reports the files that were not shared with the executor group
+// because they have another hard link. Their group and mode are unchanged.
+type SkippedHardLinks struct {
+	Count int `json:"count"`
+	// Dirs names the directories holding them (tasks/<id>/main, sessions/<id>, or
+	// tasks/<id> for older entries). The server chose these names.
+	Dirs []string `json:"dirs"`
+	// Paths holds the first maxSkippedPaths of the files. Agents choose their
+	// names, so they go to the log only: GET /api/health is also read by a model
+	// (the artex_health MCP tool).
+	Paths []string `json:"-"`
 }
 
 // ResolveExecPrivilege turns the -exec-uid and -exec-gid options into an

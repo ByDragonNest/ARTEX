@@ -9,7 +9,7 @@ import (
 
 // directTaskContextCTE is the current task plus exactly its explicitly related
 // source tasks. It is deliberately non-recursive.
-const directTaskContextCTE = `
+var directTaskContextCTE = `
 context_tasks AS (
   SELECT t.id AS task_id, t.exploration_id
   FROM tasks t
@@ -18,10 +18,10 @@ context_tasks AS (
   SELECT source.id, source.exploration_id
   FROM task_relations relation
   JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-  WHERE relation.task_id=$1
+  WHERE relation.task_id=$1 AND ` + sharedRelationSQL + `
 )`
 
-const contextCoverageCTE = directTaskContextCTE + `,
+var contextCoverageCTE = directTaskContextCTE + `,
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -37,7 +37,7 @@ target AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
-  WHERE ` + declaredScopeFilter + `
+  WHERE ` + declaredScopeFilter + ` AND ` + rowAssetFilter + `
 	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -45,6 +45,7 @@ target AS (
 	JOIN exploration_anchors ea ON ea.asset_id=a.id
 	JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
 	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+	WHERE ` + visibleInContextSQL + ` OR ` + foundInContextSQL + `
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
@@ -63,7 +64,7 @@ tested AS (
 // tested set — it is pure "in declared scope", independent of what has already
 // been touched. Used by the agent's list_assets so a query returns the task's
 // relevant assets, not the whole shared store.
-const scopeTargetCTE = `
+var scopeTargetCTE = `
 context_tasks AS (
   SELECT t.id AS task_id
   FROM tasks t
@@ -72,21 +73,12 @@ context_tasks AS (
   SELECT source.id
   FROM task_relations relation
   JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-  WHERE relation.task_id=$1
+  WHERE relation.task_id=$1 AND ` + sharedRelationSQL + `
 ),
 target AS (
   SELECT DISTINCT a.id
   FROM assets a
-  JOIN task_scope ts ON ts.approved_by_operator=true AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
-  )
+  JOIN task_scope ts ON ts.approved_by_operator=true AND ` + scopeMatchSQL("ts") + `
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )`
 
@@ -116,6 +108,44 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 			scope.CompanyID = &companyID
 		}
 		out = append(out, scope)
+	}
+	return out, rows.Err()
+}
+
+// ExcludedAssets counts, for one company, the assets a task left out.
+type ExcludedAssets struct {
+	Company string `json:"company"`
+	Count   int    `json:"count"`
+}
+
+// ExcludedAssetsWithSources lists the assets the task points at (a scope row, a
+// fact, its own list) and may read at neither level, by company. The names and
+// counts are for the operator: an agent only learns that some exist.
+func (s *AssetStore) ExcludedAssetsWithSources(taskID int64) ([]ExcludedAssets, error) {
+	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
+SELECT c.name, count(*)
+FROM assets a JOIN companies c ON c.id=a.company_id
+WHERE NOT `+visibleInContextSQL+` AND NOT `+foundInContextSQL+` AND (
+     EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
+  OR EXISTS (SELECT 1 FROM exploration_anchors ea
+       JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+       JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+       WHERE ea.asset_id=a.id)
+  OR EXISTS (SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+       WHERE `+scopeMatchSQL("ts")+` AND `+declaredScopeFilter+`)
+)
+GROUP BY c.id, c.name ORDER BY c.name`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExcludedAssets
+	for rows.Next() {
+		var e ExcludedAssets
+		if err := rows.Scan(&e.Company, &e.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }
@@ -200,7 +230,8 @@ ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs..
 
 // HostsByTaskWithSources resolves exact HTTP host candidates from assets that
 // are attached to, anchored by, or in scope for the current task or a direct
-// source. Traffic remains global and is not copied. This read helper must not be
+// source. Callers only count them: the names include assets the task may only
+// identify (see assetFoundSQL). Traffic remains global and is not copied. This read helper must not be
 // used for destructive task cleanup; HostsByTask intentionally retains that
 // narrower, task-owned behavior.
 func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
@@ -209,11 +240,14 @@ context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
   WHERE EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
+    AND (`+visibleInContextSQL+` OR `+foundInContextSQL+`)
   UNION
-  SELECT ea.asset_id
-  FROM exploration_anchors ea
+  SELECT a.id
+  FROM assets a
+  JOIN exploration_anchors ea ON ea.asset_id=a.id
   JOIN exploration_nodes en ON en.id=ea.node_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  WHERE `+visibleInContextSQL+` OR `+foundInContextSQL+`
   UNION
   SELECT DISTINCT a.id
   FROM assets a
@@ -228,6 +262,7 @@ context_assets AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE `+rowAssetFilter+`
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)

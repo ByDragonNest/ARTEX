@@ -45,8 +45,7 @@ const (
 const InitKind = KindDingTalk
 
 // severityRank maps vulnerability severity to comparable ordinals. Unknown
-// severities return 0, so any min_severity setting keeps unknown severities
-// out — when in doubt, do not push, to avoid false-positive floods.
+// severities return 0.
 var severityRank = map[string]int{
 	"low":      1,
 	"medium":   2,
@@ -76,6 +75,16 @@ func SeverityLabel(severity string) string {
 	default:
 		return severity
 	}
+}
+
+// otherSeverities counts the items of a digest whose severity is none of those
+// severityOrder lists, so the header adds up.
+func otherSeverities(items []Item, counts map[string]int) int {
+	n := len(items)
+	for _, sev := range severityOrder {
+		n -= counts[sev]
+	}
+	return n
 }
 
 // severityOrder is the order severity counts are listed in digest headers.
@@ -128,12 +137,17 @@ func StatusLabel(status string) string {
 	}
 }
 
+// SeverityInfo marks an informational finding: below every level.
+const SeverityInfo = "info"
+
 // AtLeast reports whether severity reaches the min threshold. An empty min means
-// no threshold, everything passes. Note that unknown severities have ordinal 0
-// and are rejected by any non-empty min (see the severityRank comment).
+// no threshold, everything passes. "info" is below every threshold. Any other
+// text that is not a known level passes every threshold: it may be anything, and
+// a finding nobody is told about is the worse mistake.
 func AtLeast(severity, min string) bool {
-	if min == "" {
+	rank := SeverityRank(severity)
+	if min == "" || (rank == 0 && !strings.EqualFold(strings.TrimSpace(severity), SeverityInfo)) {
 		return true
 	}
-	return SeverityRank(severity) >= SeverityRank(min)
+	return rank >= SeverityRank(min)
 }

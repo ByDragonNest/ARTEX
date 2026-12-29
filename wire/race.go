@@ -153,18 +153,21 @@ type h1Prepared struct {
 	stopCancel func()
 }
 
-func h1SetupFailure(requests []RawHTTPRequest, prepared []h1Prepared, failedAt int, duringWrite bool, msg string) RaceHTTPResult {
+// written is what the pre-write of the request at failedAt got out; MaybeSent is
+// set only on the attempts that put at least one byte on the wire.
+func h1SetupFailure(requests []RawHTTPRequest, prepared []h1Prepared, failedAt, written int, msg string) RaceHTTPResult {
 	results := make([]RawHTTPResult, len(requests))
 	for i := range results {
 		results[i] = RawHTTPResult{
 			RequestHead: append([]byte(nil), prepared[i].head...),
 			RequestBody: append([]byte(nil), prepared[i].body...),
 		}
+		results[i].MaybeSent = i < failedAt || i == failedAt && written > 0
 		switch {
 		case i < failedAt:
 			results[i].Error = "batch setup failed after this request's bytes were sent; send outcome unknown (do not resubmit blindly): " + msg
 			results[i].Truncated = true
-		case i == failedAt && duringWrite:
+		case i == failedAt && written > 0:
 			results[i].Error = "batch setup failed during this request's pre-write; partial request bytes may have been sent: " + msg
 			results[i].Truncated = true
 		default:
@@ -208,21 +211,21 @@ func raceLastByteH1(ctx context.Context, requests []RawHTTPRequest, dial DialCon
 		if err := runSendCheck(sendCheck); err != nil {
 			cleanup()
 			msg := fmt.Sprintf("send authorization failed before pre-write: %v", err)
-			return h1SetupFailure(requests, prepared, i, false, msg), fmt.Errorf("%s", msg)
+			return h1SetupFailure(requests, prepared, i, 0, msg), fmt.Errorf("%s", msg)
 		}
 		conn, err := dialRaw(ctx, p.req, p.ti, dial, "http/1.1")
 		if err != nil {
 			cleanup()
 			msg := fmt.Sprintf("request %d: %v", i, err)
-			return h1SetupFailure(requests, prepared, i, false, msg), fmt.Errorf("%s", msg)
+			return h1SetupFailure(requests, prepared, i, 0, msg), fmt.Errorf("%s", msg)
 		}
 		p.conn = conn
 		p.stopCancel = interruptConnOnCancel(ctx, conn)
 		_ = conn.SetDeadline(p.deadline)
-		if err := writeAll(conn, p.full[:len(p.full)-1]); err != nil {
+		if n, err := writeAllCount(conn, p.full[:len(p.full)-1]); err != nil {
 			cleanup()
 			msg := fmt.Sprintf("request %d pre-write: %v", i, err)
-			return h1SetupFailure(requests, prepared, i, true, msg), fmt.Errorf("%s", msg)
+			return h1SetupFailure(requests, prepared, i, n, msg), fmt.Errorf("%s", msg)
 		}
 	}
 
@@ -236,6 +239,7 @@ func raceLastByteH1(ctx context.Context, requests []RawHTTPRequest, dial DialCon
 				RequestBody: append([]byte(nil), prepared[i].body...),
 				Error:       "batch send authorization failed before final byte; prewritten request bytes may have reached target: " + err.Error(),
 				Truncated:   true,
+				MaybeSent:   len(prepared[i].full) > 1,
 			}
 		}
 		return buildRaceSummary(ModeLastByteH1, results), fmt.Errorf("%s", msg)
@@ -256,14 +260,15 @@ func raceLastByteH1(ctx context.Context, requests []RawHTTPRequest, dial DialCon
 			if _, err := p.conn.Write(p.last); err != nil {
 				results[i] = RawHTTPResult{
 					RequestHead: p.head, RequestBody: p.body, Error: fmt.Sprintf("final write: %v", err),
+					MaybeSent: len(p.full) > 1,
 				}
 				return
 			}
-			closeWrite(p.conn)
 			_ = p.conn.SetReadDeadline(p.deadline)
 			res, err := readRawResponse(p.conn, requestMethod(p.req.Method))
 			res.RequestHead = p.head
 			res.RequestBody = p.body
+			res.MaybeSent = true
 			res.DurationMS = time.Since(sent[i]).Milliseconds()
 			if err != nil {
 				res.Error = err.Error()
@@ -536,6 +541,7 @@ func raceH2SinglePacket(ctx context.Context, requests []RawHTTPRequest, dial Dia
 			default:
 				results[i].Error = "h2 request frames write failed before this stream's frames; request was not sent: " + cause
 			}
+			results[i].MaybeSent = n > prev
 			results[i].Truncated = true
 			prev = end
 		}
@@ -707,6 +713,7 @@ readLoop:
 	end := time.Now()
 	for _, st := range byStream {
 		res := &results[st.idx]
+		res.MaybeSent = true // every request frame was written
 		settled := st.settled
 		if settled.IsZero() {
 			settled = end

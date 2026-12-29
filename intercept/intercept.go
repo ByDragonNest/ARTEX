@@ -385,6 +385,8 @@ type Interceptor struct {
 	enabledTools map[string]bool // nil means not loaded yet
 	loadFailed   bool            // the last load failed; its error has been logged
 	pending      *pendingManager
+	toolScope    sync.Mutex // serializes writes of the enabled-tools list
+	approval     approvalNotes
 	reviewer     Reviewer  // nil = freeform LLM fallback judge not wired
 	completer    Completer // nil = closed-question judge not wired
 	// upstreamProxy reports whether target traffic leaves through an upstream
@@ -393,6 +395,9 @@ type Interceptor struct {
 	// toolProxy reports whether one tool's own configuration routes its traffic
 	// through a proxy (nil = no). Injected by the server layer.
 	toolProxy func(string) bool
+	// deferredTool reports whether a custom tool is meant to run through
+	// ExecuteExtraTool (nil = none). Injected by the server layer.
+	deferredTool func(string) bool
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
@@ -431,6 +436,14 @@ func (i *Interceptor) SetToolProxyCheck(f func(string) bool) {
 	i.mu.Unlock()
 }
 
+// SetDeferredToolCheck installs the function that reports whether a custom tool
+// is deferred, that is, offered through ExecuteExtraTool. Passing nil disables it.
+func (i *Interceptor) SetDeferredToolCheck(f func(string) bool) {
+	i.mu.Lock()
+	i.deferredTool = f
+	i.mu.Unlock()
+}
+
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
 func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Lock()
@@ -455,6 +468,8 @@ var defaultEnabledTools = []string{
 	// background command; both execute third-party or shell commands, so they
 	// belong in the default gate with the rest.
 	"ExecuteExtraTool", "Monitor",
+	// RawHTTP and RaceHTTP send traffic to the target like WebFetch does.
+	"RawHTTP", "RaceHTTP",
 	"set_finding_status",
 }
 
@@ -569,23 +584,27 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 // (i.e. it should enter the rule-matching path). Uses the same double-check lock
 // pattern as rules(). When the set cannot be loaded it answers true for every
 // tool, so the call reaches the rule path, where Match denies it.
+//
+// The entry of ExecuteExtraTool covers every tool it dispatches: MCP tools and
+// deferred custom tools. A model can also call one of them by its own name,
+// which the agent loop runs all the same, so the entry covers that call too.
 func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.RLock()
-	if i.enabledTools != nil {
-		v := i.enabledTools[name]
-		i.mu.RUnlock()
-		return v
-	}
+	tools, deferred := i.enabledTools, i.deferredTool
 	i.mu.RUnlock()
-
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.enabledTools == nil {
-		if err := i.loadLocked(); err != nil {
-			return true
+	if tools == nil {
+		i.mu.Lock()
+		if i.enabledTools == nil {
+			if err := i.loadLocked(); err != nil {
+				i.mu.Unlock()
+				return true
+			}
 		}
+		tools = i.enabledTools
+		i.mu.Unlock()
 	}
-	return i.enabledTools[name]
+	return tools[name] || tools["ExecuteExtraTool"] &&
+		(strings.HasPrefix(name, "mcp__") || deferred != nil && deferred(name))
 }
 
 // GetEnabledTools returns the ordered list of tool names that are currently
@@ -608,9 +627,39 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	return names, nil
 }
 
+// DefaultEnabledTools is the list of tools gated when nothing is saved.
+func DefaultEnabledTools() []string { return slices.Clone(defaultEnabledTools) }
+
+// AddEnabledTools adds names to the current list and removes none: the list is
+// read again here, so a change made meanwhile is kept. It returns the new list.
+func (i *Interceptor) AddEnabledTools(names []string) ([]string, error) {
+	i.toolScope.Lock()
+	defer i.toolScope.Unlock()
+	tools, err := i.GetEnabledTools()
+	if err != nil {
+		return nil, err
+	}
+	added := false
+	for _, name := range names {
+		if !slices.Contains(tools, name) {
+			tools, added = append(tools, name), true
+		}
+	}
+	if !added {
+		return tools, nil
+	}
+	return tools, i.saveEnabledTools(tools)
+}
+
 // SetEnabledTools persists the list of tool names that should enter the intercept
 // rule system, then invalidates the cache so the next call picks up the new list.
 func (i *Interceptor) SetEnabledTools(tools []string) error {
+	i.toolScope.Lock()
+	defer i.toolScope.Unlock()
+	return i.saveEnabledTools(tools)
+}
+
+func (i *Interceptor) saveEnabledTools(tools []string) error {
 	b, err := json.Marshal(tools)
 	if err != nil {
 		return err
@@ -642,6 +691,8 @@ type Decision struct {
 	// the built-in approval of a persistent change. Only an operator decides
 	// it, in a Turbo task too.
 	HumanOnly bool
+	// approval names the state noted on this decision's card, if any.
+	approval string
 }
 
 // --- LLM fallback judge ---
@@ -688,22 +739,41 @@ type JudgeConfig struct {
 }
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
-// missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
-// follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
-func (i *Interceptor) judgeConfig() JudgeConfig {
-	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
-		Mode:              i.getSettingChoice(settingJudgeMode, JudgeModeClosed, JudgeModeClosed, JudgeModeFreeform),
-		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
-		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
-		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
-		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+// keys never written and for invalid values. Read fresh on each fallback
+// judgement — the LLM call that follows dwarfs one query, and freshness avoids a
+// cache-invalidation path. All keys are read together: a failure on any of them
+// is a failure of the whole read, and no partial configuration is returned.
+func (i *Interceptor) judgeConfig() (JudgeConfig, error) {
+	values, err := i.db.GetSettings(settingJudgeEnabled, settingJudgeMode, settingJudgeProfileID, settingJudgePrompt,
+		settingJudgeTimeoutSecs, settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction)
+	if err != nil {
+		return JudgeConfig{}, err
 	}
-	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
-		c.Prompt = v
-	} else {
+	number := func(key string, def int) int {
+		n, err := strconv.Atoi(strings.TrimSpace(values[key]))
+		if err != nil {
+			return def
+		}
+		return n
+	}
+	choice := func(key, def string, allowed ...string) string {
+		if v := strings.TrimSpace(values[key]); slices.Contains(allowed, v) {
+			return v
+		}
+		return def
+	}
+	c := JudgeConfig{
+		Enabled:           values[settingJudgeEnabled] == "true" || values[settingJudgeEnabled] == "1",
+		Mode:              choice(settingJudgeMode, JudgeModeClosed, JudgeModeClosed, JudgeModeFreeform),
+		ProfileID:         int64(number(settingJudgeProfileID, 0)),
+		TimeoutSeconds:    number(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		FailAction:        choice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
+		AskTimeoutSeconds: number(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		AskTimeoutAction:  choice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		// Prompt: stored value if non-empty, else the built-in template.
+		Prompt: values[settingJudgePrompt],
+	}
+	if strings.TrimSpace(c.Prompt) == "" {
 		c.Prompt = DefaultJudgePrompt
 	}
 	if c.TimeoutSeconds <= 0 {
@@ -712,72 +782,44 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	if c.AskTimeoutSeconds <= 0 {
 		c.AskTimeoutSeconds = defaultJudgeAskTimeoutSecs
 	}
-	return c
+	return c, nil
 }
 
-func (i *Interceptor) getSettingInt(key string, def int) int {
-	v, ok, err := i.db.GetSetting(key)
-	if err != nil || !ok {
-		return def
+// unreadableJudgeDecision answers a call that matched no rule while the judge
+// configuration cannot be read: an operator decides, in Turbo mode too, and an
+// unanswered request is denied. Nothing stored is used.
+func unreadableJudgeDecision() Decision {
+	return Decision{
+		Action: "ask", HumanOnly: true, ModelFallback: true,
+		Message:        JudgeReason("ask", "The judge configuration cannot be read. Decide yourself."),
+		TimeoutEnabled: true, TimeoutSeconds: defaultJudgeAskTimeoutSecs, TimeoutAction: defaultJudgeAskTimeoutAction,
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return def
-	}
-	return n
 }
 
-func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
-	v, ok, err := i.db.GetSetting(key)
-	if err != nil || !ok {
-		return def
-	}
-	v = strings.TrimSpace(v)
-	if slices.Contains(allowed, v) {
-		return v
-	}
-	return def
-}
-
-// GetJudgeConfig returns the resolved judge configuration for the API/UI. Prompt
+// ReadJudgeConfig returns the resolved judge configuration for the API/UI. Prompt
 // is the effective prompt (built-in template when unset), so the UI can prefill.
-func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
+func (i *Interceptor) ReadJudgeConfig() (JudgeConfig, error) { return i.judgeConfig() }
 
-// SetJudgeConfig persists the judge configuration. An empty Prompt clears the
-// override (the built-in template is used again).
+// SetJudgeConfig persists the judge configuration, all values or none. An empty
+// Prompt clears the override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
-		return err
-	}
-	// An empty or unknown mode reads back as the default, closed.
-	if err := i.db.SetSetting(settingJudgeMode, c.Mode); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
-		return err
-	}
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
 	promptToStore := ""
 	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
-		return err
-	}
-	return nil
+	return i.db.SetSettingsAtomic(context.Background(), map[string]string{
+		settingJudgeEnabled: strconv.FormatBool(c.Enabled),
+		// An empty or unknown mode reads back as the default, closed.
+		settingJudgeMode:             c.Mode,
+		settingJudgeProfileID:        strconv.FormatInt(c.ProfileID, 10),
+		settingJudgePrompt:           promptToStore,
+		settingJudgeTimeoutSecs:      strconv.Itoa(c.TimeoutSeconds),
+		settingJudgeFailAction:       c.FailAction,
+		settingJudgeAskTimeoutSecs:   strconv.Itoa(c.AskTimeoutSeconds),
+		settingJudgeAskTimeoutAction: c.AskTimeoutAction,
+	})
 }
 
 // Judge runs the LLM fallback judge for a tool call that matched no rule. It
@@ -789,7 +831,11 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // Ask verdicts carry the human-approval timeout so the existing HandleAsk
 // consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
-	cfg := i.judgeConfig()
+	cfg, err := i.judgeConfig()
+	if err != nil {
+		slog.Error("[intercept] the judge configuration cannot be read; an operator decides the call", "err", err)
+		return unreadableJudgeDecision(), true
+	}
 	i.mu.RLock()
 	rv, cp := i.reviewer, i.completer
 	i.mu.RUnlock()
@@ -907,6 +953,8 @@ type matchState struct {
 	bashFile    *shsyntax.File
 	bashCmd     string
 	bashOK      bool
+	// unparsed: the Bash command, or a command line inside it, does not parse.
+	unparsed    bool
 	decReady    bool
 	decInput    string
 	decLowerOK  bool
@@ -939,9 +987,30 @@ func (m *matchState) bashAST() (*shsyntax.File, bool) {
 		m.bashReady = true
 		if m.toolName == "Bash" {
 			m.bashFile, m.bashCmd, m.bashOK = parseBashCommand(m.input)
+			m.unparsed = !m.bashOK && m.bashCmd != ""
 		}
 	}
 	return m.bashFile, m.bashOK
+}
+
+// argvDenyAsk matches a deny or ask argv rule against the call. A Bash command
+// that does not parse may match: Bash still runs the lines before the one it
+// cannot read. A call of another tool, input that is not valid JSON and an
+// empty command do not.
+func (m *matchState) argvDenyAsk(r compiledRule) argvMatch {
+	if r.MatchTarget != "tool_input" {
+		return argvNoMatch
+	}
+	f, ok := m.bashAST()
+	if !ok {
+		if m.unparsed {
+			return argvPossible
+		}
+		return argvNoMatch
+	}
+	match, unparsed := argvCompoundMatchFile(r.argv, f)
+	m.unparsed = m.unparsed || unparsed
+	return match
 }
 
 func (m *matchState) decodedInput() (string, string, bool, bool) {
@@ -990,7 +1059,7 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		r := rules[idx]
 		m := ruleMatchState(r, &ms)
 		if m == argvPossible && possible == nil {
-			d := possibleArgvDecision(r)
+			d := possibleArgvDecision(r, ms.unparsed)
 			possible = &d
 		}
 		if m == argvPossible && r.Action == "deny" {
@@ -1000,16 +1069,22 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 			d := persistenceDecision(r)
 			if r.Action == "ask" {
 				// Turbo never answers for a deny rule: an ask that outranks a
-				// deny rule which matches, or may match, stays with an operator.
-				d.HumanOnly = denyRuleAmong(rules[idx+1:], &ms)
+				// deny rule which matches, or may match, stays with an operator,
+				// and its timeout refuses the call as the deny rule would.
+				if denyRuleAmong(rules[idx+1:], &ms) {
+					d.HumanOnly, d.TimeoutAction = true, "deny"
+				}
 			}
 			return d, true
 		}
 	}
 	if possible != nil {
 		// Turbo never answers for a deny rule: the ask of one that may match
-		// stays with an operator.
-		possible.HumanOnly = possibleDeny
+		// stays with an operator, and its timeout refuses the call, also when
+		// the ask rule that comes first times out to allow.
+		if possibleDeny {
+			possible.HumanOnly, possible.TimeoutAction = true, "deny"
+		}
 		return *possible, true
 	}
 	return Decision{}, false
@@ -1028,19 +1103,24 @@ func denyRuleAmong(rules []compiledRule, ms *matchState) bool {
 }
 
 // possibleArgvDecision answers a deny or ask argv rule that may match: a part
-// of the command that may run the rule's program is only known when it runs.
+// of the command that may run the rule's program is only known when it runs,
+// or, with unparsed, the command cannot be read.
 // An ask rule asks as configured. A deny rule asks too, and its approval
 // times out to deny: denying would also refuse every ordinary command whose
 // program is a variable or that pipes a download into a shell, with no way
 // for an operator to let one through, while the ask still runs nothing
 // without an operator's approval.
-func possibleArgvDecision(r compiledRule) Decision {
+func possibleArgvDecision(r compiledRule, unparsed bool) Decision {
 	d := persistenceDecision(r)
 	if r.Action == "deny" {
 		d.Action = "ask"
 		d.TimeoutAction = "deny"
 	}
-	d.Message = "intercept rule [" + r.Name + "] may match this command: part of it is only known when it runs, manual approval required"
+	why := "part of it is only known when it runs"
+	if unparsed {
+		why = "the command, or a command line inside it, cannot be parsed"
+	}
+	d.Message = "intercept rule [" + r.Name + "] may match this command: " + why + ", manual approval required"
 	return d
 }
 
@@ -1048,14 +1128,7 @@ func possibleArgvDecision(r compiledRule) Decision {
 // that may match from one that matches.
 func ruleMatchState(r compiledRule, ms *matchState) argvMatch {
 	if !r.bad && r.MatchType == "argv" && (r.Action == "deny" || r.Action == "ask") {
-		if r.MatchTarget != "tool_input" {
-			return argvNoMatch
-		}
-		f, ok := ms.bashAST()
-		if !ok {
-			return argvNoMatch
-		}
-		return argvCompoundMatchFile(r.argv, f)
+		return ms.argvDenyAsk(r)
 	}
 	if ruleMatchesState(r, ms) {
 		return argvMatched
@@ -1149,11 +1222,7 @@ func ruleMatchesState(r compiledRule, ms *matchState) bool {
 			return ok && slices.Equal(prefix, r.argv)
 		}
 		if r.Action == "deny" || r.Action == "ask" {
-			if r.MatchTarget != "tool_input" {
-				return false
-			}
-			f, ok := ms.bashAST()
-			return ok && argvCompoundMatchFile(r.argv, f) != argvNoMatch
+			return ms.argvDenyAsk(r) != argvNoMatch
 		}
 		return false
 	}
@@ -1261,7 +1330,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	detail, _ := json.Marshal(map[string]any{
 		"pending_id": pendingID,
 		"tool":       toolName,
-		"input":      json.RawMessage(input),
+		"input":      json.RawMessage(db.RedactToolInput(toolName, input)),
 	})
 	activity := db.Activity{
 		Kind:    "intercept_request",
@@ -1356,16 +1425,14 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool, approver, remoteAddr
 	return i.decide(pendingID, allowed, false, approver, remoteAddr)
 }
 
-// turboAccept accepts one pending request of a task in Turbo mode. It takes
-// the path of Decide: the name of a target request raised by name is resolved
-// and its addresses meet the asset block rules before anything is pinned, the
-// pin is written by the same transaction, and the waiters are woken the same
-// way. What differs is the actor: the row is recorded as decided by turbo, with
-// no approver, and the store accepts only while the task of the row is in Turbo
-// mode. A request Turbo does not decide (the mode is off, the request belongs
-// to no task, or it is human-only) is left as it was and returns
-// db.ErrTurboNotApplied. Turbo never denies and never creates a rule or an
-// exemption: its only effect is the one an operator's "allow" click has.
+// turboAccept accepts one pending classic ask (a command or a tool) of a task or
+// conversation in Turbo mode. It takes the path of Decide and wakes the waiters
+// the same way. What differs is the actor: the row is recorded as decided by
+// turbo, with no approver, and the store accepts only while the owner of the row
+// is in Turbo mode. A request Turbo does not decide (the mode is off, it is
+// human-only, or it is a target request) is left as it was and returns
+// db.ErrTurboNotApplied. Turbo never denies, never pins and never creates a
+// rule or an exemption.
 func (i *Interceptor) turboAccept(pendingID int64) error {
 	// Read first, without a lock: a request Turbo will not decide costs nothing
 	// more, in particular no lookup of its name.
@@ -1396,17 +1463,17 @@ func (i *Interceptor) decide(pendingID int64, allowed, turbo bool, approver, rem
 	}
 	var resolved bool
 	if targetKey != "" {
+		if turbo {
+			// A target request opens the network: only a person decides it.
+			return db.ErrTurboNotApplied
+		}
 		var addrs *db.TargetAddresses
 		if allowed {
 			if addrs, err = i.resolveApprovedName(pendingID); err != nil {
 				return err
 			}
 		}
-		if turbo {
-			_, resolved, err = i.db.ResolveTargetRequestTurbo(pendingID, addrs)
-		} else {
-			_, resolved, err = i.db.ResolveTargetRequestWith(pendingID, allowed, approver, remoteAddr, addrs)
-		}
+		_, resolved, err = i.db.ResolveTargetRequestWith(pendingID, allowed, approver, remoteAddr, addrs)
 	} else if turbo {
 		resolved, err = i.db.ResolveInterceptTurbo(pendingID)
 	} else {

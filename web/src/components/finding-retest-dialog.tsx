@@ -19,6 +19,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { ApiError } from "@/lib/api-fetch";
 import type { FindingRetest } from "@/lib/types";
 
 interface FindingRetestDialogProps {
@@ -34,13 +35,15 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
   const [notes, setNotes] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const submitLock = React.useRef(false);
+  // Set once the server refused because the source task is paused.
+  const [taskPaused, setTaskPaused] = React.useState(false);
 
   async function start() {
     if (submitLock.current) return;
     submitLock.current = true;
     setSubmitting(true);
     try {
-      const result = await api.startFindingRetest(findingId, notes.trim());
+      const result = await api.startFindingRetest(findingId, notes.trim(), taskPaused);
       onStarted?.(result.retest);
       onClose();
       toast.success(
@@ -49,6 +52,10 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
           : t("This vulnerability is already being retested; view the existing session"),
       );
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.message.startsWith("the source task is paused")) {
+        setTaskPaused(true);
+        return;
+      }
       toast.error(t("Failed to start retest: {error}", { error: (e as Error).message }));
     } finally {
       submitLock.current = false;
@@ -64,7 +71,7 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
           <DialogDescription className="break-words">
             {findingName ? <span className="mb-2 block">{findingName}</span> : null}
             {t(
-              'Retest Agent reads the original evidence and test constraints, then runs targeted verification in a separate session. When the retest completes successfully and confirms the fix, the vulnerability status automatically becomes "Fixed"; other verdicts keep the current status.',
+              "Retest Agent reads the original evidence and test constraints, then runs targeted verification in a separate session. A fixed result is only a proposal: the vulnerability status changes only when you confirm it on the finding.",
             )}
           </DialogDescription>
         </DialogHeader>
@@ -85,13 +92,18 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
             </FieldDescription>
           </Field>
         </FieldGroup>
+        {taskPaused && (
+          <p role="alert" className="text-sm text-amber-500">
+            {t("The source task is paused. A retest still sends traffic to its targets.")}
+          </p>
+        )}
         <DialogFooter>
           <Button variant="outline" disabled={submitting} onClick={onClose}>
             {t("Cancel")}
           </Button>
           <Button disabled={submitting} onClick={() => void start()}>
             {submitting ? <Spinner data-icon="inline-start" /> : <RotateCcwIcon data-icon="inline-start" />}
-            {submitting ? t("Creating…") : t("Start retest")}
+            {submitting ? t("Creating…") : taskPaused ? t("Start anyway") : t("Start retest")}
           </Button>
         </DialogFooter>
       </DialogContent>

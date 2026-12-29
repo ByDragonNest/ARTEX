@@ -32,6 +32,16 @@ type SandboxExecutor struct {
 	Mode          string
 	Runner        SandboxRunner
 	OnUnavailable func(taskID string, err error)
+	// OnStalePolicy takes the revision and boot of a runner that refused a
+	// policy as stale, before the request is read again and sent once more.
+	OnStalePolicy func(*sandbox.StalePolicyError)
+	// OnSend records that a command is about to reach the runner, and
+	// OnPolicyApplied takes the revision a command ran under.
+	OnSend func(taskID string)
+	// RunnerReached reports that the runner has answered a health, asking it
+	// now if it never did: unknown features must not read as "too old".
+	RunnerReached   func() bool
+	OnPolicyApplied func(taskID string, revision uint64)
 	// CaptureCACert returns the recording proxy's CA certificate path while
 	// traffic capture is on, "" while it is off (Manager.ProxyCACert). Each
 	// exec request then carries the CA, so the runner can record the task's
@@ -73,21 +83,22 @@ type SandboxRunInfo struct {
 	TaskID       string
 	TaskDir      string // panel host path for /app/data/tasks/<id>
 	ScopeDomains []string
+	// ExactDomains open one name each, without its subdomains.
+	ExactDomains []string
 	ScopeCIDRs   []string
-	// ResolveScope, when non-nil, refreshes ScopeDomains and ScopeCIDRs on each
-	// sandbox execution or policy check so operator scope approvals and
-	// revocations apply immediately inside an already-running intent or round.
-	ResolveScope func() (domains, cidrs []string)
-	// RefreshScope reads approved scope before subsequent commands and dials.
-	RefreshScope func(context.Context) ([]string, []string, error)
+	// Route, Revision and Boot are the rest of the runner's EgressSpec. A zero
+	// Revision is a runner that does not know it: only the scope and block
+	// fields are sent, and only if they say the whole policy.
+	Route    *sandbox.EgressRouteSpec
+	Revision uint64
+	Boot     string
+	// RefreshScope reads the whole policy again before each command and policy
+	// check, so approvals and revocations apply inside a running intent or
+	// round. An error means it could not be read: the run info is then
+	// unavailable, never the last policy read.
+	RefreshScope func(context.Context) (sandbox.EgressSpec, error)
 	// NetworkAccessRules only checks declarations. Existing target gates still enforce block rules.
 	NetworkAccessRules NetworkAccessRuleReader
-	// ResolveDeny, when non-nil, refreshes DenyRules on each sandbox execution
-	// or policy check, so a block rule saved mid-task applies to calls already
-	// in flight instead of waiting for a new run. An error means the rules
-	// could not be read: the run info is then unavailable, never the last
-	// rules read and never an empty list.
-	ResolveDeny func(context.Context) ([]sandbox.DenyRule, error)
 	// DenyRules are the block rules layered over the allowlists.
 	DenyRules []sandbox.DenyRule
 }
@@ -97,7 +108,7 @@ type sandboxCtxKey struct{}
 // WithSandboxRunInfo attaches per-task sandbox metadata to ctx.
 func WithSandboxRunInfo(ctx context.Context, info SandboxRunInfo) context.Context {
 	if SandboxRequired() && info.TaskID != "" {
-		ctx = intercept.WithRuntimeEgress(ctx)
+		ctx = intercept.WithRuntimeEgress(ctx, info.TaskID)
 		recordSandboxProxyName(info.TaskID, sandbox.ProxyName(info.TaskID))
 	}
 	return context.WithValue(ctx, sandboxCtxKey{}, info)
@@ -110,24 +121,87 @@ func CurrentSandboxRunInfo(ctx context.Context) (SandboxRunInfo, error) {
 		return info, errors.New("missing task sandbox context")
 	}
 	if info.RefreshScope != nil {
-		var err error
-		info.ScopeDomains, info.ScopeCIDRs, err = info.RefreshScope(ctx)
+		spec, err := info.RefreshScope(ctx)
 		if err != nil {
 			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read task scope: %w", err)
 		}
-	} else if info.ResolveScope != nil {
-		info.ScopeDomains, info.ScopeCIDRs = info.ResolveScope()
-	}
-	// Block rules refresh on the same path as scope, so a rule saved while a
-	// task is running applies to the next policy check instead of the next run.
-	if info.ResolveDeny != nil {
-		deny, err := info.ResolveDeny(ctx)
-		if err != nil {
-			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read block rules: %w", err)
-		}
-		info.DenyRules = deny
+		info.apply(spec)
 	}
 	return info, nil
+}
+
+func (info *SandboxRunInfo) apply(spec sandbox.EgressSpec) {
+	info.ScopeDomains, info.ExactDomains, info.ScopeCIDRs = spec.Domains, spec.ExactDomains, spec.CIDRs
+	info.DenyRules = spec.DenyRules
+	info.Route, info.Revision, info.Boot = spec.Route, spec.Revision, spec.Boot
+}
+
+// Spec is the run's policy in the shape of the runner contract.
+func (info SandboxRunInfo) Spec() sandbox.EgressSpec {
+	return sandbox.EgressSpec{Revision: info.Revision, Boot: info.Boot, Domains: info.ScopeDomains,
+		ExactDomains: info.ExactDomains, CIDRs: info.ScopeCIDRs, DenyRules: info.DenyRules, Route: info.Route}
+}
+
+// EgressRouteBlocked is the route of a run while the global proxy setting is not
+// usable. It is never sent: such a run has no commands.
+const EgressRouteBlocked = "blocked"
+
+// RunnerPolicy is the policy part of an exec or MCP request.
+type RunnerPolicy struct {
+	ScopeDomains []string
+	ScopeCIDRs   []string
+	DenyRules    []sandbox.DenyRule
+	Egress       *sandbox.EgressSpec
+}
+
+// RunnerPolicy refuses what the runner cannot be told in full.
+func (info SandboxRunInfo) RunnerPolicy() (RunnerPolicy, error) {
+	mode := ""
+	if info.Route != nil {
+		mode = info.Route.Mode
+	}
+	if mode == EgressRouteBlocked {
+		return RunnerPolicy{}, fmt.Errorf("%w: NETWORK_POLICY_UNAVAILABLE: the global proxy setting is not usable by the sandbox (a proxy on 127.0.0.1 must be written host.docker.internal), so no command runs until it is fixed in Settings", sandbox.ErrUnsupported)
+	}
+	if info.Revision == 0 {
+		if mode == sandbox.EgressModeProxy || len(info.ExactDomains) > 0 {
+			return RunnerPolicy{}, fmt.Errorf("%w: the sandbox runner is out of date: update artex-runner to use the global proxy or exact domains", sandbox.ErrUnsupported)
+		}
+		return RunnerPolicy{ScopeDomains: info.ScopeDomains, ScopeCIDRs: info.ScopeCIDRs, DenyRules: info.DenyRules}, nil
+	}
+	spec := info.Spec()
+	if spec.Route == nil {
+		spec.Route = &sandbox.EgressRouteSpec{Mode: sandbox.EgressModeDirect}
+	}
+	return RunnerPolicy{DenyRules: info.DenyRules, Egress: &spec}, nil
+}
+
+// SendWithPolicy reads the run's policy and sends it. A runner that refuses it
+// as stale is answered once more with the policy read again.
+func SendWithPolicy(ctx context.Context, ex *SandboxExecutor, send func(SandboxRunInfo, RunnerPolicy) error) error {
+	if ex != nil && ex.RunnerReached != nil && !ex.RunnerReached() {
+		return fmt.Errorf("%w: the sandbox runner has not answered yet", sandbox.ErrRunnerUnavailable)
+	}
+	for attempt := 0; ; attempt++ {
+		info, err := CurrentSandboxRunInfo(ctx)
+		if err != nil {
+			return err
+		}
+		policy, err := info.RunnerPolicy()
+		if err != nil {
+			return err
+		}
+		if ex != nil && ex.OnSend != nil {
+			ex.OnSend(info.TaskID)
+		}
+		err = send(info, policy)
+		var stale *sandbox.StalePolicyError
+		if attempt == 0 && errors.As(err, &stale) && ex != nil && ex.OnStalePolicy != nil {
+			ex.OnStalePolicy(stale)
+			continue
+		}
+		return err
+	}
 }
 
 // SandboxRunInfoFromContext retrieves per-task sandbox metadata from ctx.
@@ -140,8 +214,8 @@ func SandboxRunInfoFromContext(ctx context.Context) (SandboxRunInfo, bool) {
 }
 
 // ResolveSandboxRunInfo retrieves per-task sandbox metadata from ctx and, when
-// either scope callback is set, refreshes ScopeDomains and ScopeCIDRs.
-// RefreshScope takes precedence and a read error never returns stale grants.
+// RefreshScope is set, reads the policy again. A read error never returns stale
+// grants.
 func ResolveSandboxRunInfo(ctx context.Context) (SandboxRunInfo, bool) {
 	info, err := CurrentSandboxRunInfo(ctx)
 	return info, err == nil
@@ -174,38 +248,43 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: no task sandbox run info in context (no local fallback)", sandbox.ErrMissingSandboxContext)
 	}
-	var scopeErr error
-	info, scopeErr = CurrentSandboxRunInfo(ctx)
-	if scopeErr != nil {
-		return sandbox.ExecResponse{}, scopeErr
-	}
-	if ex.Runner == nil {
-		err := fmt.Errorf("%w: runner client is not configured", sandbox.ErrRunnerUnavailable)
-		if ex.OnUnavailable != nil {
-			ex.OnUnavailable(info.TaskID, err)
+	var resp sandbox.ExecResponse
+	err := SendWithPolicy(ctx, ex, func(info SandboxRunInfo, p RunnerPolicy) error {
+		if ex.Runner == nil {
+			return fmt.Errorf("%w: runner client is not configured", sandbox.ErrRunnerUnavailable)
 		}
-		return sandbox.ExecResponse{}, err
+		var err error
+		resp, err = ex.Runner.Exec(ctx, info.TaskID, sandbox.ExecRequest{
+			Argv:         argv,
+			Workdir:      containerWorkdir(info.TaskDir, workingDir),
+			TimeoutMS:    timeoutMS,
+			Env:          sandbox.FilterPanelEnv(env),
+			ScopeDomains: p.ScopeDomains,
+			ScopeCIDRs:   p.ScopeCIDRs,
+			DenyRules:    p.DenyRules,
+			Egress:       p.Egress,
+			Capture:      sandboxCapture(ex),
+		})
+		return err
+	})
+	if err == nil && resp.EgressRevision > 0 && ex.OnPolicyApplied != nil {
+		ex.OnPolicyApplied(info.TaskID, resp.EgressRevision)
 	}
-	req := sandbox.ExecRequest{
-		Argv:         argv,
-		Workdir:      containerWorkdir(info.TaskDir, workingDir),
-		TimeoutMS:    timeoutMS,
-		Env:          sandbox.FilterPanelEnv(env),
-		ScopeDomains: info.ScopeDomains,
-		ScopeCIDRs:   info.ScopeCIDRs,
-		DenyRules:    info.DenyRules,
-		Capture:      sandboxCapture(ex),
-	}
-	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {
 		recordSandboxProxy(info.TaskID, resp.ProxyHosts...)
 	}
 	// A run deadline or task cancellation says nothing about runner health.
 	// Keep this guard even for runner implementations that wrap cancellation.
-	if err != nil && ctx.Err() == nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
+	if err != nil && ctx.Err() == nil && RunnerFailureStopsTask(err) && ex.OnUnavailable != nil {
 		ex.OnUnavailable(info.TaskID, err)
 	}
 	return resp, err
+}
+
+// RunnerFailureStopsTask reports a failure after which the task must not go on:
+// no runner, a policy it cannot honour, or an old proxy that may still be open.
+func RunnerFailureStopsTask(err error) bool {
+	return sandbox.IsUnavailable(err) || errors.Is(err, sandbox.ErrUnsupported) || errors.Is(err, sandbox.ErrEgressOpen)
 }
 
 // sandboxCapture is the capture state of an exec request: nil while capture is
@@ -306,6 +385,9 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
 	pol, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
+	if err == nil {
+		pol.ExactDomains = info.ExactDomains
+	}
 	if err != nil {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	} else if err := pol.SetDeny(info.DenyRules); err != nil {
@@ -314,7 +396,9 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 		// rule set is picked up without a new run.
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
-	if info.RefreshScope != nil || info.ResolveScope != nil || info.ResolveDeny != nil {
+	// Kept across Reload: a task scope never opens what the panel always refuses.
+	pol.Never = intercept.PanelNever()
+	if info.RefreshScope != nil {
 		pol.Reload = func(ctx context.Context) (*sandbox.EgressPolicy, error) {
 			fresh, err := CurrentSandboxRunInfo(context.WithValue(ctx, sandboxCtxKey{}, info))
 			if err != nil {
@@ -324,6 +408,7 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 			if err != nil {
 				return nil, err
 			}
+			current.ExactDomains = fresh.ExactDomains
 			// A refresh must carry the block rules too: without this a policy
 			// rebuilt mid-task would silently drop every block rule it had.
 			if err := current.SetDeny(fresh.DenyRules); err != nil {
@@ -405,12 +490,19 @@ func RecordingProxyTaskURLFor(proxyURL, taskID string, paced bool) string {
 	return (*fn)(proxyURL, taskID, paced)
 }
 
+// TrafficTaskID is who the server records the traffic of ctx's run for, "" when
+// it cannot tell.
+func TrafficTaskID(ctx context.Context) string { return recordingProxyTaskID(ctx, nil) }
+
 // recordingProxyTaskID extracts the owning task id for traffic attribution from
 // ctx (RunInfo, TargetScope, SandboxRunInfo) or falls back to policy.TaskID.
 func recordingProxyTaskID(ctx context.Context, policy *sandbox.EgressPolicy) string {
 	if ctx != nil {
 		if ri := RunInfoFrom(ctx); ri.TaskID > 0 {
 			return strconv.FormatInt(ri.TaskID, 10)
+		}
+		if owner, ok := ctx.Value(trafficTaskKey{}).(string); ok && owner != "" {
+			return owner
 		}
 		if scope, ok := intercept.TargetScopeFromContext(ctx); ok {
 			if id := strings.TrimSpace(scope.TaskID); id != "" {
@@ -463,7 +555,7 @@ func dialRecordingProxyHop(ctx context.Context, label string, policy *sandbox.Eg
 	if baseDial == nil {
 		baseDial = (&net.Dialer{}).DialContext
 	}
-	conn, err := baseDial(ctx, network, hop)
+	conn, err := baseDial(intercept.WithPanelHop(ctx, hop), network, hop)
 	if err != nil {
 		return nil, err
 	}
@@ -555,6 +647,9 @@ func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context)
 		}
 		pinnedIP, err := policy.ResolveAndCheck(ctx, host)
 		if err != nil {
+			if pinnedIP.IsValid() && intercept.PanelBanned(pinnedIP) {
+				return nil, fmt.Errorf("sandbox %s blocked: %w", label, intercept.BannedTargetError(addr))
+			}
 			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
@@ -568,8 +663,7 @@ func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context)
 		if baseDial != nil {
 			return baseDial(ctx, network, pinnedAddr)
 		}
-		var d net.Dialer
-		return d.DialContext(ctx, network, pinnedAddr)
+		return intercept.PinnedDialer(label, false)(ctx, network, pinnedAddr)
 	}
 }
 

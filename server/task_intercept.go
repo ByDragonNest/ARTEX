@@ -17,6 +17,8 @@ type taskInterceptRuleReq struct {
 	Kind    string `json:"kind"`
 	Pattern string `json:"pattern"`
 	Note    string `json:"note"`
+	// Confirm approves a broad allow rule (see writeScopeErr).
+	Confirm string `json:"confirm,omitempty"`
 }
 
 // validateTaskInterceptRuleReq normalizes and validates; it reuses the global
@@ -54,6 +56,7 @@ func buildTaskInterceptRules(reqs []taskInterceptRuleReq) ([]db.TaskInterceptRul
 			Kind:    rq.Kind,
 			Pattern: rq.Pattern,
 			Note:    rq.Note,
+			Confirm: rq.Confirm,
 		})
 	}
 	return out, nil
@@ -99,12 +102,17 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.Assets().CreateTaskInterceptRule(taskID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.Assets().CreateTaskInterceptRule(taskID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled, req.Confirm)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeScopeErr(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, rule)
+	var rev *revocation
+	if req.Action == "block" && req.Enabled && networkRuleKind(req.Kind) {
+		rev = s.revokeEgress(s.operatorName(r), "task block rule added", r.PathValue("id"))
+	}
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(rule, rev))
 }
 
 func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
@@ -131,12 +139,14 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.Assets().UpdateTaskInterceptRule(taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.Assets().UpdateTaskInterceptRule(taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled, req.Confirm)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeScopeErr(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, rule)
+	rev := s.revokeEgress(s.operatorName(r), "task rule changed", r.PathValue("id"))
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(rule, rev))
 }
 
 func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
@@ -154,12 +164,19 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "bad rule id")
 		return
 	}
+	old, known := taskRule(pg, taskID, ruleID)
 	deleted, err := pg.Assets().DeleteTaskInterceptRule(taskID, ruleID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": deleted})
+	// Removing a block rule only widens; removing an allow rule narrows.
+	var rev *revocation
+	if deleted && (!known || (old.Action == "allow" && old.Enabled)) {
+		rev = s.revokeEgress(s.operatorName(r), "task allow rule removed", r.PathValue("id"))
+	}
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(map[string]any{"deleted": deleted}, rev))
 }
 
 func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
@@ -178,15 +195,34 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool   `json:"enabled"`
+		Confirm string `json:"confirm"`
 	}
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled, req.Confirm); err != nil {
+		writeScopeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+	var rev *revocation
+	if rule, known := taskRule(pg, taskID, ruleID); !known || (rule.Action == "allow") != req.Enabled {
+		rev = s.revokeEgress(s.operatorName(r), "task rule switched", r.PathValue("id"))
+	}
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(map[string]any{"ok": true, "enabled": req.Enabled}, rev))
+}
+
+// taskRule is a task's rule by id; false when it cannot be read.
+func taskRule(pg *db.DB, taskID, ruleID int64) (db.AssetInterceptRule, bool) {
+	rules, err := pg.Assets().ListTaskInterceptRules(taskID)
+	if err == nil {
+		for _, r := range rules {
+			if r.ID == ruleID {
+				return r, true
+			}
+		}
+	}
+	return db.AssetInterceptRule{}, false
 }

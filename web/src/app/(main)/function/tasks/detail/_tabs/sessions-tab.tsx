@@ -1349,7 +1349,12 @@ export function SessionsTab({
   function stop() {
     if (stopping) return;
     dispatch({ type: "request/started", key: "stop" });
-    void api.stopChat(taskId).finally(() => dispatch({ type: "request/finished", key: "stop" }));
+    void api
+      .stopChat(taskId)
+      .catch((e: Error) =>
+        toast.error(t("The chat may still be running: the stop failed. {error}", { error: e.message })),
+      )
+      .finally(() => dispatch({ type: "request/finished", key: "stop" }));
   }
 
   function send() {

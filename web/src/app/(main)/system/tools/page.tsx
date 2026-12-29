@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlayIcon, PlusIcon, RotateCcwIcon, SaveIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirmDelete } from "@/components/confirm-delete";
 import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -690,8 +691,10 @@ function CustomToolDialog({
     };
     saveMutation.mutate({ isNew, key: isNew ? key.trim() : tool!.key, payload });
   }
+  const { confirm: confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   async function del() {
     if (!tool || !canDelete) return;
+    if (!(await confirmDelete(tool.key))) return;
     try {
       await api.deleteCustomTool(tool.key);
       toast.success(t("Deleted"));
@@ -999,6 +1002,7 @@ function CustomToolDialog({
           )}
         </div>
       </SheetContent>
+      {deleteDialog}
     </Sheet>
   );
 }

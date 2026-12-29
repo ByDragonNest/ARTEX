@@ -50,10 +50,14 @@ func TestMatchSeverityThreshold(t *testing.T) {
 		{"high", "low", false},
 		{"critical", "high", false},
 		{"critical", "critical", true},
-		// Unknown severities have ordinal 0 and should be stopped by any non-empty
-		// threshold (when in doubt, do not push).
-		{"low", "", false},
-		{"low", "unknown", false},
+		// A severity that is not a known level passes every threshold: a finding
+		// must not go unannounced because its severity cannot be read.
+		{"low", "", true},
+		{"low", "unknown", true},
+		{"high", "boh", true},
+		{"critical", "info", false},
+		{"low", "info", false},
+		{"", "info", true},
 		{"", "", true},
 	}
 	for _, tc := range cases {

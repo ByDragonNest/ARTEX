@@ -5,6 +5,8 @@
 *.db-shm
 config.json
 scheduler_state.json
+# staging area of skill writes (server/skill_store.go)
+skills/.work/
 __pycache__/
 *.pyc
 *.pyo

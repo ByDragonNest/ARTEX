@@ -227,6 +227,12 @@ func run() int {
 		trustedAddrs = append(trustedAddrs, p.String())
 	}
 
+	// A budget written wrong would read as "no limit": refuse to start.
+	if err := agent.CheckBudgetEnv(); err != nil {
+		slog.Error("[config] invalid run budget", "err", err)
+		return 1
+	}
+
 	// NewManager resolves the DSN too, but does so internally. Calling
 	// PostgresDSN here is idempotent (no connection, no side effects) and lets
 	// the snapshot show the source and a redacted view even on a failed start.

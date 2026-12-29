@@ -47,7 +47,7 @@ func readDeleteJournal(stage *os.Root) (hostDeleteStageJournal, error) {
 // recoverable. A missing staged tree is normal if the process exited between
 // writing the journal and performing its renames, or during rollback.
 func (t *Traffic) recoverableMoves(stage *os.Root, stageDir string, journal hostDeleteStageJournal) ([]stagedTrafficPath, error) {
-	if journal.Version != 1 {
+	if journal.Version != 1 && journal.Version != hostDeleteJournalVersion {
 		return nil, fmt.Errorf("unsupported version %d", journal.Version)
 	}
 	if journal.ArchiveID < 0 || journal.TaskID < 0 || (journal.ArchiveID == 0) != (journal.TaskID == 0) {

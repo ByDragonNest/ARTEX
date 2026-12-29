@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,27 +110,16 @@ INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, re
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
 ON CONFLICT DO NOTHING`
 	if ts.ApprovedByOperator {
-		// Operator or Turbo path may promote an existing unapproved coverage row to
-		// approved_by_operator=true (and clear expanded). Non-Turbo agent/auto paths
-		// never enter this branch and always use ON CONFLICT DO NOTHING with false.
-		if src == "manual" {
-			query = `
+		// Only the operator path approves: it may promote an existing unapproved
+		// coverage row (and clear expanded). Agent/auto paths, Turbo or not,
+		// always use ON CONFLICT DO NOTHING with false.
+		src = "manual"
+		query = `
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
 DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE
 WHERE NOT task_scope.approved_by_operator OR task_scope.source <> 'manual' OR task_scope.expanded`
-		} else {
-			query = `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
-ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
-DO UPDATE SET
-	approved_by_operator = TRUE,
-	source = CASE WHEN task_scope.source IN ('manual', 'auto') THEN task_scope.source ELSE 'turbo' END,
-	expanded = FALSE
-WHERE NOT task_scope.approved_by_operator OR task_scope.expanded`
-		}
 	}
 	var (
 		result sql.Result
@@ -198,18 +188,19 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	if ts.Kind == "" {
 		return nil
 	}
-	ts.Source = "auto"
-	if s.shouldTurboPromote(taskID, ts) {
-		ts.ApprovedByOperator = true
-		ts.Expanded = false
-		if ts.Kind == "ip" {
-			if promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, DecidedByTurbo); err != nil {
-				return err
-			} else if promoted {
-				return nil
-			}
+	if ts.Domain != "" {
+		// The name comes from target-derived content: it passes the same check
+		// an agent's row does, and a broad one is not recorded at all.
+		d, broad, err := ValidScopeDomain(ts.Domain)
+		if err != nil {
+			return err
 		}
+		if err := confirmBroadScope(d, broad, "", false); err != nil {
+			return err
+		}
+		ts.Domain = d
 	}
+	ts.Source = "auto"
 	return s.upsertTaskScope(ts)
 }
 
@@ -219,46 +210,47 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 // at task creation). AddAgentScope and AddAutoScope always leave it false.
 // The task_scope row and a company grant's egress snapshot commit together.
 func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) (TaskScope, error) {
+	return s.AddConfirmedOperatorScope(taskID, kind, value, reason, "")
+}
+
+// AddConfirmedOperatorScope is AddOperatorScope for a request that carries the
+// operator's explicit confirmation of a broad value: confirm must equal the
+// normalized value the *ScopeConfirmError named.
+func (s *AssetStore) AddConfirmedOperatorScope(taskID int64, kind, value, reason, confirm string) (TaskScope, error) {
+	return s.AddReviewedOperatorScope(taskID, kind, value, reason, confirm, "")
+}
+
+// AddReviewedOperatorScope is AddConfirmedOperatorScope for an operator who was
+// shown what a company row would freeze: with version set, the approval is
+// refused when the entries are no longer those (ErrCompanyPreviewChanged).
+func (s *AssetStore) AddReviewedOperatorScope(taskID int64, kind, value, reason, confirm, version string) (TaskScope, error) {
 	if s.tx != nil {
-		return s.addScopeInternal(taskID, kind, value, reason, "manual", true, false)
+		return s.addScopeInternal(taskID, kind, value, reason, "manual", true, confirm)
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return TaskScope{TaskID: taskID, Kind: kind, Source: "manual", Reason: reason, ApprovedByOperator: true}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
-	ts, err := scoped.addScopeInternal(taskID, kind, value, reason, "manual", true, false)
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx, reviewed: version}
+	ts, err := scoped.addScopeInternal(taskID, kind, value, reason, "manual", true, confirm)
 	if err != nil {
 		return ts, err
 	}
 	return ts, tx.Commit()
 }
 
-// AddAgentScope parses a (kind,value) pair and records it as task scope. On
-// non-Turbo tasks approved_by_operator is ALWAYS false (coverage-only); on a
-// Turbo task rows that pass hard-deny and asset block checks are promoted to
-// approved_by_operator=true with source='turbo' so workers are not blocked by
-// egress 403s. Call AddOperatorScope from operator API/UI handlers when
-// granting operator-approved scope.
+// AddAgentScope parses a (kind,value) pair and records it as task scope.
+// approved_by_operator is ALWAYS false for what it writes (coverage-only), in
+// Turbo mode too: only an operator opens the network. The returned row shows
+// what is stored, so a repeat of an approved row reports it approved. Call
+// AddOperatorScope from operator API/UI handlers when granting operator-approved
+// scope.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
-	if taskID > 0 && s.tx == nil && kind == "company" {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason}, err
-		}
-		defer tx.Rollback() //nolint:errcheck
-		scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
-		ts, err := scoped.addScopeInternal(taskID, kind, value, reason, source, false, true)
-		if err != nil {
-			return ts, err
-		}
-		return ts, tx.Commit()
-	}
-	return s.addScopeInternal(taskID, kind, value, reason, source, false, true)
+	return s.addScopeInternal(taskID, kind, value, reason, source, false, "")
 }
 
-func (s *AssetStore) lookupTaskScope(ts TaskScope, forUpdate bool) (found bool, source string, approved, expanded bool, err error) {
+func (s *AssetStore) lookupTaskScope(ts TaskScope) (found bool, source string, approved, expanded bool, err error) {
 	var companyID int64
 	if ts.CompanyID != nil {
 		companyID = *ts.CompanyID
@@ -271,10 +263,13 @@ WHERE task_id=$1
   AND COALESCE(net::text,'')=COALESCE(NULLIF($4,'')::cidr::text,'')
   AND COALESCE(company_id,0)=$5
   AND COALESCE(value,'')=$6`
-	if forUpdate && s.tx != nil {
-		q += ` FOR UPDATE`
+	var row *sql.Row
+	if s.tx != nil {
+		row = s.tx.QueryRow(q, ts.TaskID, ts.Kind, ts.Domain, ts.Net, companyID, ts.Value)
+	} else {
+		row = s.db.QueryRow(q, ts.TaskID, ts.Kind, ts.Domain, ts.Net, companyID, ts.Value)
 	}
-	err = s.scopeQuerier().QueryRow(q, ts.TaskID, ts.Kind, ts.Domain, ts.Net, companyID, ts.Value).Scan(&source, &approved, &expanded)
+	err = row.Scan(&source, &approved, &expanded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", false, false, nil
 	}
@@ -284,7 +279,7 @@ WHERE task_id=$1
 	return true, source, approved, expanded, nil
 }
 
-func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator, allowTurbo bool) (TaskScope, error) {
+func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool, confirm string) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
 	}
@@ -315,20 +310,24 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 			return ts, fmt.Errorf("company does not exist: %s (confirm with list_companies first, or create the company)", value)
 		}
 		ts.CompanyID = &comp.ID
-	case "root_domain":
-		d := DomainKey(stripHostPort(value))
-		root, _ := RootDomain(d)
-		if root == "" {
-			root = d
+	case "root_domain", "subdomain":
+		d, broad, err := ValidScopeDomain(value)
+		if err != nil {
+			return ts, fmt.Errorf("invalid %s: %w", strings.ReplaceAll(kind, "_", " "), err)
 		}
-		if root == "" {
-			return ts, fmt.Errorf("invalid root domain: %s", value)
+		if kind == "root_domain" {
+			if root, _ := RootDomain(d); root != "" && root != d {
+				// An operator approves what is stored, not what was typed. An
+				// agent row stays pending and shows the stored value.
+				if approvedByOperator && !slices.Contains(strings.Fields(confirm), root) {
+					return ts, &ScopeConfirmError{Value: root, Narrower: d,
+						Reason: "is wider than " + d + ": it opens the whole registrable domain"}
+				}
+				d = root
+			}
 		}
-		ts.Domain = root
-	case "subdomain":
-		d := DomainKey(stripHostPort(value))
-		if d == "" {
-			return ts, fmt.Errorf("invalid subdomain: %s", value)
+		if err := confirmBroadScope(d, broad, confirm, approvedByOperator); err != nil {
+			return ts, err
 		}
 		ts.Domain = d
 	case "ip", "cidr":
@@ -356,6 +355,11 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		// inserts a duplicate instead of promoting the pending row, and the
 		// scope-approval banner never clears.
 		ts.Kind = hostPrefixKind(ts.Kind, ts.Net)
+		if pfx, err := netip.ParsePrefix(ts.Net); err == nil {
+			if err := confirmBroadScope(ts.Net, BroadScopeNetwork(pfx), confirm, approvedByOperator); err != nil {
+				return ts, err
+			}
+		}
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {
@@ -371,16 +375,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 	default:
 		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword/app)", kind)
 	}
-	operatorApproved := approvedByOperator
-	turboPromoted := false
-	if !approvedByOperator && allowTurbo && s.shouldTurboPromote(taskID, ts) {
-		approvedByOperator = true
-		turboPromoted = true
-		ts.ApprovedByOperator = true
-		ts.Source = DecidedByTurbo
-		ts.Expanded = false
-	}
-	if source == "agent" && !ts.ApprovedByOperator {
+	if source == "agent" && !approvedByOperator {
 		expanded, err := s.isScopeExpansion(taskID, ts)
 		if err != nil {
 			// The declared scope could not be read, so coverage is unknown:
@@ -389,7 +384,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		}
 		ts.Expanded = expanded
 	}
-	if approvedByOperator && ts.Kind == "ip" {
+	if ts.Kind == "ip" {
 		// A host row written before single-host prefixes were normalized is
 		// stored as kind "cidr" with a /32 or /128 mask. The upsert conflict
 		// key includes kind, so approving the bare host as "ip" would insert a
@@ -397,53 +392,57 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		// asking for the same host after every refresh (#1268). Drop a legacy
 		// cidr twin when an ip row already exists, and normalize the row that
 		// remains so later lookups see one approved single-host grant.
-		promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, ts.Source)
-		if err != nil {
-			return ts, err
-		}
-		if promoted {
-			ts.Kind = "ip"
-			if turboPromoted {
-				if found, persistedSrc, persistedApproved, persistedExpanded, err := s.lookupTaskScope(ts, false); err != nil {
-					return ts, err
-				} else if found {
-					ts.Source = persistedSrc
-					ts.ApprovedByOperator = persistedApproved
-					ts.Expanded = persistedExpanded
-				}
+		if approvedByOperator {
+			promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net)
+			if err != nil || promoted {
+				return ts, err
 			}
-			return ts, nil
+		} else if err := mergeManualHostTwin(s.execer(), taskID, ts.Net); err != nil {
+			return ts, err
 		}
 	}
-	shouldSnapshotCompany := operatorApproved && ts.Kind == "company" && ts.CompanyID != nil
-	if turboPromoted && ts.Kind == "company" && ts.CompanyID != nil {
-		found, _, existingApproved, _, err := s.lookupTaskScope(ts, true)
-		if err != nil {
+	grantsCompany := approvedByOperator && ts.Kind == "company" && ts.CompanyID != nil
+	if grantsCompany && s.tx != nil {
+		// Serialized with company scope edits, so a rule being removed is never
+		// frozen into this task.
+		if err := lockCompanyScopeMutation(s.tx); err != nil {
 			return ts, err
 		}
-		// Only snapshot when creating or newly promoting an eligible company link;
-		// do not refresh/expand an already-approved grant when the agent repeats it.
-		shouldSnapshotCompany = !found || !existingApproved
+		if s.reviewed != "" {
+			// Read under the lock, on the same connection: what is compared is
+			// what gets frozen, and no second connection is awaited.
+			current, err := companyEgressPreview(s.tx, *ts.CompanyID)
+			if err != nil {
+				return ts, err
+			}
+			if CompanyEgressVersion(current) != s.reviewed {
+				return ts, ErrCompanyPreviewChanged
+			}
+		}
 	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
 	}
-	if turboPromoted {
-		if found, persistedSrc, persistedApproved, persistedExpanded, err := s.lookupTaskScope(ts, false); err != nil {
+	if !approvedByOperator {
+		found, src, approved, expanded, err := s.lookupTaskScope(ts)
+		if err != nil {
 			return ts, err
-		} else if found {
-			ts.Source = persistedSrc
-			ts.ApprovedByOperator = persistedApproved
-			ts.Expanded = persistedExpanded
+		}
+		if found {
+			ts.Source, ts.ApprovedByOperator, ts.Expanded = src, approved, expanded
 		}
 	}
-	if shouldSnapshotCompany {
+	if grantsCompany {
 		// Freeze the inventory this approval covers. The sandbox proxy reads the
 		// snapshot, so a later agent write to company_scope cannot widen it.
-		// Re-approving the same company via operator action refreshes the snapshot.
+		// Re-approving replaces the frozen entries: a rule removed from the
+		// company since the last approval does not survive it.
 		var ex egressExecer = s.db
 		if s.tx != nil {
 			ex = s.tx
+		}
+		if _, err := ex.Exec(`DELETE FROM task_scope_egress WHERE task_id=$1 AND company_id=$2`, taskID, *ts.CompanyID); err != nil {
+			return ts, fmt.Errorf("replace company egress snapshot: %w", err)
 		}
 		if err := snapshotCompanyEgress(ex, taskID, []int64{*ts.CompanyID}); err != nil {
 			return ts, fmt.Errorf("record company egress snapshot: %w", err)
@@ -478,10 +477,11 @@ func (s *AssetStore) isScopeExpansion(taskID int64, candidate TaskScope) (bool, 
 	// Also check if candidate's domain is owned by an already-declared company scope.
 	if candidate.Domain != "" && s.company != nil {
 		for _, r := range declared {
-			if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 {
+			if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 &&
+				r.ApprovedByOperator && r.Source != DecidedByTurbo {
 				var matched int
 				err := s.db.QueryRow(
-					`SELECT 1 FROM company_scope WHERE company_id=$1 AND kind='domain' AND ($2 = domain OR right($2, length(domain)+1) = '.' || domain) LIMIT 1`,
+					`SELECT 1 FROM company_scope WHERE company_id=$1 AND approved_by_operator AND kind='domain' AND ($2 = domain OR right($2, length(domain)+1) = '.' || domain) LIMIT 1`,
 					*r.CompanyID, candidate.Domain,
 				).Scan(&matched)
 				if err == nil && matched == 1 {
@@ -651,8 +651,68 @@ const declaredScopeFilter = `(ts.source <> 'auto' OR EXISTS (
     )
   ))`
 
+// scopeMatchSQL says that asset a belongs to the scope row with alias row.
+func scopeMatchSQL(row string) string {
+	return strings.ReplaceAll(`(
+       (ts.kind='company'     AND a.company_id = ts.company_id)
+    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
+    OR (ts.kind='icp' AND (
+         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
+       ))
+  )`, "ts.", row+".")
+}
+
+// assetVisibleSQL is the one rule that keeps a client's assets out of another
+// client's task: task may read asset a when a has no company, when a row the
+// operator approved for the task covers it (its company included), or when the
+// operator attached it to the task by hand. task is a column or a parameter.
+func assetVisibleSQL(task string) string {
+	return `(a.company_id IS NULL
+    OR EXISTS (SELECT 1 FROM task_scope own
+      WHERE own.task_id = ` + task + ` AND own.approved_by_operator AND ` + scopeMatchSQL("own") + `)
+    OR EXISTS (SELECT 1 FROM task_asset_links hand
+      WHERE hand.task_id = ` + task + ` AND hand.asset_id = a.id AND hand.source = 'manual'))`
+}
+
+// assetFoundSQL is the second, narrower level: the task recorded the asset
+// itself, but the company it belongs to is not linked to it. That opens its id,
+// type and label (coverage, the untested list, the host count, the worker's
+// target) and never the record, so it is not part of assetVisibleSQL. The
+// sources 'system', 'company', 'legacy' and 'api' do not count.
+func assetFoundSQL(task string) string {
+	return `EXISTS (SELECT 1 FROM task_asset_links found
+      WHERE found.task_id = ` + task + ` AND found.asset_id = a.id AND found.source IN ('agent','task'))`
+}
+
+// foundInContextSQL is assetFoundSQL for the task or any of its direct sources.
+var foundInContextSQL = `EXISTS (SELECT 1 FROM context_tasks own WHERE ` + assetFoundSQL("own.task_id") + `)`
+
+// CompanyApprovedForTask reports whether the operator approved the company for
+// the task or one of its direct sources.
+func (s *AssetStore) CompanyApprovedForTask(taskID, companyID int64) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`WITH `+directTaskContextCTE+`
+SELECT EXISTS (SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ts.kind='company' AND ts.approved_by_operator AND ts.company_id=$2)`, taskID, companyID).Scan(&ok)
+	return ok, err
+}
+
+// visibleInContextSQL is assetVisibleSQL for the task or any of its direct
+// sources. It needs the context_tasks CTE.
+var visibleInContextSQL = `EXISTS (SELECT 1 FROM context_tasks seen WHERE ` + assetVisibleSQL("seen.task_id") + `)`
+
+// rowAssetFilter says which assets a scope row counts, at either level: only
+// coverage, the untested list and the host count may use it. A row the operator
+// did not approve never counts when it names a company. Only the operator writes
+// 'manual'. It takes the aliases ts (the row) and a (the asset).
+var rowAssetFilter = `(ts.approved_by_operator OR (ts.kind <> 'company' AND (ts.source = 'manual' OR ` +
+	assetVisibleSQL("ts.task_id") + ` OR ` + assetFoundSQL("ts.task_id") + `)))`
+
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
-const covTargetCTE = `
+var covTargetCTE = `
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -666,7 +726,7 @@ target AS (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ))
-  ) AND ` + declaredScopeFilter + `
+  ) AND ` + declaredScopeFilter + ` AND ` + rowAssetFilter + `
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id

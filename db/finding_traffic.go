@@ -102,6 +102,25 @@ type FindingTrafficBinding struct {
 	Position   int                     `json:"position"`
 	CreatedAt  time.Time               `json:"created_at"`
 	Snapshot   TrafficEvidenceSnapshot `json:"snapshot"`
+	// Invalid says why this binding does not count as proof of its finding.
+	Invalid string `json:"invalid,omitempty"`
+	// Unchecked says that where the exchange came from can no longer be told:
+	// the binding proves nothing new, and takes nothing from a verified finding.
+	Unchecked string `json:"unchecked,omitempty"`
+	// Foreign says that the exchange behind an Invalid binding is someone else's.
+	Foreign bool `json:"-"`
+	// ProofOwner is the stored column proof_owner (see schema_fork.sql).
+	ProofOwner *string `json:"-"`
+}
+
+// Hidden says that agents get none of the binding's content.
+func (b *FindingTrafficBinding) Hidden() bool { return b.Foreign || b.Unchecked != "" }
+
+// Withhold drops the content of a binding, leaving only that it exists and why
+// it does not count.
+func (b *FindingTrafficBinding) Withhold() {
+	b.Note = ""
+	b.Snapshot = TrafficEvidenceSnapshot{ID: b.SnapshotID}
 }
 
 type FindingTraffic struct {
@@ -114,6 +133,8 @@ type FindingTraffic struct {
 type PreparedTrafficEvidence struct {
 	Ref      TrafficRef
 	Snapshot TrafficEvidenceSnapshot
+	// Owner is the capture owner the exchange was verified against.
+	Owner string
 }
 
 // Normalize makes the snapshot's text columns safe for PostgreSQL. URL and the
@@ -262,8 +283,8 @@ func AddFindingTrafficTx(tx *sql.Tx, findingID int64, prepared []PreparedTraffic
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1`, item.Snapshot.ID); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position)
-VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, item.Ref.Note, position)
+		res, err := tx.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,note,position,proof_owner)
+VALUES($1,$2,$3,$4,$5,NULLIF($6,'')) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingID, item.Snapshot.ID, item.Ref.Role, utf8Clean(item.Ref.Note), position, item.Owner)
 		if err != nil {
 			return err
 		}
@@ -274,6 +295,11 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingI
 		if n > 0 {
 			changed = true
 			position++
+		} else if item.Owner != "" {
+			// Binding it again verified its origin now; nothing else changes.
+			if _, err := tx.Exec(`UPDATE finding_traffic_bindings SET proof_owner=$3 WHERE finding_id=$1 AND snapshot_id=$2`, findingID, item.Snapshot.ID, item.Owner); err != nil {
+				return err
+			}
 		}
 	}
 	if changed {
@@ -295,7 +321,7 @@ func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
 		}
 		return nil, err
 	}
-	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
+	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,b.proof_owner,to_jsonb(s)
 FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
 	if err != nil {
 		return nil, err
@@ -304,7 +330,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	for rows.Next() {
 		var b FindingTrafficBinding
 		var raw []byte
-		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &b.ProofOwner, &raw); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
@@ -355,6 +381,10 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 		} else {
 			var res sql.Result
 			var err error
+			if note != nil {
+				cleaned := utf8Clean(*note)
+				note = &cleaned
+			}
 			if remove {
 				res, err = tx.Exec(`DELETE FROM finding_traffic_bindings WHERE finding_id=$1 AND id=$2`, findingID, bindingID)
 			} else {
@@ -388,6 +418,15 @@ type RecordedFinding struct {
 	Traffic   *FindingTraffic `json:"traffic"`
 }
 
+// Clean makes the text of a finding storable. It runs once, before anything is
+// derived from it, so the node, the row, the fingerprint and the notification
+// carry the same text.
+func (in *RecordFindingInput) Clean() {
+	for _, p := range []*string{&in.VulnClass, &in.Name, &in.Severity, &in.Summary, &in.Evidence, &in.Worker, &in.Counterevidence, &in.ConfidenceRationale} {
+		*p = utf8Clean(*p)
+	}
+}
+
 // ctx is passed in by the caller for this transaction (rather than taking
 // context.Background internally): the push-event writes added inside the
 // transaction should likewise be subject to the caller's cancellation and
@@ -419,10 +458,11 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, err
 		}
 	}
+	in.Clean()
 	// The severity comes from the model as free text. Store the canonical level
-	// ("High" -> "high"): the severity counters and the min_severity filter of
-	// the notification channels compare it exactly.
-	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
+	// ("High (8.1)" -> "high"): the severity counters and the min_severity filter
+	// of the notification channels compare it exactly.
+	in.Severity = NormalizeSeverity(in.Severity)
 	in.Name = ResolveFindingName(in.Name, in.Summary, in.VulnClass)
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
@@ -528,26 +568,58 @@ type FindingProofCheck struct {
 	Reason            string
 }
 
+// ProofChecker reports whether trafficID is a complete exchange of the live
+// capture recorded for one of owners (the values of exchanges.task_id).
+type ProofChecker func(ctx context.Context, trafficID string, owners []string) (bool, error)
+
+// FindingProofOwners lists the capture owners whose traffic can prove a finding:
+// its task, and the retests of that finding. Both are read from the server's own
+// records, never from a model's arguments. findingID is 0 for a finding that is
+// being registered.
+func FindingProofOwners(ctx context.Context, q sqlExecQuerier, taskID, findingID int64) ([]string, error) {
+	var owners []string
+	if taskID > 0 {
+		owners = append(owners, strconv.FormatInt(taskID, 10))
+	}
+	if findingID <= 0 {
+		return owners, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT conversation_id FROM finding_retests WHERE finding_id=$1 AND conversation_id IS NOT NULL`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		owners = append(owners, "retest-"+strconv.FormatInt(id, 10))
+	}
+	return owners, rows.Err()
+}
+
 // VerifyFindingProofForNode recomputes from current finding_traffic_bindings
 // whether the finding for nodeID has at least one real bound traffic_ref whose
 // host matches the finding's linked assets. A finding without linked assets (or
 // whose assets carry no host) is never proven.
-// Each bound traffic_ref's source_traffic_id must also exist in the live
-// capture store according to exchangeExists. A nil exchangeExists or any
-// lookup error fails closed by returning an error.
+// A baseline binding never proves. Each other bound traffic_ref must also be,
+// according to check, a complete exchange of the finding's task or of a retest
+// of this finding. A nil check or any lookup error fails closed by returning an
+// error.
 func (s *ExplorationStore) VerifyFindingProofForNode(
 	ctx context.Context,
 	nodeID int64,
-	exchangeExists func(ctx context.Context, trafficID string) (bool, error),
+	check ProofChecker,
 ) (*FindingProofCheck, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("exploration store is unavailable")
 	}
 	var (
-		findingID int64
-		assetRaw  []byte
+		findingID, taskID int64
+		assetRaw          []byte
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(asset_ids,'[]'::jsonb) FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID, &assetRaw)
+	err := s.db.QueryRowContext(ctx, `SELECT id, COALESCE(task_id,0), COALESCE(asset_ids,'[]'::jsonb) FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID, &taskID, &assetRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &FindingProofCheck{
 			Proven: false,
@@ -561,7 +633,7 @@ func (s *ExplorationStore) VerifyFindingProofForNode(
 	_ = json.Unmarshal(assetRaw, &assetIDs)
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT COALESCE(s.source_traffic_id,''), COALESCE(s.url,'')
+SELECT COALESCE(s.source_traffic_id,''), COALESCE(s.url,''), b.role, b.proof_owner
 FROM finding_traffic_bindings b
 JOIN traffic_evidence_snapshots s ON s.id = b.snapshot_id
 WHERE b.finding_id = $1
@@ -573,11 +645,13 @@ ORDER BY b.position, b.id`, findingID)
 	type boundSnap struct {
 		trafficID string
 		rawURL    string
+		role      string
+		owner     sql.NullString // saved when the binding was verified
 	}
 	var snaps []boundSnap
 	for rows.Next() {
 		var bs boundSnap
-		if err := rows.Scan(&bs.trafficID, &bs.rawURL); err != nil {
+		if err := rows.Scan(&bs.trafficID, &bs.rawURL, &bs.role, &bs.owner); err != nil {
 			return nil, err
 		}
 		snaps = append(snaps, bs)
@@ -652,22 +726,32 @@ ORDER BY b.position, b.id`, findingID)
 		return false
 	}
 
+	owners, err := FindingProofOwners(ctx, s.db, taskID, findingID)
+	if err != nil {
+		return nil, err
+	}
+
 	var matched []string
 	missingInCapture := false
 	hostMismatch := false
 	for _, sn := range snaps {
+		if sn.role == "baseline" {
+			continue // the normal control shows no defect
+		}
 		tid := strings.TrimSpace(sn.trafficID)
 		if tid == "" {
 			missingInCapture = true
 			continue
 		}
-		// Without a capture checker the ref cannot be verified: fail closed.
-		if exchangeExists == nil {
-			return nil, errors.New("traffic capture verification is unavailable")
-		}
-		ok, err := exchangeExists(ctx, tid)
-		if err != nil {
-			return nil, fmt.Errorf("traffic capture lookup failed for %q: %w", tid, err)
+		ok := sn.owner.String != ""
+		if !sn.owner.Valid {
+			// Without a capture checker the ref cannot be verified: fail closed.
+			if check == nil {
+				return nil, errors.New("traffic capture verification is unavailable")
+			}
+			if ok, err = check(ctx, tid, owners); err != nil {
+				return nil, fmt.Errorf("traffic capture lookup failed for %q: %w", tid, err)
+			}
 		}
 		if !ok {
 			missingInCapture = true
@@ -692,11 +776,11 @@ ORDER BY b.position, b.id`, findingID)
 			MatchedTrafficIDs: matched,
 		}, nil
 	}
-	reason := "finding has no verified bound traffic_ref"
+	reason := "finding has no verified bound traffic_ref with role proof, verification or supporting"
 	if hostMismatch && !missingInCapture {
 		reason = "bound traffic host does not match any asset of the finding"
 	} else if missingInCapture {
-		reason = "bound traffic_ref does not exist in this task's capture"
+		reason = "bound traffic_ref does not exist in this task's capture: only a complete exchange of the finding's task, or of a retest of this finding, is proof"
 	}
 	return &FindingProofCheck{
 		Proven:    false,
@@ -717,7 +801,7 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
+		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, utf8Clean(report), version)
 		if err != nil {
 			return err
 		}

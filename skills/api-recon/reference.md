@@ -159,7 +159,9 @@ Field notes:
 - `captureResponses` / `recordWs` only take effect in depth mode
 - `waitUntil`: use `domcontentloaded` for large SPAs to avoid hanging on `networkidle2`
 - `routeTimeout`: per-route `page.goto` timeout (milliseconds)
-- `proxy`: Puppeteer `--proxy-server`; you can also set `HTTP_PROXY` / `HTTPS_PROXY`
+- `proxy`: Puppeteer `--proxy-server` and the forwarded requests; you can also set `HTTP_PROXY` / `HTTPS_PROXY`. Only an `http://` proxy (credentials allowed, any other scheme is an error); no address bypasses it, and if it cannot be used the script fails instead of connecting directly
+- `apiHosts`: extra API origins of the target that get the cookies, as complete origins (`"https://api.target.example"`, `"https://target.example:8443"`), no path or wildcard. Only origins the operator's scope covers; it opens no network access
+- `forward`: a redirect to an origin that is neither `baseUrl` nor in `apiHosts` is not followed; calls to other origins are listed in `third_party` and left to the browser without secret headers
 
 ### B1. Dual stub template (role_permissions + permissions/all)
 
@@ -273,7 +275,9 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 | Every API redirects to login | Interceptor gate → confirm `neutralize`; nested fields need extended walk logic |
 | Zero WS frames | Subscribes only after user interaction; lengthen `perRouteMs` |
 | Empty response bodies | Real responses exist only with `forward: true` |
-| Chromium missing | Install chromium or set `config.chromium` / `CHROMIUM` |
+| Chromium missing | Set `config.chromium` / `CHROMIUM` to an installed browser; install one only with the operator's approval, and without it use the static method |
+| An API on another host or port is missing | Look in `third_party` / `blocked`; add the origin to `apiHosts` only if the operator's scope covers it |
+| `forward_error` on every call | Check `proxy` / `HTTP_PROXY` and that the target answers; the script never bypasses the proxy |
 | Many mocks but still bounces to login | Hooks too late or missing the `location.href` setter → document-start + preload |
 | Lists all empty | L3 empty arrays are normal; keep clicking tabs/settings/details |
 | Mistaking Redux actions for routes | Filter internal paths containing get/set/change/clear/toggle/upload |
@@ -290,7 +294,7 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 When the server validates sessions step by step (signed cookies that cannot be forged, server-rendered menus that cannot be stubbed), runtime gets stuck at the shell. Expected behavior:
 
 - **Static is enough for endpoint enumeration** — module paths are in the code
-- If authorization allows, run the same harness with a **real session**: `forward: true`, no neutralize needed, capturing real methods/params/responses
+- Only if the operator provided a session for this task, run the same harness with it, toward the target only: `forward: true`, no neutralize needed, capturing real methods/params/responses (see "Real sessions" in SKILL.md). Never use a session found on the target
 
 ---
 
@@ -301,7 +305,7 @@ When the server validates sessions step by step (signed cookies that cannot be f
 3. **Phase 1b**: path anchor window expansion + binding layer → `param_candidates.json` (section J)
 4. Reverse-engineer A1/A2/A3 → write a site-specific `config.json`
 5. **Read and adjust** `runtime_harvest.js` / `preload.js` before executing
-6. `runtimeMode=depth`: `npm ci --ignore-scripts` (installs the versions in `package-lock.json`) → run the adjusted harvest script
+6. `runtimeMode=depth`: `npm ci --ignore-scripts` (installs the versions in `package-lock.json`; asks for approval; without Node, as on the base worker, stay static) → run the adjusted harvest script
 7. `runtimeMode=coverage/both`: inject the adjusted preload at document-start → browser MCP dynamic enumeration + **parameter trigger matrix**
 8. Modules do not render → **section I permission-tree restoration** → patch stubs → rerun
 9. Multi-sample parameter diff + error-driven inference → `params_merged.json`
@@ -379,7 +383,7 @@ node recon/runtime_harvest.js recon/config.json
 ### I6. If it still fails
 
 - **coverage mode**: click the sidebar + tabs; permission gating may only be requested after interaction
-- **stub fields**: compare the real API (curl + real session) with the stub's nesting
+- **stub fields**: compare the real API with the stub's nesting (a real response needs a session as in "Real sessions" of SKILL.md)
 - **extra guards**: grep button-level checks such as `hasPermission|checkRole|func.` and extend `role_permissions.permissions`
 - **static fallback**: module API paths are still in `api_static.txt`, runtime only adds METHOD/body; parameters stay in `param_candidates.json` + recorded samples
 

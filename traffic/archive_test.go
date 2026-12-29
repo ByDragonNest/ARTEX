@@ -676,7 +676,7 @@ func TestRecoverArchiveHostDeleteStageRollsBackBeforePostgresCommit(t *testing.T
 	}
 	defer tr.Close()
 	const host = "rollback-archive.example"
-	insertArchiveRecoveryExchange(t, tr, "rollback-exchange", host)
+	insertArchiveRecoveryExchange(t, tr, "rollback-exchange", host, "42")
 	legacyDir := filepath.Join(trafficDir, sanitize(host))
 	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -684,7 +684,7 @@ func TestRecoverArchiveHostDeleteStageRollsBackBeforePostgresCommit(t *testing.T
 	if err := os.WriteFile(filepath.Join(legacyDir, "request.http"), []byte("request"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 17, 42)
+	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, []string{"42"}, 17, 42, inventoryOf(t, tr, []string{"42"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,12 +714,12 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	}
 	defer tr.Close()
 	const host = "committed-archive.example"
-	insertArchiveRecoveryExchange(t, tr, "committed-exchange", host)
+	insertArchiveRecoveryExchange(t, tr, "committed-exchange", host, "43")
 	legacyDir := filepath.Join(trafficDir, sanitize(host))
 	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 18, 43)
+	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, []string{"43"}, 18, 43, inventoryOf(t, tr, []string{"43"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,10 +736,10 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	}
 }
 
-func insertArchiveRecoveryExchange(t *testing.T, tr *Traffic, id, host string) {
+func insertArchiveRecoveryExchange(t *testing.T, tr *Traffic, id, host, owner string) {
 	t.Helper()
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "https://"+host+"/", 200, "text/plain", 0, 0, ""); err != nil {
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "https://"+host+"/", 200, "text/plain", 0, 0, "", owner); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -755,6 +755,13 @@ func simulateTrafficStageProcessExit(t *testing.T, stage *HostDeleteStage) {
 
 func callTrafficGetTool(t *testing.T, tr *Traffic, id string) string {
 	t.Helper()
+	asTask1(t, tr)
+	// Back to unowned: the callers export the same rows again.
+	defer func() {
+		if _, err := tr.db.Exec(`UPDATE exchanges SET task_id=''`); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	for _, tool := range tr.Tools() {
 		if tool.Name() != "traffic_get" {
 			continue
@@ -850,8 +857,8 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 	if err := json.Unmarshal(raw1, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Version != 2 {
-		t.Fatalf("archive version = %d, want 2", snap.Version)
+	if snap.Version != 4 {
+		t.Fatalf("archive version = %d, want 4", snap.Version)
 	}
 	if len(snap.Exchanges) != 4 {
 		t.Fatalf("archive exchanges = %d, want 4", len(snap.Exchanges))
@@ -893,18 +900,18 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 		}
 	}
 
-	// Reconstructed rows must not fabricate a rule_snapshot.
+	// Version 4 brings the trace back as it was recorded.
 	var snapCount int
-	if err := dst.DB().QueryRow(`SELECT COUNT(*) FROM exchange_rewrites WHERE exchange_id='ex-rewritten' AND rule_snapshot IS NOT NULL`).Scan(&snapCount); err != nil || snapCount != 0 {
-		t.Fatalf("reconstructed rows should have NULL rule_snapshot, got count=%d err=%v", snapCount, err)
+	if err := dst.DB().QueryRow(`SELECT COUNT(*) FROM exchange_rewrites WHERE exchange_id='ex-rewritten' AND rule_snapshot IS NOT NULL`).Scan(&snapCount); err != nil || snapCount != 5 {
+		t.Fatalf("restored rows should keep their rule_snapshot, got count=%d err=%v", snapCount, err)
 	}
 	var phase, outcome string
 	var rid sql.NullInt64
 	if err := dst.DB().QueryRow(`SELECT phase, outcome, rule_id FROM exchange_rewrites WHERE exchange_id='ex-rewritten' AND seq=0`).Scan(&phase, &outcome, &rid); err != nil {
 		t.Fatal(err)
 	}
-	if phase != "archived" || outcome != "applied" || !rid.Valid || rid.Int64 != 2 {
-		t.Fatalf("reconstructed row 0 = (%q, %q, %+v), want ('archived', 'applied', 2)", phase, outcome, rid)
+	if phase != "request" || outcome != "applied" || !rid.Valid || rid.Int64 != 7 {
+		t.Fatalf("restored row 0 = (%q, %q, %+v), want ('request', 'applied', 7)", phase, outcome, rid)
 	}
 
 	// traffic_get shows === REWRITTEN === for rewritten exchange and not for plain/skipped-only.
@@ -1026,7 +1033,7 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 	}
 	defer tr.Close()
 
-	for _, ver := range []int{-1, 0, 3, 99} {
+	for _, ver := range []int{-1, 0, 5, 99} {
 		dir := filepath.Join(t.TempDir(), "traffic")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)

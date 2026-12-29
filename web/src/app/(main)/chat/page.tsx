@@ -23,11 +23,14 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { ChatTrafficWide } from "@/components/chat-traffic-wide";
+import { ChatTurboPins } from "@/components/chat-turbo-pins";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll-to-bottom-button";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
+import { TurboNetworkNote, warnTurboNetwork } from "@/components/turbo-network-note";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -64,6 +67,7 @@ import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, removeLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { updateQuery } from "@/lib/navigation";
 import { isBtwCommand } from "@/lib/side-questions";
+import { RETEST_AGENT_KEY } from "@/lib/traffic-access";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -370,7 +374,8 @@ function DraftChat({
     ...initialDraftChatState,
     form: { ...initialDraftChatState.form, agentKey: resolveDraftAgentKey("", agents, defaultAgentKey, true) },
   }));
-  const { agentKey, llmProfileId, input } = state.form;
+  const { agentKey, llmProfileId, input, turbo, targetGate } = state.form;
+  const modes = { turbo, target_gate: targetGate };
   const sending = state.requests.send.pending;
   const uploading = state.requests.upload.pending;
   const prevDefaultAgentKey = React.useRef<string | null>(defaultAgentKey);
@@ -390,7 +395,7 @@ function DraftChat({
     if (!msg || !agentKey || sending) return;
     dispatch({ type: "request/started", key: "send" });
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, modes);
       await api.sendConversationMessage(c.id, msg);
       onStarted(c);
     } catch (e) {
@@ -408,7 +413,7 @@ function DraftChat({
     if (files.length === 0 || !agentKey || uploading || sending) return;
     dispatch({ type: "request/started", key: "upload" });
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, modes);
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
@@ -471,6 +476,31 @@ function DraftChat({
         onChange={(id) => dispatch({ type: "llmProfileChanged", llmProfileId: id })}
         disabled={sending || uploading}
       />
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 pb-2 text-muted-foreground text-xs">
+        <label htmlFor="draft-turbo" className="flex cursor-pointer items-center gap-1.5">
+          <Switch
+            id="draft-turbo"
+            checked={turbo}
+            disabled={sending || uploading}
+            onCheckedChange={(checked) => dispatch({ type: "turboChanged", turbo: checked })}
+            className="scale-75"
+          />
+          <span className={turbo ? "text-amber-600 dark:text-amber-400" : undefined}>
+            {t("Turbo mode (accept approvals automatically)")}
+          </span>
+        </label>
+        <label htmlFor="draft-target-gate" className="flex cursor-pointer items-center gap-1.5">
+          <Switch
+            id="draft-target-gate"
+            checked={targetGate}
+            disabled={sending || uploading}
+            onCheckedChange={(checked) => dispatch({ type: "targetGateChanged", targetGate: checked })}
+            className="scale-75"
+          />
+          <span>{t("Target gate (approve outbound network targets)")}</span>
+        </label>
+        {turbo && <TurboNetworkNote gate={targetGate} />}
+      </div>
     </>
   );
 }
@@ -493,7 +523,7 @@ function ChatView({
   // created this conversation via the paperclip (consumed once, on mount).
   initial?: { input?: string; attachments?: ChatAttachment[] };
   onTitleMaybeChanged: () => void;
-  onConvUpdated: () => void;
+  onConvUpdated: () => Promise<void>;
 }) {
   const approvalFocus: ReturnType<typeof useApprovalFocus> = useApprovalFocus({ conversationId: conv.id });
   // Upload method 1: already-uploaded attachments (stored under sessions/conv-<id>/uploads/) are sent with the next message.
@@ -509,7 +539,7 @@ function ChatView({
   const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
-  const turboOn = conv.turbo ?? true;
+  const turboOn = conv.turbo ?? false;
   const [turboBusy, setTurboBusy] = React.useState(false);
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
 
@@ -518,7 +548,8 @@ function ChatView({
     setTurboBusy(true);
     try {
       await api.setConversationTurbo(conv.id, next);
-      onConvUpdated();
+      if (next) warnTurboNetwork(conv.target_gate === true);
+      void onConvUpdated();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -529,7 +560,7 @@ function ChatView({
   async function changeProfile(id: number | null) {
     try {
       await api.updateConversationProfile(conv.id, id);
-      onConvUpdated();
+      void onConvUpdated();
     } catch (e) {
       toast.error(t("Failed to switch LLM: {error}", { error: (e as Error).message }));
     }
@@ -805,6 +836,14 @@ function ChatView({
             className="scale-75"
           />
         </label>
+        {conv.agent_key !== RETEST_AGENT_KEY && (
+          <ChatTrafficWide
+            key={conv.id}
+            conversationId={conv.id}
+            enabled={conv.traffic_wide ?? false}
+            onChanged={onConvUpdated}
+          />
+        )}
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={t("Agent loop turns (model calls)")} className="tabular-nums">
@@ -824,6 +863,7 @@ function ChatView({
       </div>
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
+      <ChatTurboPins conversationId={String(conv.id)} />
 
       {/* messages */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1337,6 +1377,17 @@ export default function ChatPage() {
     }
   }
 
+  const turboConversations = convs.filter((conversation) => conversation.turbo);
+  const [turboOffOpen, setTurboOffOpen] = React.useState(false);
+  async function turnTurboOffEverywhere() {
+    const results = await Promise.allSettled(
+      turboConversations.map((conversation) => api.setConversationTurbo(conversation.id, false)),
+    );
+    const failed = results.filter((result) => result.status === "rejected").length;
+    if (failed > 0) toast.error(t("Turbo could not be turned off in {count} conversations", { count: failed }));
+    void reloadConvs();
+  }
+
   const togglePinned = React.useCallback(
     async (conversation: Conversation) => {
       const pinned = conversationIsPinned(conversation);
@@ -1449,6 +1500,17 @@ export default function ChatPage() {
                   </Button>
                 </div>
               ))}
+            {turboConversations.length > 0 && (
+              <div className="flex items-center gap-2 px-1 text-amber-600 text-xs dark:text-amber-400">
+                <ZapIcon className="size-3 shrink-0" />
+                <span className="min-w-0 flex-1">
+                  {t("Turbo is on in {count} conversations", { count: turboConversations.length })}
+                </span>
+                <Button size="sm" variant="ghost" onClick={() => setTurboOffOpen(true)}>
+                  {t("Turn off in all")}
+                </Button>
+              </div>
+            )}
           </div>
           <ScrollArea
             key={agentFilter === null ? "all" : `agent:${agentFilter}`}
@@ -1564,6 +1626,22 @@ export default function ChatPage() {
           )}
         </div>
       </div>
+      <AlertDialog open={turboOffOpen} onOpenChange={setTurboOffOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("Turn Turbo off in {count} conversations?", { count: turboConversations.length })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("Their next approval requests will wait for an operator. Decisions already recorded stay.")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void turnTurboOffEverywhere()}>{t("Turn off in all")}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <AlertDialog open={bulkDeleteOpen} onOpenChange={(open) => dispatch({ type: "bulkDeleteOpenChanged", open })}>
         <AlertDialogContent>
           <AlertDialogHeader>

@@ -435,6 +435,16 @@ export default function SkillsPage() {
     onSuccess: (r) => {
       if (!r) return;
       toast.success(t("Skill installed: {name} ({count} files)", { name: r.name, count: r.files }));
+      if (r.mcps_before && r.mcps_after) {
+        const list = (mcps: string[]) => (mcps.length > 0 ? mcps.join(", ") : "-");
+        toast.warning(
+          t("The MCP servers of this skill changed: before {before}, after {after}.", {
+            before: list(r.mcps_before),
+            after: list(r.mcps_after),
+          }),
+          { duration: 15000 },
+        );
+      }
       reload();
     },
     onError: (e) => toast.error(t("Upload failed: {error}", { error: e.message })),
@@ -518,7 +528,7 @@ export default function SkillsPage() {
         toast.success(t("Folder created: {path}", { path: fullPath }));
         dispatch({ type: "pathExpanded", skill: c.skill, dirPath: fullPath });
       } else {
-        await api.writeSkillFile(c.skill, fullPath, "");
+        await api.writeSkillFile(c.skill, fullPath, "", true);
         toast.success(t("File created: {path}", { path: fullPath }));
         dispatch({ type: "selected", selected: { skill: c.skill, path: fullPath } });
         dispatch({ type: "pathExpanded", skill: c.skill, dirPath: c.inDir });
@@ -924,7 +934,10 @@ export default function SkillsPage() {
                       ) : (
                         <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
                       )}
-                      <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
+                      <span
+                        className={cn("min-w-0 flex-1 truncate font-semibold", s.broken && "text-destructive")}
+                        title={s.broken ? t("Broken skill: {reason}. Fix SKILL.md.", { reason: s.broken }) : s.name}
+                      >
                         {s.name}
                       </span>
                       {s.calls > 0 && (
@@ -1024,6 +1037,11 @@ export default function SkillsPage() {
                 <h2 className="font-mono text-base font-semibold">{selectedSkill.name}</h2>
                 {selectedSkill.description && (
                   <p className="mt-1 text-sm text-muted-foreground">{selectedSkill.description}</p>
+                )}
+                {selectedSkill.broken && (
+                  <p className="mt-1 text-sm text-destructive" role="alert">
+                    {t("Broken skill: {reason}. Fix SKILL.md.", { reason: selectedSkill.broken })}
+                  </p>
                 )}
                 <div className="mt-2 flex flex-wrap gap-2">
                   {selectedSkill.license && (

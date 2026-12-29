@@ -259,7 +259,7 @@ func TestUpdateFindingReportScopedToOwningTask(t *testing.T) {
 	assertUntouched("foreign task write")
 
 	// A task that inherited the finding reads it but cannot write it.
-	child, err := s.m.CreateTaskWithOptions("inherited scope", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{ownerID}})
+	child, err := s.m.CreateTaskWithOptions("inherited scope", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{ownerID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,8 +295,8 @@ func TestVerificationProofPOE3BrotliQuoteVerified(t *testing.T) {
 	s, f, req := trafficEvidenceServer(t)
 	compressed := brotliBody(t, []byte(verificationBody))
 	if _, err := s.m.traffic.DB().Exec(
-		`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES('br1',1,'evidence.local','GET','/','http://evidence.local/',200,'text/plain',0,?,'')`,
-		len(compressed),
+		`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES('br1',1,'evidence.local','GET','/','http://evidence.local/',200,'text/plain',0,?,'',?)`,
+		len(compressed), evidenceTask,
 	); err != nil {
 		t.Fatal(err)
 	}

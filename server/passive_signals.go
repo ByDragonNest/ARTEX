@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net/netip"
 	"sort"
 	"strings"
@@ -18,9 +20,12 @@ const (
 	// of new leads per round and remembers them, so it must be handed every
 	// lead: one cut here would be the same top slice every round.
 	passiveSignalPerHostLimit    = 100
-	passiveSignalTotalBudget     = 2 * time.Second
 	passiveSignalMinPerHostSlice = 350 * time.Millisecond
 )
+
+// passiveSignalTotalBudget bounds the reads of one planning round; a test
+// shrinks it.
+var passiveSignalTotalBudget = 2 * time.Second
 
 type declaredSignalTarget struct {
 	Host              string
@@ -36,10 +41,20 @@ func (s *Server) taskPassiveTrafficSignals(taskID int64) []agent.PassiveSignalSu
 	if s == nil || s.m == nil || s.m.traffic == nil || s.m.pg == nil || taskID <= 0 {
 		return nil
 	}
-	targets := s.declaredScopeTargetsForSignals(taskID)
-	if len(targets) == 0 {
+	targets, err := s.m.declaredScopeTargets(taskID)
+	if err != nil || len(targets) == 0 {
+		if err != nil {
+			log.Printf("[signals] task %d: %v", taskID, err)
+		}
 		return nil
 	}
+	// Only what this task may read reaches its planner (D-21).
+	visible, err := s.m.pg.VisibleTaskIDs(context.Background(), taskID)
+	if err != nil {
+		log.Printf("[signals] task %d: %v", taskID, err)
+		return nil
+	}
+	scope := traffic.Scope{TaskIDs: trafficOwners(visible)}
 	perHost := passiveSignalTotalBudget / time.Duration(len(targets))
 	if perHost < passiveSignalMinPerHostSlice {
 		perHost = passiveSignalMinPerHostSlice
@@ -47,22 +62,28 @@ func (s *Server) taskPassiveTrafficSignals(taskID int64) []agent.PassiveSignalSu
 	totalDeadline := time.Now().Add(passiveSignalTotalBudget)
 
 	byKey := make(map[string]agent.PassiveSignalSummary)
-	for _, tgt := range targets {
+	for i, tgt := range targets {
 		remaining := time.Until(totalDeadline)
 		if remaining <= 0 {
+			log.Printf("[signals] task %d: time budget spent, %d of %d host(s) not read", taskID, len(targets)-i, len(targets))
 			break
 		}
 		slice := perHost
 		if slice > remaining {
 			slice = remaining
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), slice)
+		ctx, cancel := context.WithTimeout(traffic.WithScope(context.Background(), scope), slice)
 		rep, err := s.m.traffic.SignalsWithOptions(ctx, traffic.SignalOptions{
 			Host:              tgt.Host,
 			IncludeSubdomains: tgt.IncludeSubdomains,
 			Limit:             passiveSignalPerHostLimit,
 		})
+		late := ctx.Err()
 		cancel()
+		if err != nil || late != nil {
+			// A host cut short gives fewer leads than it holds: never silently.
+			log.Printf("[signals] task %d: host %s not read in full: %v", taskID, tgt.Host, errors.Join(err, late))
+		}
 		if err != nil || len(rep.Signals) == 0 {
 			continue
 		}
@@ -129,18 +150,6 @@ func (s *Server) taskPassiveTrafficSignals(taskID int64) []agent.PassiveSignalSu
 		return collected[i].Context < collected[j].Context
 	})
 	return collected
-}
-
-func (s *Server) declaredScopeTargetsForSignals(taskID int64) []declaredSignalTarget {
-	var grants []db.ScopeEgress
-	var scopeRows []db.TaskScope
-	if s.m.pg != nil {
-		grants, _ = s.m.pg.TaskEgressGrants(taskID)
-	}
-	if s.m.assets != nil {
-		scopeRows, _ = s.m.assets.ListTaskScope(taskID)
-	}
-	return extractDeclaredSignalTargets(grants, scopeRows)
 }
 
 func extractDeclaredSignalTargets(grants []db.ScopeEgress, scopeRows []db.TaskScope) []declaredSignalTarget {

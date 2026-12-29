@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"testing"
 )
@@ -20,7 +21,7 @@ func TestBodySearchSeesJustRecordedExchange(t *testing.T) {
 		}
 		tr.record(newFlow("app.example", "GET", "/static/app.js", nil, body))
 	}
-	got, err := tr.query("", "", "AKIAEXAMPLE123", 0, 10)
+	got, err := tr.query(context.Background(), "", "", "AKIAEXAMPLE123", 0, 10)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("body search = %d results, %v; want 1", len(got), err)
 	}
@@ -67,7 +68,7 @@ func TestPendingIndexSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	got, err := tr.query("", "", "restart-marker-77", 0, 10)
+	got, err := tr.query(context.Background(), "", "", "restart-marker-77", 0, 10)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("body search after restart = %d results, %v; want 1", len(got), err)
 	}

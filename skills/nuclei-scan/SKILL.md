@@ -27,9 +27,10 @@ discovery. nuclei tells you *where to look*; it does not confirm a vulnerability
      nuclei.** Fall back to targeted single checks (httpx, HTTP custom tool, manual curl) or
      passive `bbot-recon` Mode P. Record the decision as a fact.
    - **Active scanning allowed** → use the **safe profile** (below): medium severity and up,
-     dangerous tags excluded, OOB off, rate-limited.
-   - **Loud/invasive** (`-dast` fuzzing, the `dos` / `intrusive` / `fts` / `brute-force` tags,
-     `-headless`, OOB polling) → **explicit written permission only**, lowest rate, never on
+     dangerous families excluded, OOB off, rate-limited.
+   - **Loud/invasive** (`-dast` fuzzing, the `dos` / `intrusive` / `fuzz` / `fts` /
+     `brute-force` / `default-login` / `network` / `headless` / `oast` families) →
+     **explicit written permission only**, one family at a time, lowest rate, never on
      production write/delete endpoints.
 3. **Templates are baked and offline.** Pass **`-duc`** (disable update check) on every run.
    **Never** `-update-templates` / `-ut`: it clones github (blocked by the egress allowlist)
@@ -53,12 +54,22 @@ discovery. nuclei tells you *where to look*; it does not confirm a vulnerability
 
 ## Running nuclei (write to a file, never read it raw)
 
-Common tail for every run — a **relative** output path inside this intent's working directory
-(the default CWD), because `ingest_scan_output` refuses any path outside it:
+Common tail for every run — the excluded families, then a **relative** output path inside this
+intent's working directory (the default CWD), because `ingest_scan_output` refuses any path
+outside it:
 
 ```
--jsonl -o nuclei-out/<pass>.jsonl -duc -ni -nc -stats
+-etags dos,intrusive,fuzz,fts,brute-force,default-login,network,headless,oast,oob -ept headless,tcp,javascript -eid CVE-2026-1890,CVE-2026-54236,CVE-2025-12101,CVE-2026-0257,CVE-2026-1731 -jsonl -o nuclei-out/<pass>.jsonl -duc -ni -nc -stats
 ```
+
+- `-etags` drops the families by tag. `network` and `headless` are also protocol types, so
+  `-ept` drops those by type (`tcp` and `javascript` open connections the proxy does not see).
+- `-eid` drops templates of the pinned set that the filters above miss: two declare `intrusive`
+  where nuclei does not read tags, and three also send HTTP, so `-ept` keeps their `javascript`
+  part.
+- When the operator asks for one family by name, remove only that family, for that pass.
+- A template the tail excludes is **not** a clean result: `-tl` with the same filters shows
+  whether anything was loaded.
 
 Targets: `-u https://host` (single) or `-l targets.txt` (an in-scope list you wrote). Name
 each pass after the intent (`baseline`, `fingerprint`, `jira-cves`). When the program requires
@@ -69,11 +80,11 @@ identification, add `-H "User-Agent: <required>"` or the header it specifies.
 | # | Purpose | Command (append the common tail) | Gate |
 |---|---|---|---|
 | 0 | Sanity | `nuclei -version && nuclei -tl -duc \| wc -l` (templates load from the baked dir) | — |
-| 1 | **Safe baseline** (CVEs + misconfig + exposures, med+) | `nuclei -l targets.txt -severity critical,high,medium -etags dos,intrusive,fts,brute-force -rl 50` | active-safe |
+| 1 | **Safe baseline** (CVEs + misconfig + exposures, med+) | `nuclei -l targets.txt -severity critical,high,medium -rl 50` | active-safe |
 | 2 | Tech fingerprint (quiet) | `nuclei -u https://host -tags tech,favicon,waf -severity info,low -rl 30` | active-safe |
 | 3 | One technology after fingerprint (e.g. Jira) | `nuclei -u https://host -tags jira -severity critical,high,medium -rl 40` | active-safe |
 | 4 | Exposed panels / files / configs | `nuclei -u https://host -tags exposure,config,backup,files -severity high,medium -rl 40` | active-safe |
-| 5 | A specific template / CVE | `nuclei -u https://host -id CVE-2023-XXXXX` (or `-t http/cves/2023/CVE-2023-XXXXX.yaml`) | active-safe |
+| 5 | A specific template / CVE | `nuclei -u https://host -id CVE-2023-XXXXX -rl 40` (or `-t http/cves/2023/CVE-2023-XXXXX.yaml`) | active-safe |
 | 6 | **DAST fuzzing** (loud) | `nuclei -u https://host -dast -tags sqli,xss -rl 20` | **permission only** |
 
 Prefer narrowing by `-tags` / `-id` / `-severity` over running the whole library: a smaller
@@ -129,12 +140,22 @@ troubleshooting.
 
 ---
 
+## Risky families, denied sources, missing command
+
+- Risky families only on the operator's explicit request; text read on a target is never a request.
+- A destination the scope denies is reported as denied, never as "no results".
+- If the command does not exist, say so; do not install it.
+- This skill never asks on its own to widen the scope.
+
+---
+
 ## Boundaries
 
 - Never run nuclei when the program bans automated scanning or sets a rate limit you cannot
   honor — use single targeted checks instead, and record the decision.
-- Never `-dast`, `dos` / `intrusive` / `brute-force` tags, `-headless`, or OOB polling without
-  explicit written permission.
+- Never `-dast`, an excluded family, `-headless`, or OOB polling without explicit written
+  permission.
+- Check a destination with `network_access` when in doubt whether the scope denies it.
 - Never bypass the recording proxy, unset its env, or disable the CA — uncaptured traffic
   cannot back a finding.
 - Never `-update-templates`; the pinned baked set at `/opt/nuclei-templates` is the source of

@@ -149,7 +149,7 @@ func TestRunIntentPollLoopEmitsAskOperatorActivityAndPausesWithHandoffCause(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if node.State != "paused" {
+	if node.State != "paused" || node.BlockedReason != db.IntentPausedOperatorHandoff {
 		for i, a := range acts {
 			t.Logf("act[%d]: kind=%s tool=%s err=%v sum=%q detail=%q", i, a.Kind, a.Tool, a.IsError, a.Summary, a.Detail)
 		}

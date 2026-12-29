@@ -30,6 +30,15 @@
 # not overwrite it. Inspect or refresh the volumes from the host with, e.g.:
 #   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp artex:/app/data ./data
 #   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./skills/. artex:/app/skills
+#
+# The runner follows the panel into the data volume: it mounts only the tasks/
+# and egress-audit/ sub paths (Docker Engine 26 or later for volume subpath; the
+# task networks already need 28), and hands the engine their path inside the
+# Docker VM, /var/lib/docker/volumes/<project>_data/_data/..., which worker and
+# proxy containers bind mount. Run one ARTEX stack per Docker engine: task
+# containers have engine-wide names. After changing the project name, or when
+# upgrading from an overlay without these mounts, remove the old task containers:
+#   docker rm -f $(docker ps -aq --filter label=artex.managed_by=artex-runner)
 services:
   artex:
     # Overrides the base artex bind mounts by container path: these three named
@@ -39,6 +48,66 @@ services:
       - data:/app/data
       - keys:/app/keys
       - skills:/app/skills
+
+  # Volume sub paths must exist before the runner can mount them, and both must
+  # be real root-owned directories: a symlink there would redirect the mounts of
+  # every task, and the runner (CHOWN only) cannot create directories in them
+  # otherwise. Same check as the Helm chart (templates/runner.yaml). One-shot,
+  # networkless, on the base file's pinned postgres image.
+  artex-data-init:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        for d in tasks egress-audit; do
+          if [ -L "/data/$$d" ]; then echo "/data/$$d is a symlink" >&2; exit 1; fi
+          mkdir -p "/data/$$d"
+          chown -h 0:0 "/data/$$d"
+          chmod 0755 "/data/$$d"
+        done
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    network_mode: none
+    volumes:
+      - data:/data
+    restart: "no"
+
+  artex-runner:
+    depends_on:
+      artex-data-init:
+        condition: service_completed_successfully
+    # Replace the base ./data/tasks and ./data/egress-audit bind mounts by
+    # container path. Never mount the whole data volume or the keys volume here.
+    volumes:
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      # The engine's own path to the same directories. The keys path is only used
+      # to refuse extra binds into it; the keys volume is not mounted. No project
+      # name would silently point every task at an empty directory, so fail.
+      ARTEX_HOST_WORKSPACE_ROOT: ${ARTEX_HOST_WORKSPACE_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME:?COMPOSE_PROJECT_NAME is empty}_data/_data/tasks}
+      ARTEX_HOST_AUDIT_ROOT: ${ARTEX_HOST_AUDIT_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME:?COMPOSE_PROJECT_NAME is empty}_data/_data/egress-audit}
+      ARTEX_HOST_KEYS_ROOT: ${ARTEX_HOST_KEYS_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME:?COMPOSE_PROJECT_NAME is empty}_keys/_data}
+      # ARTEX_TASK_EXTRA_HOSTS is deliberately not set here: task scope is what
+      # opens a route, and naming the Docker Desktop host in every task only
+      # removes an obstacle (its address is not on the sandbox's never-list).
+      # Set it in .env if a task needs it (source builds only:
+      # docker-compose.ghcr.yml does not forward it).
 
 volumes:
   data:

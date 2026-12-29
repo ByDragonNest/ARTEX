@@ -20,6 +20,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	actool "github.com/Autumn-27/norma/tool"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -28,6 +29,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -131,6 +133,7 @@ type dnslogSession struct {
 	unreadDropped             int               // count of background events dropped past dnslogMaxBuffered
 	notified                  map[string]bool   // dedupe keys already surfaced asynchronously
 	notifiedCapped            bool              // true once dnslogMaxNotified unique keys have been reached
+	unreadable                atomic.Int64      // provider entries skipped because they could not be read
 	closed                    bool
 	expires                   time.Time
 }
@@ -395,24 +398,52 @@ func (s *dnslogService) pollRemote(ctx context.Context, x *dnslogSession, cfg dn
 	if err != nil {
 		return nil, errors.New("invalid DNSLog AES key")
 	}
+	// One entry that cannot be read is skipped and counted: the provider does
+	// not send these again, so failing the batch would lose the readable ones.
+	// Its content goes nowhere, and it is never taken for a callback.
+	var unreadable int
+	var failure error
 	for _, encoded := range response.Data {
 		b, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil || len(b) < aes.BlockSize {
-			return nil, errors.New("invalid DNSLog ciphertext")
+			unreadable, failure = unreadable+1, errors.New("invalid DNSLog ciphertext")
+			continue
 		}
 		plain := make([]byte, len(b)-aes.BlockSize)
 		cipher.NewCTR(block, b[:aes.BlockSize]).XORKeyStream(plain, b[aes.BlockSize:])
 		var item struct {
 			UniqueID string `json:"unique-id"`
 		}
-		if json.Unmarshal(plain, &item) != nil {
-			return nil, errors.New("invalid DNSLog interaction")
+		if json.Unmarshal(plain, &item) != nil || item.UniqueID == "" {
+			unreadable, failure = unreadable+1, errors.New("invalid DNSLog interaction")
+			continue
 		}
 		if item.UniqueID == strings.SplitN(x.domain, ".", 2)[0] {
 			result = append(result, json.RawMessage(plain))
 		}
 	}
+	// Nothing readable at all means a wrong key or a broken provider.
+	if unreadable == len(response.Data) {
+		if unreadable > 0 {
+			log.Printf("[dnslog] none of %d entries could be read", unreadable)
+		}
+		return nil, failure
+	}
+	if unreadable > 0 {
+		x.unreadable.Add(int64(unreadable))
+		log.Printf("[dnslog] %d of %d entries could not be read and were skipped", unreadable, len(response.Data))
+	}
 	return result, nil
+}
+
+// Unreadable returns how many entries of an allocation have been skipped.
+func (s *dnslogService) Unreadable(id string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if x := s.sessions[id]; x != nil {
+		return x.unreadable.Load()
+	}
+	return 0
 }
 
 type dnslogSessionHandle struct {
@@ -422,6 +453,7 @@ type dnslogSessionHandle struct {
 	Attr           dnslogAttribution
 	UnreadDropped  int
 	NotifiedCapped bool
+	Unreadable     int64
 }
 
 // dnslogTaskOwnerMatches reports whether owner is the exact canonical task
@@ -469,7 +501,7 @@ func (s *dnslogService) PollBackground(ctx context.Context, owner, id string, cf
 	if err != nil {
 		return dnslogSessionHandle{}, nil, err
 	}
-	handle := dnslogSessionHandle{ID: x.id, Owner: x.owner, Domain: x.domain, Attr: x.attr}
+	handle := dnslogSessionHandle{ID: x.id, Owner: x.owner, Domain: x.domain, Attr: x.attr, Unreadable: x.unreadable.Load()}
 	if len(remote) == 0 {
 		return handle, nil, nil
 	}
@@ -673,7 +705,11 @@ func (s *Server) dnslogTool() actool.CoreTool {
 		case "poll":
 			var events []json.RawMessage
 			events, err = s.dnslogService.Poll(ctx, owner, req.ID, cfg)
-			result = dnslogPollSummary(events)
+			summary := dnslogPollSummary(events)
+			if n := s.dnslogService.Unreadable(req.ID); n > 0 {
+				summary["unreadable_entries"] = n // skipped entries, not callbacks
+			}
+			result = summary
 		case "close":
 			err = s.dnslogService.Close(ctx, owner, req.ID, cfg)
 			result = map[string]bool{"closed": err == nil}

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -281,7 +282,18 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 		return nil
 	}
 	gid := int(p.GID)
-	if err := shareRunDirs(dataDir, p.UID, gid); err != nil {
+	// Any agent can create a hard link, so one must not keep the server from
+	// starting: the file stays as it is and the operator is told. Every other
+	// error still stops the start.
+	var skipped *SkippedHardLinks
+	if err := shareRunDirs(dataDir, p.UID, gid); errors.As(err, &skipped) {
+		p.SkippedHardLinks = skipped
+		paths := make([]string, len(skipped.Paths))
+		for i, path := range skipped.Paths {
+			paths[i] = logPath(path)
+		}
+		log.Printf("[exec] WARNING: %d file(s) with another hard link were not shared with the executor group; their permissions are unchanged and their directories are checked again at the next start. Remove the extra link: %s", skipped.Count, strings.Join(paths, " "))
+	} else if err != nil {
 		return fmt.Errorf("share the run directories with the executor group: %w", err)
 	}
 	agent.SetRunDirMaker(func(base, leaf string) error { return makeRunDir(base, leaf, gid) })
@@ -489,7 +501,9 @@ func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 // sessions/ become root:root 0755, each task directory too, and each run directory
 // (sessions/<id>, tasks/<id>/main, tasks/<id>/i<N>) is shared with the executor
 // group with what it holds, like the older entries of a task directory.
-// Unchanged roots with a completed migration need no recursive walk.
+// Unchanged roots with a completed migration need no recursive walk. Files with
+// another hard link are reported as *SkippedHardLinks after everything else is
+// done; the directories holding them get no completion record.
 func shareRunDirs(dataDir string, uid uint32, gid int) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
@@ -503,6 +517,7 @@ func shareRunDirs(dataDir string, uid uint32, gid int) error {
 		cache.uid = uid
 		defer cache.root.Close()
 	}
+	var skipped SkippedHardLinks
 	for _, sub := range []string{"tasks", "sessions"} {
 		root := filepath.Join(dataDir, sub)
 		if err := os.Mkdir(root, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -529,9 +544,9 @@ func shareRunDirs(dataDir string, uid uint32, gid int) error {
 				}
 				err = shareTaskDirWithCache(dir, gid, cache)
 			} else {
-				err = cache.share(dir, gid, func() error { return shareRunDir(dir, gid) })
+				err = inDir(cache.share(dir, gid, func() error { return shareRunDir(dir, gid) }), sub+"/"+e.Name())
 			}
-			if err != nil {
+			if err := skipped.collect(err); err != nil {
 				return err
 			}
 		}
@@ -539,7 +554,7 @@ func shareRunDirs(dataDir string, uid uint32, gid int) error {
 	if cache != nil {
 		log.Printf("[exec] run-directory permissions: reused=%d migrated=%d elapsed=%s", cache.reused, cache.migrated, time.Since(started).Round(time.Millisecond))
 	}
-	return nil
+	return skipped.err()
 }
 
 // shareTaskDir makes a task directory root:root 0755 and shares the run directories
@@ -562,18 +577,22 @@ func shareTaskDirWithCache(taskDir string, gid int, cache *execPermissionCache) 
 	if err != nil {
 		return err
 	}
+	var skipped SkippedHardLinks
 	for _, e := range entries {
 		path := filepath.Join(taskDir, e.Name())
+		where := "tasks/" + filepath.Base(taskDir)
+		var err error
 		if !agent.IsRunDirName(e.Name()) {
 			err = cache.share(path, gid, func() error { return shareWithExecGroup(path, gid) })
 		} else if e.IsDir() {
+			where += "/" + e.Name()
 			err = cache.share(path, gid, func() error { return shareRunDir(path, gid) })
 		}
-		if err != nil {
+		if err := skipped.collect(inDir(err, where)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return skipped.err()
 }
 
 // shareRunDir shares one run directory and what it holds with the executor group.
@@ -599,7 +618,15 @@ func shareRestoredTaskDir(p ExecPrivilege, taskDir string) error {
 // change entries in a run directory concurrently, so each entry is opened relative
 // to its already-open parent without following a symlink. Ownership and mode changes
 // use the descriptor: replacing a name after the open cannot redirect them to a
-// root-only key outside the run directory.
+// root-only key outside the run directory. A regular file with another hard link
+// is never touched. If it would need another group or mode, the rest of the tree
+// is still shared and the error returned is a *SkippedHardLinks matching
+// errExecHardLink.
+//
+// What an agent can put in the tree must not stop the walk: sockets and devices
+// are left unchanged, entries that vanish or are busy and directories deeper than
+// maxShareDepth make it return errExecPermissionTreeChanged. Skipping never grants
+// a permission.
 func shareWithExecGroup(root string, gid int) error {
 	f, err := os.OpenFile(root, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, syscall.ELOOP) {
@@ -607,25 +634,82 @@ func shareWithExecGroup(root string, gid int) error {
 		// target alone; only the link itself receives the executor group.
 		return os.Lchown(root, -1, gid)
 	}
+	if errors.Is(err, syscall.ENXIO) {
+		log.Printf("[exec] %s: socket or device left unchanged", logPath(root))
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return shareOpenedExecEntry(f, gid)
+	w := execWalk{gid: gid}
+	err = w.share(f, 0)
+	// Once per tree: an agent can create any number of them.
+	if w.special > 0 {
+		log.Printf("[exec] %s: %d socket(s) or device(s) left unchanged", logPath(root), w.special)
+	}
+	if w.tooDeep > 0 {
+		log.Printf("[exec] %s: %d directories below %d levels not shared", logPath(root), w.tooDeep, maxShareDepth)
+	}
+	return err
 }
 
-func shareOpenedExecEntry(f *os.File, gid int) error {
+// maxShareDepth bounds the descent: the walk keeps one descriptor and one path
+// per level open.
+const maxShareDepth = 256
+
+// maxLogPath bounds one path in the log.
+const maxLogPath = 512
+
+// logPath quotes a path whose names an agent chose, so that it cannot forge or
+// reorder log lines.
+func logPath(path string) string {
+	if len(path) > maxLogPath {
+		path = path[:maxLogPath]
+	}
+	return strconv.Quote(path)
+}
+
+// retryEINTR calls fn until a signal no longer interrupts it.
+func retryEINTR(fn func() error) error {
+	for {
+		if err := fn(); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// execWalk is one walk of shareWithExecGroup.
+type execWalk struct {
+	gid              int
+	special, tooDeep int
+}
+
+func (w *execWalk) share(f *os.File, depth int) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
+	if info.Mode()&(os.ModeSocket|os.ModeDevice) != 0 {
+		w.special++
+		return nil
+	}
 	if info.Mode().IsRegular() {
 		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || st.Nlink > 1 {
-			return fmt.Errorf("refusing to share a file with another hard link")
+		if !ok {
+			return fmt.Errorf("no ownership information for %s", f.Name())
+		}
+		if st.Nlink > 1 {
+			// Changing it would change the other name too, possibly outside the tree.
+			// One that already has the group and its bits (git clone, package
+			// caches) needs no change: leave it and report nothing.
+			if st.Gid == uint32(w.gid) && info.Mode().Perm()&0o060 == 0o060 {
+				return nil
+			}
+			return &SkippedHardLinks{Count: 1, Paths: []string{f.Name()}}
 		}
 	}
-	if err := f.Chown(-1, gid); err != nil {
+	if err := f.Chown(-1, w.gid); err != nil {
 		return err
 	}
 	mode := info.Mode().Perm() | 0o060
@@ -638,30 +722,57 @@ func shareOpenedExecEntry(f *os.File, gid int) error {
 	if !info.IsDir() {
 		return nil
 	}
+	if depth >= maxShareDepth {
+		w.tooDeep++
+		return errExecPermissionTreeChanged // Not completed: nothing below was shared.
+	}
 	entries, err := f.ReadDir(-1)
 	if err != nil {
 		return err
 	}
 	changed := false
+	var skipped SkippedHardLinks
 	for _, entry := range entries {
 		name := entry.Name() // one component, relative to the open directory
-		fd, err := unix.Openat(int(f.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if entry.Type()&(fs.ModeSocket|fs.ModeDevice) != 0 {
+			w.special++ // Not even opened.
+			continue
+		}
+		var fd int
+		err := retryEINTR(func() (err error) {
+			fd, err = unix.Openat(int(f.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			return err
+		})
 		if errors.Is(err, syscall.ELOOP) {
-			if err := unix.Fchownat(int(f.Fd()), name, -1, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			err = retryEINTR(func() error {
+				return unix.Fchownat(int(f.Fd()), name, -1, w.gid, unix.AT_SYMLINK_NOFOLLOW)
+			})
+			if errors.Is(err, syscall.ENOENT) {
+				changed = true
+			} else if err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
+			continue
+		}
+		if errors.Is(err, syscall.ENXIO) {
+			w.special++
+			continue
+		}
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EAGAIN) {
+			changed = true // Removed, or held by another process: retry next start.
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		child := os.NewFile(uintptr(fd), name)
-		childErr := shareOpenedExecEntry(child, gid)
+		child := os.NewFile(uintptr(fd), filepath.Join(f.Name(), name))
+		childErr := w.share(child, depth+1)
 		closeErr := child.Close()
-		if errors.Is(childErr, errExecPermissionTreeChanged) {
+		// ENOENT: a directory removed while it was being read.
+		if errors.Is(childErr, errExecPermissionTreeChanged) || errors.Is(childErr, syscall.ENOENT) {
 			changed = true // Finish the other entries, but do not cache this walk.
-		} else if childErr != nil {
-			return fmt.Errorf("%s: %w", name, childErr)
+		} else if err := skipped.collect(childErr); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 		if closeErr != nil {
 			return fmt.Errorf("%s: %w", name, closeErr)
@@ -673,10 +784,58 @@ func shareOpenedExecEntry(f *os.File, gid int) error {
 	if err != nil {
 		return err
 	}
+	// Either result keeps the directory from being recorded as migrated.
+	if err := skipped.err(); err != nil {
+		return err
+	}
 	if changed || !info.ModTime().Equal(after.ModTime()) {
 		return errExecPermissionTreeChanged
 	}
 	return nil
+}
+
+// errExecHardLink matches the refusal to share a file that has another hard link.
+var errExecHardLink = errors.New("refusing to share a file with another hard link")
+
+// Error names no file: an archive restore reports it, and agents choose the names.
+func (s *SkippedHardLinks) Error() string {
+	return fmt.Sprintf("%v: %d file(s) in %q", errExecHardLink, s.Count, s.Dirs)
+}
+
+func (s *SkippedHardLinks) Unwrap() error { return errExecHardLink }
+
+// collect adds the files a walk skipped to s and returns nil, so that the caller
+// goes on. Any other error is returned as it is.
+func (s *SkippedHardLinks) collect(err error) error {
+	var more *SkippedHardLinks
+	if !errors.As(err, &more) {
+		return err
+	}
+	s.Count += more.Count
+	s.Paths = append(s.Paths, more.Paths[:min(len(more.Paths), maxSkippedPaths-len(s.Paths))]...)
+	for _, dir := range more.Dirs {
+		if len(s.Dirs) < maxSkippedPaths && !slices.Contains(s.Dirs, dir) {
+			s.Dirs = append(s.Dirs, dir)
+		}
+	}
+	return nil
+}
+
+// inDir names dir as where the files that err reports as skipped are.
+func inDir(err error, dir string) error {
+	var skipped *SkippedHardLinks
+	if errors.As(err, &skipped) {
+		skipped.Dirs = []string{dir}
+	}
+	return err
+}
+
+// err is s as an error, or nil when nothing was skipped.
+func (s *SkippedHardLinks) err() error {
+	if s.Count == 0 {
+		return nil
+	}
+	return s
 }
 
 // InstallBashShim makes the Bash tool, the interactive shell and background tasks

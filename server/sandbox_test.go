@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,7 +246,7 @@ func TestTaskSandboxRunInfoIncludesCompanyScope(t *testing.T) {
 	scopeDom := "corp-" + suffix + ".example.com"
 	rootDom := "extra-" + suffix + ".example.com"
 	subDom := "api." + rootDom
-	compID, _, _, _, _, err := pg.Companies().CreateCompanyWithScope(
+	compID, _, _, _, _, err := createConfirmedCompany(pg,
 		"Sandbox Co "+suffix,
 		"",
 		[]db.ScopeInput{
@@ -412,5 +413,21 @@ func TestSandboxCustomScriptToolIgnoresPlantedWorkspaceModule(t *testing.T) {
 		if !strings.Contains(ranOut, "ok=clean") {
 			t.Fatalf("expected stdlib json output ok=clean, got:\n%s", ranOut)
 		}
+	}
+}
+
+// createConfirmedCompany is CreateCompanyWithScope by an operator who confirms
+// what is asked, such as existing assets changing company.
+func createConfirmedCompany(pg *db.DB, name, logo string, inputs []db.ScopeInput, reason string, approved bool) (
+	id int64, added, skipped, invalid int, errs []string, err error,
+) {
+	var values []string
+	for {
+		id, added, skipped, invalid, errs, err = pg.Companies().CreateCompanyWithScope(name, logo, inputs, reason, approved, strings.Join(values, " "))
+		var ask *db.ScopeConfirmError
+		if !errors.As(err, &ask) || slices.Contains(values, ask.Value) {
+			return id, added, skipped, invalid, errs, err
+		}
+		values = append(values, ask.Value)
 	}
 }

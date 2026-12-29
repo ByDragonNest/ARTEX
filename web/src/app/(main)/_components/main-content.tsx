@@ -1,11 +1,12 @@
 "use client";
 
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useReducer, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
 import { X } from "lucide-react";
 
+import { IsolationBanner } from "@/components/isolation-banner";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
@@ -14,6 +15,7 @@ import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.
 import { cn } from "@/lib/utils";
 
 import { SearchDialog } from "./sidebar/search-dialog";
+import { StalledTriggerBanner } from "./stalled-trigger-banner";
 import { TargetGatePostureBanner } from "./target-gate-posture-banner";
 
 // Task detail pages stay as-is: they bring their own header/Tabs and padding, so no extra global header or padding is stacked here.
@@ -40,31 +42,40 @@ export function MainContent({ children }: { children: ReactNode }) {
   const [latest, setLatest] = useState("");
   // Set when the server started with agent isolation degraded (server/isolation.go): the self-test failure.
   const [degraded, setDegraded] = useState<string | null>(null);
+  // Set when the health read failed: the isolation state is then unknown, not fine.
+  const [healthUnread, setHealthUnread] = useState(false);
+  const [healthAttempt, retryHealth] = useReducer((n: number) => n + 1, 0);
+  // Set when the startup permission migration skipped hard-linked files (server/execpriv_unix.go).
+  const [skippedLinks, setSkippedLinks] = useState<{ count: number; dirs: string[] } | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a retry reads the health again.
   useEffect(() => {
     api
       .health()
       .then((h) => {
+        setHealthUnread(false);
         const l = h.latest_version ?? "";
         setLatest(l && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
         setDegraded(h.isolation?.mode === "degraded" ? (h.isolation.reason ?? "") : null);
+        setSkippedLinks(h.skipped_hard_links ?? null);
       })
-      .catch(() => undefined);
-  }, []);
+      .catch(() => setHealthUnread(true));
+  }, [healthAttempt]);
 
-  // Not dismissible: it stays as long as the server runs without agent isolation.
-  const isolationBanner =
-    degraded !== null ? (
-      <div
-        role="alert"
-        title={degraded}
-        className="flex shrink-0 items-center justify-center gap-2 border-b border-destructive/40 bg-destructive/10 px-4 py-1 text-destructive text-xs"
-      >
-        {t(
-          "Agent isolation is degraded: agent shells, tools and file tools run with the server's identity and may read its keys, config and database credentials.",
-        )}
-      </div>
-    ) : null;
+  const isolationBanner = <IsolationBanner degraded={degraded} unread={healthUnread} onRetry={retryHealth} />;
+
+  // Not dismissible either: the report is from the last start.
+  const hardLinkBanner = skippedLinks ? (
+    <div
+      role="alert"
+      className="shrink-0 border-amber-500/40 border-b bg-amber-500/10 px-4 py-1 text-center text-amber-900 text-xs dark:text-amber-200"
+    >
+      {t(
+        "Files with another hard link were not shared with agents at startup ({count}). Remove the extra link, then restart ARTEX; the server log lists the files. Directories: {dirs}",
+        { count: skippedLinks.count, dirs: skippedLinks.dirs.join(", ") },
+      )}
+    </div>
+  ) : null;
 
   const updateBanner = latest ? (
     <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
@@ -89,7 +100,9 @@ export function MainContent({ children }: { children: ReactNode }) {
     return (
       <>
         {isolationBanner}
+        {hardLinkBanner}
         <TargetGatePostureBanner />
+        <StalledTriggerBanner />
         {updateBanner}
         {children}
       </>
@@ -99,7 +112,9 @@ export function MainContent({ children }: { children: ReactNode }) {
   return (
     <>
       {isolationBanner}
+      {hardLinkBanner}
       <TargetGatePostureBanner />
+      <StalledTriggerBanner />
       {updateBanner}
       <header
         className={cn(

@@ -124,8 +124,8 @@ func TestAssetLineOmitsExcess(t *testing.T) {
 }
 
 func TestSeverityAndStatusLabels(t *testing.T) {
-	if AtLeast("", "low") {
-		t.Fatal("an empty severity has ordinal 0 and should be stopped by any threshold")
+	if !AtLeast("", "low") {
+		t.Fatal("an unrecognized severity should pass any threshold")
 	}
 	if !AtLeast("critical", "") {
 		t.Fatal("an empty threshold should let everything through")

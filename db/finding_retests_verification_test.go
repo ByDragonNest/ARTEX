@@ -46,7 +46,7 @@ func TestRetestReproducedDoesNotVerifyUnverifiedFinding(t *testing.T) {
 	}
 }
 
-func TestRetestFixedDoesNotVerifyButKeepsFixedStatus(t *testing.T) {
+func TestRetestFixedChangesNeitherVerificationNorStatus(t *testing.T) {
 	d, fid := retestDB(t)
 	runRetest(t, d, fid, "fixed", "payload now rejected, control still works", "completed")
 	status, _, note := verificationOf(t, d, fid)
@@ -57,8 +57,8 @@ func TestRetestFixedDoesNotVerifyButKeepsFixedStatus(t *testing.T) {
 	if err != nil || f == nil {
 		t.Fatalf("get finding: %v", err)
 	}
-	if f.Status != FindingFixed {
-		t.Fatalf("human status after fixed retest = %q, want %q", f.Status, FindingFixed)
+	if f.Status != FindingPending {
+		t.Fatalf("human status after fixed retest = %q, want %q", f.Status, FindingPending)
 	}
 }
 

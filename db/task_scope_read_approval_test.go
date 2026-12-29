@@ -110,6 +110,8 @@ func TestAgentScopeDoesNotGrantReadsUntilOperatorApproved(t *testing.T) {
 	} else if len(byID) != 1 || byID[0].ID != assetID {
 		t.Fatalf("operator-approved scope did not surface asset %d by id: %+v", assetID, byID)
 	}
+	// A lesson is read through its evidence.
+	lessonEvidence(t, d, lessonID, task.ID)
 	lessons, err = d.TaskLessons(ctx, task.ID, 8)
 	if err != nil {
 		t.Fatal(err)

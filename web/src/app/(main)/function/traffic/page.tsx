@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
@@ -20,8 +21,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AssignTrafficDialog } from "@/components/assign-traffic-dialog";
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { PassthroughNotice } from "@/components/passthrough";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -37,6 +40,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -50,16 +61,21 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatBytes, formatShortDateTime } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
+import { queryKeys } from "@/lib/query/keys";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { httpStatusTone } from "@/lib/status";
+import { exchangeOwnerLabel } from "@/lib/traffic-access";
 import type { TrafficExchange } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleText } from "@/lib/visible-text";
 import { useActiveCompanyID } from "@/stores/company/company-store";
 
+import { DeleteExchangeButton } from "./_components/delete-exchange-button";
+import { DeleteHostsDialog } from "./_components/delete-hosts-dialog";
 import { ReplayPanel } from "./_components/replay-panel";
 import { StreamMessagesPanel } from "./_components/stream-messages";
 import { TamperHooksPanel } from "./_components/tamper-hooks-panel";
-import { createTrafficPageState, trafficPageReducer } from "./_state/traffic-page.reducer";
+import { createTrafficPageState, detailOf, trafficPageReducer } from "./_state/traffic-page.reducer";
 
 function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
@@ -102,11 +118,15 @@ export default function TrafficPage() {
   const { viewTab, filters, pagination, list, hostPicker, inspector, linking, deleteMode, harSummary, requests } =
     state;
   const { page, size } = pagination;
+  // Task names for the owner column, and the choices of "Assign to task".
+  const tasksQuery = useQuery({ queryKey: queryKeys.tasks(), queryFn: () => api.tasks(), refetchInterval: 30_000 });
+  const tasks = tasksQuery.data?.tasks ?? [];
+  const [assigning, setAssigning] = React.useState<TrafficExchange | null>(null);
   const { traffic } = list;
   const { hosts, selected: selectedHosts } = hostPicker;
-  const { detail } = inspector;
   const selectedFlows = state.selection;
   const deleting = requests.delete.pending;
+  const { deleteHosts } = state;
   const harImporting = requests.harImport.pending;
   const harExporting = requests.harExport.pending;
   const harError = requests.harImport.error;
@@ -120,6 +140,9 @@ export default function TrafficPage() {
     dispatch({ type: "inspectorChanged", patch: { selected: urlSelected } });
   }, [urlSelected]);
   const selected = urlSelected;
+  const selectedID = selected?.id;
+  // Never the messages of the exchange shown before.
+  const detail = detailOf(inspector, selectedID);
   const selectExchange = React.useCallback(
     (exchange: TrafficExchange | null) => {
       setUrlSelected(exchange);
@@ -132,6 +155,8 @@ export default function TrafficPage() {
 
   // HAR 1.2 import/export state
   const harInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [harExportOpen, setHarExportOpen] = React.useState(false);
+  const [harIncludeSecrets, setHarIncludeSecrets] = React.useState(false);
 
   // Debounce the text filters so we don't refetch on every keystroke. One shared
   // timer: the reducer applies every input at once and resets the page only if
@@ -242,35 +267,24 @@ export default function TrafficPage() {
     [hosts, hostPicker.countSortDirection],
   );
 
-  // "Purge" for the unfiltered purge, "Delete" for the host-scoped ones — the dialog's
-  // title and its confirm button both follow from which is in play.
   const purging = deleteMode === "all";
-  const deleteTitle = deleteMode
-    ? {
-        all: t("Purge all traffic records?"),
-        selected: t("Delete all traffic for the {count} selected targets?", { count: selectedHosts.length }),
-        filter: t("Delete all traffic for this target?"),
-      }[deleteMode]
-    : "";
-
-  // `reclaimed` only comes back from the full purge; the host-scoped deletions
-  // report the row count alone.
-  const requestDelete = (mode: "filter" | "selected" | "all"): Promise<{ deleted: number; reclaimed?: number }> => {
-    if (mode === "all") return api.trafficDeleteAll();
-    if (mode === "selected") return api.trafficDeleteHosts(selectedHosts);
-    return api.trafficDeleteHost(applied.host);
-  };
 
   const confirmDelete = () => {
     if (!deleteMode) return;
-    dispatch({ type: "request/started", key: "delete" });
     const mode = deleteMode;
-    requestDelete(mode)
+    // Host-scoped deletions name exactly the hosts the dialog showed.
+    const request: Promise<{ deleted: number; reclaimed?: number; cleanup_incomplete?: boolean }> | null =
+      mode === "all" ? api.trafficDeleteAll() : deleteHosts?.length ? api.trafficDeleteHosts(deleteHosts) : null;
+    if (!request) return;
+    dispatch({ type: "request/started", key: "delete" });
+    request
       .then((r) => {
         // Also clears the selection, resets to the first page and refetches.
         setUrlSelected(null);
         dispatch({ type: "deleteSucceeded", mode });
-        if (mode === "all") {
+        if (r.cleanup_incomplete) {
+          toast.warning(t("Deleted {count} traffic records; the file cleanup did not finish", { count: r.deleted }));
+        } else if (mode === "all") {
           // Reclaimed space is the whole point of compacting an emptied index, so say so.
           const reclaimed = r.reclaimed ?? 0;
           toast.success(
@@ -285,28 +299,37 @@ export default function TrafficPage() {
       })
       .catch((e) => {
         // Keep the confirmation open so the user can retry a failed deletion.
-        if (mode === "all") toast.error(t("Purge failed: {error}", { error: (e as Error).message }));
+        const error = (e as Error).message;
+        toast.error(mode === "all" ? t("Purge failed: {error}", { error }) : t("Delete failed: {error}", { error }));
       })
       .finally(() => dispatch({ type: "request/finished", key: "delete" }));
   };
 
   // Lazy-load the raw request/response for the selected exchange. A new
   // selection opens on Request; a WebSocket/SSE exchange then opens on Stream.
+  // Keyed on the id: a list refresh hands over a new object for the same
+  // exchange, which must not reload the panel over what is being typed.
   React.useEffect(() => {
-    if (!selected) {
+    if (selectedID === undefined) {
       dispatch({ type: "detailCleared" });
       return;
     }
     let alive = true;
-    dispatch({ type: "detailLoadStarted" });
+    dispatch({ type: "detailLoadStarted", id: selectedID });
     api
-      .trafficExchange(selected.id)
+      .trafficExchange(selectedID)
       .then((d) => {
         if (!alive) return;
-        dispatch({ type: "detailLoaded", detail: d });
+        dispatch({ type: "detailLoaded", id: selectedID, detail: d });
       })
       .catch(() => {
-        if (alive) dispatch({ type: "detailLoaded", detail: { req: t("(failed to load the messages)"), resp: "" } });
+        if (alive) {
+          dispatch({
+            type: "detailLoaded",
+            id: selectedID,
+            detail: { req: t("(failed to load the messages)"), resp: "" },
+          });
+        }
       })
       .finally(() => {
         if (alive) dispatch({ type: "detailLoadFinished" });
@@ -314,7 +337,7 @@ export default function TrafficPage() {
     return () => {
       alive = false;
     };
-  }, [selected]);
+  }, [selectedID]);
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
@@ -362,9 +385,11 @@ export default function TrafficPage() {
   };
 
   const handleHarExport = async () => {
+    setHarExportOpen(false);
     dispatch({ type: "request/started", key: "harExport" });
     try {
       const meta = await api.trafficExportHAR({
+        includeSecrets: harIncludeSecrets,
         company: companyId,
         host: applied.host,
         method: filters.method,
@@ -403,7 +428,7 @@ export default function TrafficPage() {
   const rangeEnd = page * size + exchanges.length;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t("Traffic")}</h1>
@@ -451,7 +476,11 @@ export default function TrafficPage() {
             size="sm"
             className="h-8"
             disabled={harExporting || !traffic?.count}
-            onClick={() => void handleHarExport()}
+            onClick={() => {
+              // The secrets are asked for again at every export.
+              setHarIncludeSecrets(false);
+              setHarExportOpen(true);
+            }}
           >
             {harExporting ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
             {harExporting ? t("Exporting HAR…") : t("Export HAR")}
@@ -474,6 +503,8 @@ export default function TrafficPage() {
         </TabsContent>
 
         <TabsContent value="exchanges" className="mt-0 flex min-h-0 flex-1 flex-col gap-4">
+          <PassthroughNotice />
+
           {harError ? (
             <Alert variant="destructive" className="flex items-center justify-between gap-2 py-2">
               <AlertDescription className="text-xs">{harError}</AlertDescription>
@@ -855,10 +886,10 @@ export default function TrafficPage() {
             ) : null}
           </div>
           {/* History table */}
-          <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
-            <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
+          <div className="flex h-[calc(100vh-15rem)] min-h-0 min-w-0 flex-col">
+            <Card className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden py-0">
               <div className="min-h-0 flex-1 overflow-auto">
-                <Table>
+                <Table className="min-w-[70rem]">
                   <TableHeader className="sticky top-0 z-10 bg-card">
                     <TableRow>
                       <TableHead className="w-10">
@@ -894,6 +925,7 @@ export default function TrafficPage() {
                         className="w-20"
                       />
                       <TableHead className="w-36">content-type</TableHead>
+                      <TableHead className="w-40">{t("Task")}</TableHead>
                       <SortableHead
                         field="resp_len"
                         label={t("Response size")}
@@ -925,13 +957,13 @@ export default function TrafficPage() {
                         <TableCell className="text-xs text-muted-foreground tabular-nums">
                           {formatShortDateTime(e.ts)}
                         </TableCell>
-                        <TableCell className="font-mono text-xs">{e.host}</TableCell>
+                        <TableCell className="font-mono text-xs">{visibleText(e.host)}</TableCell>
                         <TableCell>
                           <MethodBadge method={e.method} />
                         </TableCell>
                         <TableCell className="max-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="min-w-0 truncate font-mono text-xs">{e.url}</span>
+                            <span className="min-w-0 truncate font-mono text-xs">{visibleText(e.url)}</span>
                             {e.rewritten ? (
                               <Badge
                                 variant="outline"
@@ -950,12 +982,35 @@ export default function TrafficPage() {
                           </span>
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
+                        <TableCell className="text-xs">
+                          <div className="flex flex-col items-start gap-1">
+                            <span
+                              className="max-w-36 truncate text-muted-foreground"
+                              title={exchangeOwnerLabel(e.task_id, tasks)}
+                            >
+                              {exchangeOwnerLabel(e.task_id, tasks)}
+                            </span>
+                            {!e.task_id && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="h-6 px-2 text-xs"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setAssigning(e);
+                                }}
+                              >
+                                {t("Assign to task")}
+                              </Button>
+                            )}
+                          </div>
+                        </TableCell>
                         <TableCell className="text-right text-xs tabular-nums">{formatBytes(e.resp_len)}</TableCell>
                       </TableRow>
                     ))}
                     {exchanges.length === 0 && (
                       <TableRow>
-                        <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                        <TableCell colSpan={9} className="py-12 text-center text-sm text-muted-foreground">
                           {traffic === null ? t("Loading…") : t("No matching traffic.")}
                         </TableCell>
                       </TableRow>
@@ -966,6 +1021,19 @@ export default function TrafficPage() {
             </Card>
           </div>
 
+          {assigning ? (
+            <AssignTrafficDialog
+              key={assigning.id}
+              exchange={assigning}
+              tasks={tasks}
+              error={tasksQuery.error?.message}
+              onClose={() => setAssigning(null)}
+              onDone={() => {
+                dispatch({ type: "reloadRequested" });
+                void tasksQuery.refetch();
+              }}
+            />
+          ) : null}
           {linking ? (
             <LinkTrafficDialog
               trafficIds={[...selectedFlows]}
@@ -1000,6 +1068,22 @@ export default function TrafficPage() {
                     </div>
                     <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                     <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
+                    <div className="flex items-center gap-2">
+                      {/* A task restore names the exchanges in its way by this id. */}
+                      <span className="min-w-0 break-all font-mono text-muted-foreground text-xs">{selected.id}</span>
+                      <span className="ml-auto">
+                        <DeleteExchangeButton
+                          key={selected.id}
+                          id={selected.id}
+                          owner={exchangeOwnerLabel(selected.task_id, tasks)}
+                          onDeleted={() => {
+                            dispatch({ type: "flowsSelectionChanged", ids: [selected.id], checked: false });
+                            selectExchange(null);
+                            dispatch({ type: "reloadRequested" });
+                          }}
+                        />
+                      </span>
+                    </div>
                   </SheetHeader>
                   <Tabs
                     value={inspector.tab}
@@ -1066,6 +1150,7 @@ export default function TrafficPage() {
                           </div>
                         ) : (
                           <ReplayPanel
+                            key={selected.id}
                             exchange={selected}
                             raw={requestWithHost(detail.req, selected)}
                             methods={METHODS}
@@ -1081,48 +1166,25 @@ export default function TrafficPage() {
           </Sheet>
 
           <AlertDialog
-            open={deleteMode !== null}
+            open={purging}
             onOpenChange={(o) => {
               if (!o) dispatch({ type: "deleteDialogClosed" });
             }}
           >
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle>{deleteTitle}</AlertDialogTitle>
+                <AlertDialogTitle>{t("Purge all traffic records?")}</AlertDialogTitle>
                 <AlertDialogDescription>
-                  {deleteMode === "all" && (
-                    <>
-                      {t(
-                        "This will permanently delete all {count} traffic records (including raw requests/responses), ignoring the current filters. This action cannot be undone. Traffic evidence already bound to findings lives in a separate evidence store and is unaffected.",
-                        { count: traffic?.count ?? 0 },
-                      )}
-                      <br />
-                      <span className="text-muted-foreground">
-                        {t(
-                          "Purging also compacts storage, returning the index's disk space to the system; traffic recording pauses briefly during this time.",
-                        )}
-                      </span>
-                    </>
+                  {t(
+                    "This will permanently delete all {count} traffic records (including raw requests/responses), ignoring the current filters. This action cannot be undone. Traffic evidence already bound to findings lives in a separate evidence store and is unaffected.",
+                    { count: traffic?.count ?? 0 },
                   )}
-                  {deleteMode === "selected" && (
-                    <>
-                      {t(
-                        "This will permanently delete all traffic records for {count} targets ({hosts}), including raw requests/responses. This action cannot be undone.",
-                        {
-                          count: selectedHosts.length,
-                          hosts: `${selectedHosts.slice(0, 3).join(", ")}${selectedHosts.length > 3 ? "…" : ""}`,
-                        },
-                      )}
-                    </>
-                  )}
-                  {deleteMode === "filter" && (
-                    <>
-                      {t(
-                        "This will permanently delete all traffic records for hosts containing {host} (including raw requests/responses). This action cannot be undone.",
-                        { host: applied.host },
-                      )}
-                    </>
-                  )}
+                  <br />
+                  <span className="text-muted-foreground">
+                    {t(
+                      "Purging also compacts storage, returning the index's disk space to the system; traffic recording pauses briefly during this time.",
+                    )}
+                  </span>
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -1135,19 +1197,56 @@ export default function TrafficPage() {
                   disabled={deleting}
                   className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
                 >
-                  {deleting
-                    ? purging
-                      ? t("Purging…")
-                      : t("Deleting…")
-                    : purging
-                      ? t("Confirm purge")
-                      : t("Confirm delete")}
+                  {deleting ? t("Purging…") : t("Confirm purge")}
                 </AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
+          {(deleteMode === "filter" || deleteMode === "selected") && (
+            <DeleteHostsDialog
+              mode={deleteMode}
+              filterText={applied.host}
+              hosts={deleteHosts}
+              otherFilters={hasAdvancedFilter || filters.method !== "all" || Boolean(applied.query || companyId)}
+              deleting={deleting}
+              onListed={(listed) => dispatch({ type: "deleteHostsListed", hosts: listed })}
+              onDrop={(host) => dispatch({ type: "deleteHostDropped", host })}
+              onClose={() => dispatch({ type: "deleteDialogClosed" })}
+              onConfirm={confirmDelete}
+            />
+          )}
         </TabsContent>
       </Tabs>
+
+      <Dialog open={harExportOpen} onOpenChange={setHarExportOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("Export HAR")}</DialogTitle>
+            <DialogDescription>
+              {t(
+                "Without this option ARTEX removes the values of the access headers. Bodies and addresses may still contain secrets: check the file before handing it over.",
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <label htmlFor="har-include-secrets" className="flex items-center gap-2 text-sm">
+            <Checkbox
+              id="har-include-secrets"
+              checked={harIncludeSecrets}
+              onCheckedChange={(v) => setHarIncludeSecrets(v === true)}
+            />
+            {t("Include cookies and tokens")}
+          </label>
+          <p className="text-xs text-muted-foreground">{t("A cleaned file is not a backup.")}</p>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setHarExportOpen(false)}>
+              {t("Cancel")}
+            </Button>
+            <Button onClick={() => void handleHarExport()}>
+              <DownloadIcon /> {t("Export")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

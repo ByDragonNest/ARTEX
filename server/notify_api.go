@@ -22,16 +22,18 @@ import (
 // back unchanged means "this field was not modified", and the server keeps the
 // original value in the database accordingly (see notify.MergeConfig).
 type notifyChannelDTO struct {
-	ID         int64          `json:"id"`
-	Name       string         `json:"name"`
-	Kind       string         `json:"kind"`
-	Enabled    bool           `json:"enabled"`
-	Mode       string         `json:"mode"`
-	Config     map[string]any `json:"config"`
-	Filter     notify.Filter  `json:"filter"`
-	RatePerMin int            `json:"rate_per_min"`
-	CreatedAt  time.Time      `json:"created_at"`
-	UpdatedAt  time.Time      `json:"updated_at"`
+	// ConfigError is set when the stored configuration cannot be read.
+	ConfigError string         `json:"config_error,omitempty"`
+	ID          int64          `json:"id"`
+	Name        string         `json:"name"`
+	Kind        string         `json:"kind"`
+	Enabled     bool           `json:"enabled"`
+	Mode        string         `json:"mode"`
+	Config      map[string]any `json:"config"`
+	Filter      notify.Filter  `json:"filter"`
+	RatePerMin  int            `json:"rate_per_min"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
 	// SecretKeys tells the frontend which fields are credentials, so it can render
 	// password inputs and a "leave empty to keep unchanged" hint. Declared by the
 	// channel itself (notify.Channel.SecretKeys); the frontend hardcodes no
@@ -73,17 +75,18 @@ func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 		secrets = c.SecretKeys()
 	}
 	return notifyChannelDTO{
-		ID:         ch.ID,
-		Name:       ch.Name,
-		Kind:       ch.Kind,
-		Enabled:    ch.IsEnabled(),
-		Mode:       ch.Mode,
-		Config:     notify.MaskConfig(ch.Kind, cfg),
-		Filter:     notify.ParseFilter(ch.Filter),
-		RatePerMin: ch.RatePerMin,
-		CreatedAt:  ch.CreatedAt,
-		UpdatedAt:  ch.UpdatedAt,
-		SecretKeys: secrets,
+		ConfigError: ch.ConfigError,
+		ID:          ch.ID,
+		Name:        ch.Name,
+		Kind:        ch.Kind,
+		Enabled:     ch.IsEnabled(),
+		Mode:        ch.Mode,
+		Config:      notify.MaskConfig(ch.Kind, cfg),
+		Filter:      notify.ParseFilter(ch.Filter),
+		RatePerMin:  ch.RatePerMin,
+		CreatedAt:   ch.CreatedAt,
+		UpdatedAt:   ch.UpdatedAt,
+		SecretKeys:  secrets,
 	}
 }
 
@@ -284,6 +287,29 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An unreadable configuration is only ever replaced by one typed again in
+	// full; switching the channel on or off stays possible without it.
+	if current.ConfigError != "" {
+		if req.Config == nil {
+			if req.Enabled == nil || req.Name != nil || req.Kind != nil || req.Mode != nil || req.Filter != nil || req.RatePerMin != nil {
+				writeErr(w, 400, "the channel configuration is unreadable: enter it again, including every secret")
+				return
+			}
+			if err := pg.SetNotificationChannelEnabled(r.Context(), id, *req.Enabled); err != nil {
+				notifyChannelLookupErr(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"id": id})
+			return
+		}
+		for _, v := range req.Config {
+			if s, ok := v.(string); ok && notify.IsMasked(s) {
+				writeErr(w, 400, "the channel configuration is unreadable: a masked placeholder keeps nothing, enter every secret again")
+				return
+			}
+		}
+	}
+
 	// kind may be changed, but changing the type means the whole set of credential
 	// fields is replaced and cannot be merged with the old config.
 	kind := current.Kind
@@ -431,6 +457,10 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	ch, err := pg.NotificationChannelByID(r.Context(), id)
 	if err != nil {
 		notifyChannelLookupErr(w, err)
+		return
+	}
+	if ch.ConfigError != "" {
+		writeErr(w, 400, "the channel configuration is unreadable: enter it again, including every secret")
 		return
 	}
 	channel, ok := notify.Get(ch.Kind)

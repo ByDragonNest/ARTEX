@@ -104,6 +104,31 @@ func TestHealthReportsIsolation(t *testing.T) {
 	}
 }
 
+// The web UI warns about the files the startup migration skipped from GET /api/health.
+func TestHealthReportsSkippedHardLinks(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	s := &Server{jwtKey: key}
+	WithExecPrivilege(ExecPrivilege{SkippedHardLinks: &SkippedHardLinks{Count: 2, Dirs: []string{"tasks/1/main"}, Paths: []string{"/data/a"}}})(s)
+
+	w := httptest.NewRecorder()
+	s.health(w, httptest.NewRequest("GET", "/api/health", nil))
+	if got := strings.TrimSpace(w.Body.String()); got != `{"ok":true}` {
+		t.Fatalf("no token: %s, want nothing", got)
+	}
+
+	tok, err := signJWT(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/api/health", nil)
+	r.Header.Set("Authorization", "Bearer "+tok)
+	w = httptest.NewRecorder()
+	s.health(w, r)
+	if want := `"skipped_hard_links":{"count":2,"dirs":["tasks/1/main"]}`; !strings.Contains(w.Body.String(), want) {
+		t.Fatalf("signed in: %s, want %s", w.Body.String(), want)
+	}
+}
+
 // With the drop disabled (the server is not root, -exec-uid=-1, or no credentials
 // on this platform) the self-test reports isolation as unavailable.
 func TestIsolationSelfTestUnavailableWithoutDrop(t *testing.T) {

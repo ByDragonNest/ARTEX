@@ -5,9 +5,8 @@ description: "Invoke when recording, reporting, or verifying a vulnerability fin
 
 # Finding evidence (keep the receipts)
 
-ARTEX separates **facts** from **findings** and requires proof. Read
-`docs/vulnerability-traffic-evidence.md`. Use the standing finding-quality gates and the
-**adversarial gate** in your system prompt; nothing here overrides scope/authorization, the
+ARTEX separates **facts** from **findings** and requires proof. Use the standing
+finding-quality gates and the **adversarial gate** in your system prompt; nothing here overrides scope/authorization, the
 `intercept`/`guard` approval layer, or target safety. A reported issue is **not** a confirmed
 vulnerability until proven.
 
@@ -37,7 +36,10 @@ vulnerability until proven.
   order preserved, `note`. `proof`/`verification` for what proves it; `baseline` for before-state.
   Can pass `traffic_refs` on `report_finding`, or `evidence_hint_id` (local hint only; inherited
   evidence read-only cannot bind). Binding captures the **exact raw request/response**,
-  content-addressed + verified; any failure rolls back the whole finding/binding.
+  content-addressed + verified; any failure rolls back the whole finding/binding. A binding
+  marked `invalid` is not proof (someone else's exchange is also withheld); one marked `unchecked`
+  (origin no longer checkable) is withheld until the operator assigns the exchange to the task; it
+  keeps a verified finding verified but verifies no new one.
 - **`get_finding_traffic`** re-read bindings + **`evidence_version`**. Re-check `version` before
   editing; conflicts = **`ErrEvidenceConflict`**; refetch and retry. Don't edit snapshots.
 - **`update_finding_report`** writes the detailed report; **`evidence_quotes` must be exact lines
@@ -45,10 +47,15 @@ vulnerability until proven.
   Pass current **`evidence_version`**; report version resets on evidence change
   (`report_evidence_version`); `ReportStale` → re-write. Set **PoE level** + **verification**
   honestly. `update_finding_report` is not `report_finding`; it does not create evidence.
-- **`docs/vulnerability-traffic-evidence.md`:** no fabricated evidence; `traffic_refs` reference
-  must point at complete captured traffic; rewritten-by-proxy provenance preserved; snapshot id =
-  hash of exact bytes + metadata; fail on mismatch. **Rewritten requests are not target truth**;
-  prefer target's recorded response.
+- **No fabricated evidence.** Every id in `traffic_refs` must be a real capture with complete
+  bodies; one bad id rolls back the whole operation. Never guess a `traffic_id`, and do not probe
+  the target again just to get a capture. **Rewritten requests are not target truth**; prefer the
+  target's recorded response.
+- **Binding is optional.** For non-HTTP findings, or when no exact capture exists, omit the refs:
+  keep the command output and logs as evidence and note why nothing is bound.
+- **Two ids.** `get_finding_traffic` takes the standalone `finding_id`; `update_finding_report`
+  takes the exploration node id (`finding_node_id`). Read long bodies in segments (`binding_id`,
+  `side=request|response`, `offset`, `length` up to 8192 bytes).
 
 ## Prove goals (don't self-certify)
 
@@ -71,8 +78,9 @@ vulnerability until proven.
 ## Retest / verify
 
 Use **`retester`** for confirmed findings. Re-run original repro under original or fixed conditions;
-preserve original evidence/reports; verdict enum is `reproduced` / `fixed` / `inconclusive`. Move to
-`fixed` only on evidence. Don't discard prior evidence. `retests`, `finding_retests`.
+preserve original evidence/reports; verdict enum is `reproduced` / `fixed` / `inconclusive`. A
+`fixed` verdict is only a proposal, which the operator confirms; a target that did not answer is
+`inconclusive`. Don't discard prior evidence. `retests`, `finding_retests`.
 
 ## Discipline
 
@@ -81,4 +89,3 @@ preserve original evidence/reports; verdict enum is `reproduced` / `fixed` / `in
 - **No fabrication.** No invented ids, quotes, CVEs, versions, impacts, or successful output.
   State uncertainty; `unverified` when you can't check; use `inconclusive` for uncertain retests.
 - **Scope.** Stay in authorized task scope; `third_party_intel` ≠ asset/scope; don't promote.
-- **`docs/vulnerability-traffic-evidence.md`, `docs/ARCHITECTURE.md`, `docs/SANDBOX.md`.**

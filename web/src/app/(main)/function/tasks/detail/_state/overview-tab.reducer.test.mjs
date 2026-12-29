@@ -1,4 +1,4 @@
-import { initialOverviewTabState, overviewTabReducer } from "./overview-tab.reducer.ts";
+import { initialOverviewTabState, isRerunnable, overviewTabReducer } from "./overview-tab.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -57,4 +57,30 @@ test("opening a new waiver cell clears any prior frontierWaive error and closing
   const closed = reduce([{ type: "frontierWaiveClosed" }], reopened);
   assert.equal(closed.frontierWaive.cell, null);
   assert.equal(closed.frontierWaive.reason, "");
+});
+
+test("a budget-cut intent can be re-run like a blocked one, an ordinary exhausted one cannot", () => {
+  const intents = [
+    { id: "1", state: "blocked" },
+    { id: "2", state: "exhausted", cut_by_budget: true },
+    { id: "3", state: "exhausted" },
+  ];
+  assert.deepEqual(
+    intents.filter(isRerunnable).map((i) => i.id),
+    ["1", "2"],
+  );
+  const state = { ...initialOverviewTabState, data: { ...initialOverviewTabState.data, intents } };
+
+  const all = reduce([{ type: "blockedIntentsRerun" }], state);
+  assert.deepEqual(
+    all.data.intents.map((i) => i.state),
+    ["open", "open", "exhausted"],
+  );
+  assert.equal(all.data.intents.some(isRerunnable), false);
+
+  const one = reduce([{ type: "intentRerun", id: "2" }], state);
+  assert.deepEqual(
+    one.data.intents.filter(isRerunnable).map((i) => i.id),
+    ["1"],
+  );
 });

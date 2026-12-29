@@ -26,8 +26,9 @@ func envInt(name string, def int) int {
 
 func main() {
 	taskID := strings.TrimSpace(os.Getenv("ARTEX_TASK_ID"))
-	domains := sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_DOMAINS"))
-	cidrs := sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_CIDRS"))
+	// The runner fills one of the two sets of scope variables.
+	domains := append(sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_DOMAINS")), sandbox.ParseCSV(os.Getenv(sandbox.EnvEgressDomains))...)
+	cidrs := append(sandbox.ParseCSV(os.Getenv("ARTEX_SCOPE_CIDRS")), sandbox.ParseCSV(os.Getenv(sandbox.EnvEgressCIDRs))...)
 	httpPort := envInt("ARTEX_PROXY_PORT", sandbox.DefaultProxyPort)
 	socksPort := envInt("ARTEX_SOCKS_PORT", sandbox.DefaultSocksPort)
 	logPath := strings.TrimSpace(os.Getenv("ARTEX_EGRESS_LOG_PATH"))
@@ -41,6 +42,22 @@ func main() {
 	policy, err := sandbox.NewEgressPolicy(taskID, domains, cidrs, logger)
 	if err != nil {
 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
+	}
+	policy.ExactDomains = sandbox.ParseCSV(os.Getenv(sandbox.EnvEgressExactDomains))
+	routeMode := "direct"
+	route, err := sandbox.EgressRouteFromEnv(os.LookupEnv)
+	if err != nil {
+		log.Fatalf("[egress-proxy] invalid global proxy: %v", err)
+	}
+	if route != nil {
+		policy.Route, routeMode = route, "proxy"
+		for _, c := range sandbox.ParseCSV(os.Getenv(sandbox.EnvEgressProxyForbidden)) {
+			pfx, err := netip.ParsePrefix(c)
+			if err != nil {
+				log.Fatalf("[egress-proxy] invalid %s entry %q: %v", sandbox.EnvEgressProxyForbidden, c, err)
+			}
+			policy.ProxyForbidden = append(policy.ProxyForbidden, pfx.Masked())
+		}
 	}
 	// Ranges no scope may open, set by both backends (loopback, link-local,
 	// metadata; cluster ranges, or the Docker networks and bridge gateways).
@@ -104,7 +121,7 @@ func main() {
 
 	httpAddr := fmt.Sprintf(":%d", httpPort)
 	socksAddr := fmt.Sprintf(":%d", socksPort)
-	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d adb=%d adb_serial=%t", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny), len(policy.ADBEndpoints), policy.ADBSerial != "")
+	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d never=%d deny=%d adb=%d adb_serial=%t exact=%d route=%s", taskID, httpAddr, socksAddr, len(domains), len(cidrs), len(policy.Never), len(deny), len(policy.ADBEndpoints), policy.ADBSerial != "", len(policy.ExactDomains), routeMode)
 	if err := proxy.ListenAndServe(ctx, httpAddr, socksAddr); err != nil {
 		log.Fatalf("[egress-proxy] failed: %v", err)
 	}

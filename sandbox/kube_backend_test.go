@@ -514,7 +514,8 @@ func TestKubeStaleKillSparesNewWorker(t *testing.T) {
 			defer wg.Done()
 			if i%2 == 0 {
 				_ = b.Kill(ctx, "t1")
-			} else if _, err := b.Exec(ctx, "t1", execReq("true")); err != nil {
+			} else if _, err := b.Exec(ctx, "t1", execReq("true")); err != nil && !errors.Is(err, ErrNotFound) {
+				// ErrNotFound: an exec waiting across a Kill does not run.
 				t.Error(err)
 			}
 		}()

@@ -60,8 +60,9 @@ var noTargetTools = strSet(
 //
 // WebFetch names its target exactly. The command tools are read with the
 // command-string rules: URLs with a scheme, IP literals, IP:port, host:port and
-// CIDR. A bare host name is not a target there, because a file name such as
-// x.py is a valid host name. Every other tool that is not known to have no
+// CIDR. A bare host name is a target only in the position where a network
+// program reads a host (target_names.go), because a file name such as x.py is a
+// valid host name. Every other tool that is not known to have no
 // target has each string of its input read with the same rules. This is what
 // the model declared: a command can hide its target, and the process resolves
 // names on its own. The gate detects a declared target; it does not prevent an
@@ -119,6 +120,9 @@ func extractDeclared(toolName string, input []byte) targetList {
 		}
 	default:
 		out.scanStrings(input)
+		if strings.HasPrefix(toolName, "mcp__") {
+			out.scanMCPFields(input) // the targets of a scan are often bare names
+		}
 	}
 	return out
 }
@@ -169,6 +173,9 @@ type targetList struct {
 	targets []Target
 	seen    map[Target]bool
 	urls    []string // the URLs that name a target, as written
+	// nonHTTP marks the targets only a program that does not speak HTTP names.
+	// It stays outside Target, which is a map key.
+	nonHTTP map[Target]bool
 }
 
 func (l *targetList) add(t Target) {

@@ -289,7 +289,7 @@ func TestRewriteAppliedRecordsOriginals(t *testing.T) {
 
 	h := "127.0.0.1"
 	for term, found := range map[string]bool{"client body": true, "target body": true, "rewritten request": false, "REWRITTEN-RESPONSE": false, "/rewritten": false} {
-		rows, err := tr.query(h, "", term, 0, 10)
+		rows, err := tr.query(context.Background(), h, "", term, 0, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,6 +305,7 @@ func TestRewriteAppliedRecordsOriginals(t *testing.T) {
 // toolText runs one of the traffic agent tools and returns its text.
 func toolText(t *testing.T, tr *Traffic, name, input string) string {
 	t.Helper()
+	asTask1(t, tr)
 	for _, tool := range tr.Tools() {
 		if tool.Name() != name {
 			continue
@@ -502,21 +503,25 @@ func TestRewriteRequestErrorKeepsInterception(t *testing.T) {
 	protoErr := errors.New("http2: protocol error")
 
 	f := withID(newFlow("rw.example", "GET", "/", nil, nil), 1)
+	f.Request.URL.Scheme = "https"
+	tr.flowHosts.Store(keyOf(f), "rw.example")
 	s.Request(f)
 	if f.Request.Header.Get("X-A") != "1" {
 		t.Fatal("request not rewritten")
 	}
 	s.RequestError(f, protoErr)
-	if _, flagged := tr.pass.Load("rw.example"); flagged {
+	if tr.tunneling("rw.example", "") {
 		t.Fatal("a rewritten request flagged its host for passthrough")
 	}
 	if e, ok := errs.Get(9); !ok || e.Class != rewrite.ErrClassTransport {
 		t.Fatalf("last error %+v %v", e, ok)
 	}
 	g := withID(newFlow("plain.example", "GET", "/", nil, nil), 2)
+	g.Request.URL.Scheme = "https" // HTTP/2 is only ever spoken over TLS
+	tr.flowHosts.Store(keyOf(g), "plain.example")
 	s.Request(g)
 	s.RequestError(g, protoErr)
-	if _, flagged := tr.pass.Load("plain.example"); !flagged {
+	if !tr.tunneling("plain.example", "") {
 		t.Fatal("an unrewritten request no longer flags its host")
 	}
 	if e, tb := tr.snaps.counts(); e != 0 || tb != 0 {
@@ -946,8 +951,8 @@ func TestRewriteSinkRecoverKeepsFlow(t *testing.T) {
 
 // --- 5 MiB passthrough -------------------------------------------------------
 
-// StreamResponseModifier hands back the reader it got, nil included, and is
-// nil-safe.
+// StreamResponseModifier hands back the reader it got for a flow that is not
+// streamed, nil included, and is nil-safe.
 func TestStreamResponseModifierPassThrough(t *testing.T) {
 	tr, _ := openTraffic(t)
 	s := tr.proxy.Addons[0].(*sink)
@@ -961,6 +966,7 @@ func TestStreamResponseModifierPassThrough(t *testing.T) {
 	if n, _ := tr.snaps.counts(); n != 0 || tr.RewriteStats().LargeResponses != 1 {
 		t.Fatal("the slot of a streamed response was not released and counted")
 	}
+	f.Stream = false
 	r := strings.NewReader("x")
 	if out := s.StreamResponseModifier(f, r); out != io.Reader(r) {
 		t.Fatal("the reader was replaced")
@@ -974,7 +980,8 @@ func TestStreamResponseModifierPassThrough(t *testing.T) {
 }
 
 // A rewritten request whose response reaches 5 MiB: the response reaches the
-// client intact, nothing is recorded, the slot is released and counted.
+// client intact, the exchange is recorded incomplete, the slot is released and
+// counted.
 func TestRewriteLargeResponsePassedThrough(t *testing.T) {
 	big := bytes.Repeat([]byte("0123456789abcdef"), (libraryStreamBody/16)+1024)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -991,9 +998,13 @@ func TestRewriteLargeResponsePassedThrough(t *testing.T) {
 	if resp.StatusCode != 200 || !bytes.Equal(body, big) {
 		t.Fatalf("status %d, %d bytes, intact=%v", resp.StatusCode, len(body), bytes.Equal(body, big))
 	}
-	waitFor(t, "large response counted", func() bool { return tr.RewriteStats().LargeResponses == 1 })
-	if n, tb := tr.snaps.counts(); n != 0 || tb != 0 || countRows(t, tr, "exchanges") != 0 {
-		t.Fatal("slot kept or exchange recorded")
+	waitFor(t, "large exchange recorded", func() bool { return countRows(t, tr, "exchanges") == 1 })
+	var incomplete, respLen int
+	if err := tr.DB().QueryRow(`SELECT incomplete, resp_len FROM exchanges`).Scan(&incomplete, &respLen); err != nil || incomplete != 1 || respLen != len(big) {
+		t.Fatalf("incomplete=%d resp_len=%d %v", incomplete, respLen, err)
+	}
+	if n, tb := tr.snaps.counts(); n != 0 || tb != 0 || tr.RewriteStats().LargeResponses != 1 {
+		t.Fatal("slot kept or not counted")
 	}
 }
 

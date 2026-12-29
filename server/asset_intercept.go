@@ -49,7 +49,11 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, rule)
+	var rev *revocation
+	if req.Enabled && networkRuleKind(req.Kind) {
+		rev = s.revokeAllEgress(s.operatorName(r), "global block rule added")
+	}
+	writeJSON(w, 200, withRevocation(rule, rev))
 }
 
 func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +80,9 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, rule)
+	rev := s.revokeAllEgress(s.operatorName(r), "global block rule changed")
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(rule, rev))
 }
 
 func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +99,7 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.reopenClosed()
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -117,10 +124,27 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+	// Block rules only: switching one off widens.
+	var rev *revocation
+	if req.Enabled {
+		rev = s.revokeAllEgress(s.operatorName(r), "global block rule switched on")
+	}
+	s.reopenClosed()
+	writeJSON(w, 200, withRevocation(map[string]any{"ok": true, "enabled": req.Enabled}, rev))
 }
 
 // --- helpers ---
+
+// networkRuleKind reports a rule kind that reaches the sandbox proxy. URL and
+// fuzzy-IP rules are applied to tool calls only, so they do not stop commands
+// already running.
+func networkRuleKind(kind string) bool {
+	switch kind {
+	case "exact_domain", "domain_suffix", "fuzzy_domain", "exact_ip", "cidr":
+		return true
+	}
+	return false
+}
 
 type assetInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`

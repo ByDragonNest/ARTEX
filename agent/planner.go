@@ -135,6 +135,9 @@ func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
 
+// ReadsConstraints reports whether this planner's rounds need the task constraints.
+func (p *Planner) ReadsConstraints() bool { return p.wantConstraints() }
+
 // todoFor returns the task's persistent planning todo store, creating it on first
 // use. Shared across all of this task's planner wake-ups.
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
@@ -227,6 +230,8 @@ func plannerGoalAnchor(goal, constraints string) string {
 //	            recorded reason). The goal is settled without verified agent
 //	            evidence by explicit operator decision; do not dispatch new
 //	            intents for it.
+//	"goal_reopened" — the operator reopened a met goal (Detail = the goal text
+//	            and the ids of the rejected proofs).
 //	"cancelled" — the human deleted intent IntentID (Detail = the deletion reason).
 //	            The intent is stopped (not deleted) and the reason is attached to it
 //	            as a fact.
@@ -234,11 +239,12 @@ func plannerGoalAnchor(goal, constraints string) string {
 //	            an allocation created by this task (IntentID = originating intent
 //	            if known; Detail = server-attributed callback summary; untrusted).
 //	"hint"    — one add_hint call added one OR MORE hints (Hints = the hint texts;
-//	            HintOrigin = who wrote them: "human" via the main agent,
+//	            HintOrigin = who wrote them: "mainagent" for the main-agent chat,
 //	            "orchestrator" for cross-task orchestration, otherwise an agent name).
 type TriggerEvent struct {
 	Kind             string
 	IntentID         int64
+	FindingNodeID    int64 // Kind=="finding" only: the finding's exploration node
 	ResultActivityID int64 // Kind=="done" only: exact result activity of this completion (0 = use latest)
 	Detail           string
 	Summary          string   // Kind=="cancelled" only: the intent summary captured before deletion (after a real delete the node no longer exists and can't be looked up)
@@ -249,15 +255,28 @@ type TriggerEvent struct {
 	// HintOrigin is the writer of the hints (Kind=="hint" only): the origin stored
 	// on the hint nodes. Empty when unknown.
 	HintOrigin string
+	Omitted    *OmittedTriggers // Kind=="omitted" only: older events summarised at the queue limit
+}
+
+// OmittedTriggers summarises the oldest events of a full trigger queue. It holds
+// ids and counts only; what the events said is in the exploration graph.
+type OmittedTriggers struct {
+	Intents   []int64 // completed intents
+	Findings  []int64 // finding nodes
+	Callbacks int     // out-of-band DNSLog callbacks
+	Other     int     // hints and other notices
 }
 
 // hintAuthor names the writer of a hint for the planner, from its stored origin.
-// Only the main-agent chat writes as "human"; the other writers are named as
-// what they are, so an agent-written hint is not read as an operator instruction.
+// Only the operator is "human"; the other writers, the main agent included, are
+// named as what they are, so an agent-written hint is not read as an operator
+// instruction.
 func hintAuthor(origin string) string {
 	switch origin {
 	case "human":
-		return "The human (via the main agent)"
+		return "The human"
+	case MainAgentHintOrigin:
+		return "The main agent"
 	case "orchestrator":
 		return "A cross-task orchestration"
 	case WorldModelHintOrigin:
@@ -285,6 +304,11 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 	b.WriteString("\n\n[The actual changes that triggered this round (read here first, then decide whether to add directions)]:")
 	for _, ev := range evs {
 		switch ev.Kind {
+		case "omitted":
+			if o := ev.Omitted; o != nil {
+				b.WriteString(fmt.Sprintf("\n- Older events were summarised because the queue reached its limit: completed intents %s; finding nodes %s; %d out-of-band DNSLog callback(s); %d other notice(s). Read them in the exploration graph before deciding.",
+					nodeRefs(o.Intents), nodeRefs(o.Findings), o.Callbacks, o.Other))
+			}
 		case "goal":
 			if len(ev.Goals) == 1 {
 				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", ev.Goals[0]))
@@ -307,6 +331,8 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
+		case "goal_reopened":
+			b.WriteString(fmt.Sprintf("\n- The operator reopened this goal, proof rejected: %s — it is open again; do not cite the rejected proof, get different evidence.", ev.Detail))
 		case "goal_waived":
 			b.WriteString(fmt.Sprintf("\n- The operator signed off this goal as settled without verified agent evidence: %s — the goal is abandoned by explicit operator decision; re-judge the remaining goals accordingly (no need to dispatch intents for it anymore).", ev.Detail))
 		case "planning_recovery":
@@ -390,6 +416,17 @@ func plannerToolQuery(goal string, triggers []TriggerEvent) string {
 		parts = append(parts, ev.Hints...)
 	}
 	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func nodeRefs(ids []int64) string {
+	if len(ids) == 0 {
+		return "none"
+	}
+	refs := make([]string, len(ids))
+	for i, id := range ids {
+		refs[i] = "#" + strconv.FormatInt(id, 10)
+	}
+	return strings.Join(refs, ", ")
 }
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
@@ -686,6 +723,20 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		}
 		return false, "", fmt.Errorf("%w: exploration store is nil", ErrPlannerEmptyContext)
 	}
+	// Read first, so a round that cannot see the constraints changes nothing. The
+	// final round has only closing tools: it runs and says they were not read.
+	constraints := ""
+	if p.wantConstraints() {
+		if constraints, err = constraintBlock(ts); err != nil {
+			if !taskClockFrom(ctx).Final && !budgetRoundFrom(ctx).WrapUp {
+				return false, "", err
+			}
+			constraints = unreadConstraintsBlock
+			if emit != nil {
+				emit(db.Activity{Worker: "planner", Kind: "text", IsError: true, Summary: "The task constraints could not be read: the final round runs without them, with closing tools only", Detail: err.Error()})
+			}
+		}
+	}
 	rootDesc, rootGoal, _ := ts.Root()
 	effectiveGoal := strings.TrimSpace(goal)
 	if effectiveGoal == "" {
@@ -707,7 +758,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
 	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
-	// runs in a detached goroutine so it never adds latency to this round.
+	// runs in the background, so it never adds latency to this round.
 	// Compactor advances once in Plan, not on an internal retry.
 	tsx := NewToolSet(ts, "planner")
 	if turboFromContext(ctx) && !gateConstantEnvExplicit() {
@@ -718,7 +769,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// The host's finding recorder owns the live capture; prove_goal checks bound
 	// traffic_refs against it. No checker means finding proofs are refused.
 	if c, ok := p.findingRecorder.(TrafficCaptureChecker); ok {
-		tsx.SetTrafficProofChecker(c.TrafficExists)
+		tsx.SetTrafficProofChecker(c.TrafficOwnedBy)
 	}
 	if c, ok := p.findingRecorder.(TaskTrafficCaptureChecker); ok {
 		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
@@ -774,11 +825,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	sysBody := plannerSystemWithMode(goal, p.workDir, taskDir, compactView)
-	constraints := ""
-	if p.wantConstraints() {
-		constraints = constraintBlock(ts)
-		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
-	}
+	sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
 	system, boundary := deferredSystem(sysBody, def)
 	if lessons := frameLessonsBlock(p.lessonsBlock); lessons != "" {
 		system = append(system, strings.TrimPrefix(lessons, "\n\n"))
@@ -791,7 +838,18 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
-	observedProvider := &planningProvider{Provider: p.prov, budget: budgetRound.Meter}
+	maxTurns := p.turnCap(ctx)
+	gate, refusal := newWrapupGate(plannerWrapupTools), PlannerWrapupRefusal
+	if tc.Final || budgetRound.WrapUp {
+		prompt := plannerBudgetWrapup
+		if tc.Final {
+			prompt, refusal = resolveTaskTimeoutWrapup("planner"), PlannerDeadlineWrapup
+		}
+		maxTurns, settle = finalRoundSettlement(maxTurns, prompt)
+		gate = newWrapupGate(plannerFinalTools) // a final round is wrap-up from its first call
+		gate.on.Store(true)
+	}
+	observedProvider := &planningProvider{Provider: wrapupProvider{Provider: p.prov, gate: gate}, budget: budgetRound.Meter}
 	opts := agentcore.Options{
 		Provider:        observedProvider,
 		SystemPrompt:    system,
@@ -815,8 +873,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		BashEnv:               append(proxyEnvForTask(p.proxyAddr, p.proxyCACert, taskID), taskEnv(taskID)), // Bash subcommands go through the proxy + trust its CA by default
 		WorkingDir:            taskDir,                                                                      // the main run directory <workDir>/tasks/<taskID>/main
 		ToolOutputDir:         TaskToolOutputDir(p.workDir, taskID, taskDir),
-		MaxTurns:              p.turnCap(ctx), // 0 = unlimited; clamped by task turn budget and forced wrap-up cap
-		MaxDuration:           maxDur,         // 0=unlimited; with a deadline = time remaining until it
+		MaxTurns:              maxTurns, // 0 = unlimited; clamped by task turn budget and the final-round cap
+		MaxDuration:           maxDur,   // 0=unlimited; with a deadline = time remaining until it
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// Planning todos shared across wake-ups: keep the serial chain across rounds (the session is new; the store isn't).
 		Todos: p.todoFor(ts.ID()),
@@ -835,6 +893,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
 	}
+	opts.Hooks = wrapupHooks{inner: opts.Hooks, gate: gate, refusal: refusal}
 	opts.Hooks = wrapPlannerBudgetHooks(opts.Hooks, budgetRound)
 	opts.Hooks = SpillHooks(opts.Hooks, opts.ToolOutputDir)
 	// The session id is the provider-side identity (session header, usage metering)
@@ -873,6 +932,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// pause / kill / shutdown.
 	input += "\n\n" + planningRoundContract
 	var toolErrors []string
+	gate.prepare(settle, opts.Tools, opts.MaxTurns, maxDur)
 	_, terminal, err := captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if r.Kind == "tool_result" && len(toolErrors) < 4 && (r.IsError || (r.Tool == "add_intent" && strings.Contains(r.Detail, `"errors"`))) {

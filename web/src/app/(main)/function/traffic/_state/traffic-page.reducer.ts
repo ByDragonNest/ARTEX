@@ -70,6 +70,8 @@ export type TrafficHostPicker = {
 export type TrafficInspector = {
   selected: TrafficExchange | null;
   detail: TrafficDetail | null;
+  /** Exchange the detail was requested for; an answer for another one is dropped. */
+  detailID: string | null;
   loading: boolean;
   tab: string;
 };
@@ -90,6 +92,8 @@ export type TrafficPageState = {
   linking: boolean;
   /** Delete confirmation dialog mode; null = closed. */
   deleteMode: DeleteMode | null;
+  /** Hosts the host-scoped confirmation shows and deletes; null until they are listed. */
+  deleteHosts: string[] | null;
   /** Result of the last HAR import, shown until dismissed. */
   harSummary: TrafficHARImportResult | null;
   requests: Requests<TrafficRequestKey>;
@@ -117,10 +121,12 @@ export type TrafficPageAction =
   | { type: "flowsSelectionChanged"; ids: string[]; checked: boolean }
   | { type: "inspectorChanged"; patch: Partial<TrafficInspector> }
   | { type: "detailCleared" }
-  | { type: "detailLoadStarted" }
-  | { type: "detailLoaded"; detail: TrafficDetail }
+  | { type: "detailLoadStarted"; id: string }
+  | { type: "detailLoaded"; id: string; detail: TrafficDetail }
   | { type: "detailLoadFinished" }
   | { type: "deleteRequested"; mode: DeleteMode }
+  | { type: "deleteHostsListed"; hosts: string[] }
+  | { type: "deleteHostDropped"; host: string }
   | { type: "deleteDialogClosed" }
   | { type: "deleteSucceeded"; mode: DeleteMode }
   | { type: "harImportCleared" }
@@ -153,10 +159,11 @@ export function createTrafficPageState(): TrafficPageState {
     pagination: createPagination(DEFAULT_PAGE_SIZE),
     list: { traffic: null, reloadTick: 0 },
     hostPicker: { hosts: [], selected: [], open: false, countSortDirection: "desc" },
-    inspector: { selected: null, detail: null, loading: false, tab: "request" },
+    inspector: { selected: null, detail: null, detailID: null, loading: false, tab: "request" },
     selection: new Set(),
     linking: false,
     deleteMode: null,
+    deleteHosts: null,
     harSummary: null,
     requests: createRequests<TrafficRequestKey>(["delete", "harImport", "harExport"]),
   };
@@ -264,10 +271,14 @@ export function trafficPageReducer(state: TrafficPageState, action: TrafficPageA
     case "inspectorChanged":
       return setSlice(state, "inspector", mergePatch(state.inspector, action.patch));
     case "detailCleared":
-      return { ...state, inspector: { ...state.inspector, tab: "request", detail: null } };
+      return { ...state, inspector: { ...state.inspector, tab: "request", detail: null, detailID: null } };
     case "detailLoadStarted":
-      return { ...state, inspector: { ...state.inspector, tab: "request", loading: true, detail: null } };
+      return {
+        ...state,
+        inspector: { ...state.inspector, tab: "request", loading: true, detail: null, detailID: action.id },
+      };
     case "detailLoaded":
+      if (action.id !== state.inspector.detailID) return state;
       // A WebSocket/SSE exchange opens on its Stream tab.
       return {
         ...state,
@@ -280,14 +291,27 @@ export function trafficPageReducer(state: TrafficPageState, action: TrafficPageA
     case "detailLoadFinished":
       return { ...state, inspector: { ...state.inspector, loading: false } };
     case "deleteRequested":
-      return { ...state, deleteMode: action.mode };
+      // The checked hosts are frozen here; a filter's matches are listed once, below.
+      return {
+        ...state,
+        deleteMode: action.mode,
+        deleteHosts: action.mode === "selected" ? [...state.hostPicker.selected] : null,
+      };
+    case "deleteHostsListed":
+      // Only the first listing counts: a later one could name hosts nobody has seen.
+      return state.deleteMode === "filter" && state.deleteHosts === null
+        ? { ...state, deleteHosts: action.hosts }
+        : state;
+    case "deleteHostDropped":
+      return { ...state, deleteHosts: state.deleteHosts?.filter((host) => host !== action.host) ?? null };
     case "deleteDialogClosed":
-      return { ...state, deleteMode: null };
+      return { ...state, deleteMode: null, deleteHosts: null };
     case "deleteSucceeded":
       return {
         ...state,
         ...reloadedFromFirstPage(state),
         deleteMode: null,
+        deleteHosts: null,
         inspector: { ...state.inspector, selected: null, detail: null },
         // Host-scoped batch and full purge also drop the picker's checked hosts.
         hostPicker: action.mode === "filter" ? state.hostPicker : { ...state.hostPicker, selected: [], open: false },
@@ -304,4 +328,9 @@ export function trafficPageReducer(state: TrafficPageState, action: TrafficPageA
     case "harSummaryDismissed":
       return { ...state, harSummary: null };
   }
+}
+
+/** The loaded messages of this exchange; null while the panel still holds another one's. */
+export function detailOf(inspector: TrafficInspector, id: string | undefined): TrafficDetail | null {
+  return id !== undefined && inspector.detailID === id ? inspector.detail : null;
 }

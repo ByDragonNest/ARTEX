@@ -105,6 +105,8 @@ type DuplicateAnswer struct {
 	DuplicateOf int64
 	// DuplicateOfNode is the exploration node id of DuplicateOf (0 when unknown).
 	DuplicateOfNode int64
+	// DuplicateOfTask is the other task that owns DuplicateOf, 0 when it is this task's.
+	DuplicateOfTask int64
 	Confidence      float64
 }
 
@@ -326,11 +328,16 @@ func (t *ToolSet) triageDuplicate(ctx context.Context, in db.RecordFindingInput)
 		slog.Info("[triage] skip", "client", t.triage != nil, "store", t.ts != nil)
 		return DuplicateAnswer{}, false
 	}
+	// A client that follows the setting can say the check is off.
+	if c, ok := t.triage.(interface{ Off() bool }); ok && c.Off() {
+		return DuplicateAnswer{}, false
+	}
 	nodes, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
 	if err != nil {
 		slog.Warn("[triage] skip: failed to list findings", "nodes", len(nodes), "err", err)
 		return DuplicateAnswer{}, false
 	}
+	nodes = t.ts.DropUnseenFindings(t.taskID, nodes)
 	if len(nodes) == 0 {
 		slog.Info("[triage] skip: no existing findings", "nodes", 0)
 		return DuplicateAnswer{}, false
@@ -362,7 +369,7 @@ func (t *ToolSet) triageDuplicate(ctx context.Context, in db.RecordFindingInput)
 		slog.Info("[triage] skip: no usable existing findings", "nodes", len(nodes))
 		return DuplicateAnswer{}, false
 	}
-	slog.Info("[triage] asking", "existing", len(existing), "candidate", in.Name)
+	slog.Info("[triage] asking", "existing", len(existing))
 	ans, err := t.triage.Duplicate(ctx, TriageCandidate{
 		Name: in.Name, VulnClass: in.VulnClass, Severity: in.Severity, Summary: in.Summary,
 	}, existing)
@@ -388,6 +395,7 @@ func withNodeID(ans DuplicateAnswer, existing []TriageCandidate) DuplicateAnswer
 	for _, e := range existing {
 		if e.FindingID == ans.DuplicateOf {
 			ans.DuplicateOfNode = e.NodeID
+			ans.DuplicateOfTask = e.RelatedTask
 			break
 		}
 	}

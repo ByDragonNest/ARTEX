@@ -15,17 +15,10 @@ import (
 // ChatBridgePush is one pending approval request to push to one chat: the
 // pending request belongs to the task the chat selected.
 type ChatBridgePush struct {
-	ChatID         string
-	ChatType       string
-	PendingID      int64
-	TaskID         string
-	AgentName      string
-	ToolName       string
-	ToolInput      json.RawMessage
-	Reason         string
-	DecisionSource string
-	TargetKey      string // host:port for a target request, "" otherwise
-	CreatedAt      time.Time
+	ChatID    string
+	ChatType  string
+	PendingID int64
+	TaskID    string
 }
 
 // ChatBridgeApprovalsToPush lists pending requests of the tasks chats of kind
@@ -42,8 +35,7 @@ func (d *DB) ChatBridgeApprovalsToPush(ctx context.Context, kind string, allowed
 		return nil, err
 	}
 	rows, err := d.QueryContext(ctx, `
-SELECT c.chat_id, c.chat_type, p.id, p.task_id, p.agent_name, p.tool_name, p.tool_input, p.reason,
-       COALESCE(p.decision_source,''), COALESCE(p.target_key,''), p.created_at
+SELECT c.chat_id, c.chat_type, p.id, p.task_id
 FROM intercept_pending p
 JOIN chat_bridge_chats c ON c.kind=$1 AND p.task_id = c.task_id::text
 WHERE p.status='pending'
@@ -59,11 +51,9 @@ LIMIT $2`, kind, limit, string(chats), groups)
 	var out []ChatBridgePush
 	for rows.Next() {
 		var p ChatBridgePush
-		var input []byte
-		if err := rows.Scan(&p.ChatID, &p.ChatType, &p.PendingID, &p.TaskID, &p.AgentName, &p.ToolName, &input, &p.Reason, &p.DecisionSource, &p.TargetKey, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ChatID, &p.ChatType, &p.PendingID, &p.TaskID); err != nil {
 			return nil, err
 		}
-		p.ToolInput = json.RawMessage(input)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -102,6 +92,23 @@ RETURNING id`, kind, chatID, pendingID, nonceHash, text, expires).Scan(&id)
 func (d *DB) SetChatBridgeApprovalMessage(ctx context.Context, id int64, messageID string) error {
 	_, err := d.ExecContext(ctx, `UPDATE chat_bridge_approvals SET message_id=$2 WHERE id=$1`, id, messageID)
 	return err
+}
+
+// OpenChatBridgeApproval reads the push a press refers to without spending its
+// nonce. It returns nil when the buttons no longer work.
+func (d *DB) OpenChatBridgeApproval(ctx context.Context, kind, chatID, messageID, nonceHash string) (*ChatBridgeApproval, error) {
+	var a ChatBridgeApproval
+	err := d.QueryRowContext(ctx, `
+SELECT id, pending_id, message_text FROM chat_bridge_approvals
+WHERE kind=$1 AND chat_id=$2 AND message_id=$3 AND message_id<>'' AND nonce_hash=$4
+  AND closed_at IS NULL AND expires_at > NOW()`, kind, chatID, messageID, nonceHash).Scan(&a.ID, &a.PendingID, &a.MessageText)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 // UseChatBridgeApproval spends the nonce of a button press. It succeeds once,

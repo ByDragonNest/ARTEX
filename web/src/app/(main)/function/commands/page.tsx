@@ -232,7 +232,9 @@ export default function CommandsPage() {
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {formatShortDateTime(cmd.created_at)}
                       </TableCell>
-                      <TableCell className="text-xs font-mono text-muted-foreground">#{cmd.exploration_id}</TableCell>
+                      <TableCell className="text-xs font-mono text-muted-foreground">
+                        {cmd.task_id ? `#${cmd.task_id}` : "-"}
+                      </TableCell>
                       <TableCell>
                         <Badge variant="outline" className="text-xs font-mono">
                           {cmd.worker || "-"}
@@ -249,7 +251,11 @@ export default function CommandsPage() {
                         </code>
                       </TableCell>
                       <TableCell>
-                        {cmd.is_error ? (
+                        {cmd.output_ambiguous ? (
+                          <Badge variant="outline" className="text-xs">
+                            {t("Unknown")}
+                          </Badge>
+                        ) : cmd.is_error ? (
                           <Badge variant="destructive" className="text-xs">
                             {t("Failed")}
                           </Badge>
@@ -342,7 +348,7 @@ export default function CommandsPage() {
                 <SheetDescription>{formatShortDateTime(selected.created_at)}</SheetDescription>
                 <div className="flex flex-wrap items-center gap-2 pt-2">
                   <Badge variant="outline" className="text-xs font-mono">
-                    #{selected.exploration_id}
+                    {selected.task_id ? `#${selected.task_id}` : "-"}
                   </Badge>
                   <Badge variant="outline" className="text-xs font-mono">
                     {selected.worker || "-"}
@@ -350,7 +356,11 @@ export default function CommandsPage() {
                   <Badge variant="secondary" className="text-xs font-mono">
                     {selected.tool || "-"}
                   </Badge>
-                  {selected.is_error ? (
+                  {selected.output_ambiguous ? (
+                    <Badge variant="outline" className="text-xs">
+                      {t("Unknown")}
+                    </Badge>
+                  ) : selected.is_error ? (
                     <Badge variant="destructive" className="text-xs">
                       {t("Failed")}
                     </Badge>
@@ -379,7 +389,11 @@ export default function CommandsPage() {
                         selected.is_error && "text-red-600 dark:text-red-400",
                       )}
                     >
-                      {selected.output || t("(empty)")}
+                      {selected.output_ambiguous
+                        ? t(
+                            "Output not shown: the model reused this call id, so it cannot be told which result belongs to this call.",
+                          )
+                        : selected.output || t("(empty)")}
                     </pre>
                   </div>
                 </div>

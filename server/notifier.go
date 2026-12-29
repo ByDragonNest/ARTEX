@@ -108,6 +108,9 @@ type Notifier struct {
 	// so a single mutex is enough; a finer-grained structure is not worth it.
 	mu      sync.Mutex
 	buckets map[int64]*notifyBucket
+	// unreadable remembers the channels already reported as unreadable, so the
+	// log is not filled on every tick.
+	unreadable map[int64]bool
 }
 
 // notifyBucket is the token bucket for a single channel.
@@ -156,6 +159,11 @@ func (n *Notifier) step(ctx context.Context) {
 		log.Printf("[notify] failed to fan out events: %v", err)
 		return
 	}
+	if closed, err := n.pg.FailExhaustedDeliveries(ctx); err != nil {
+		log.Printf("[notify] failed to close exhausted deliveries: %v", err)
+	} else if closed > 0 {
+		log.Printf("[notify] %d deliveries closed as failed: %s", closed, db.UnknownOutcomeError)
+	}
 	channels, err := n.pg.ListNotificationChannels(ctx)
 	if err != nil {
 		log.Printf("[notify] failed to read channels: %v", err)
@@ -189,6 +197,19 @@ func (n *Notifier) step(ctx context.Context) {
 // happens. The refund only returns tokens taken in this same round, so the
 // per-minute limit still holds.
 func (n *Notifier) stepChannel(ctx context.Context, ch *db.NotificationChannel, baseURL string, now time.Time) {
+	// Before anything is claimed: nothing is sent from a partial configuration,
+	// and the deliveries stay pending without using an attempt.
+	if ch.ConfigError != "" {
+		if !n.unreadable[ch.ID] {
+			if n.unreadable == nil {
+				n.unreadable = map[int64]bool{}
+			}
+			n.unreadable[ch.ID] = true
+			log.Printf("[notify] channel %d skipped: %s", ch.ID, ch.ConfigError)
+		}
+		return
+	}
+	delete(n.unreadable, ch.ID)
 	if ch.Mode == db.NotifyModeDigest {
 		tokens, claimLimit := digestTickPlan()
 		taken := n.takeTokens(ch.ID, ch.RatePerMin, tokens, now)
@@ -530,7 +551,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		FindingID:  snap.FindingID,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
-		Severity:   snap.Severity,
+		Severity:   chatSeverity(snap.Severity),
 		Summary:    snap.Summary,
 		Assets:     assets,
 		FromStatus: snap.FromStatus,

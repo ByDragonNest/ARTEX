@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -134,41 +132,47 @@ func TestTurboOffTargetWaitsForOperator(t *testing.T) {
 	}
 }
 
-// B. Gate on, Turbo on: the declared target passes without an operator, the
-// row and the pin record turbo, and nothing else is created.
-func TestTurboAcceptsTargetAndPins(t *testing.T) {
+// B. D-10: gate on, Turbo on: a target is a person's decision. It waits like
+// without Turbo and nothing is pinned, for a new target and for a pinned name
+// whose address changed.
+func TestTurboLeavesTargetsToOperator(t *testing.T) {
 	d := targetTestDB(t)
 	ic, res := pgGate(t, d)
-	scope, _, _ := turboScope(t, d, ic, time.Minute, true)
+	scope, _, _ := turboScope(t, d, ic, 150*time.Millisecond, true)
 	ctx := WithTargetScope(WithTaskContext(context.Background(), scope.TaskID, "work#1", nil), scope)
 	res.set("app.example.com", "203.0.113.7")
 	before := turboCounts(t, d)
 	input := fetchInput("https://app.example.com/")
 
-	reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
-	if out.Code != "" || len(reqs) != 1 {
-		t.Fatalf("check: %+v %+v, want one unpinned target", reqs, out)
+	waits := func() int64 {
+		t.Helper()
+		reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
+		if out.Code != "" || len(reqs) != 1 {
+			t.Fatalf("check: %+v %+v, want one unpinned target", reqs, out)
+		}
+		got := result(t, request(ctx, ic, scope, nil, reqs...))
+		if got.Code != TargetApprovalPending || got.PendingID == 0 {
+			t.Fatalf("turbo call: %+v, want %s", got, TargetApprovalPending)
+		}
+		if row, err := d.GetInterceptPending(got.PendingID); err != nil || row == nil || row.Status != "pending" || row.DecidedBy != "" {
+			t.Fatalf("row = %+v, %v; want pending", row, err)
+		}
+		return got.PendingID
 	}
-	got := promptResult(t, func() <-chan TargetResult {
-		ch := make(chan TargetResult, 1)
-		go func() { ch <- ic.RequestTargets(ctx, scope, "WebFetch", input, reqs, nil) }()
-		return ch
-	}())
-	if got.Code != "" {
-		t.Fatalf("turbo call: %+v, want it to pass", got)
+	id := waits()
+	if p := pins(t, d, scope); len(p) != 0 {
+		t.Fatalf("pins = %+v, want none", p)
 	}
-	row := detailOf(t, d, onlyTargetRow(t, d, scope))
-	assertTurboRow(t, row, scope.TaskID)
-	if len(row.Audit.Targets) != 1 || row.Audit.Targets[0].Outcome != "pinned" {
-		t.Fatalf("targets = %+v, want the target pinned", row.Audit.Targets)
+	if err := ic.Decide(id, true, "ARTEX", "198.51.100.9"); err != nil {
+		t.Fatal(err)
 	}
-	p := pins(t, d, scope)
-	if len(p) != 1 || p[0].Status != db.TargetPinActive || p[0].DecidedBy != db.DecidedByTurbo || p[0].DecidedFrom != "" ||
-		!slices.Equal(p[0].PinnedIPs, []string{"203.0.113.7"}) || p[0].InterceptID == nil || *p[0].InterceptID != row.ID {
-		t.Fatalf("pins = %+v, want one active pin decided by turbo", p)
-	}
-	if reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input); out.Code != "" || len(reqs) != 0 {
-		t.Fatalf("next check: %+v %+v, want nothing unpinned", reqs, out)
+	// The same name now answers elsewhere: the pin does not cover it, and Turbo
+	// does not extend it.
+	res.set("app.example.com", "203.0.113.99")
+	ic.SetResolver(res)
+	waits()
+	if p := pins(t, d, scope); len(p) != 1 || p[0].DecidedBy != "ARTEX" {
+		t.Fatalf("pins = %+v, want the operator's pin only", p)
 	}
 	if after := turboCounts(t, d); after != before {
 		t.Fatalf("counts changed: before %s, after %s", before, after)
@@ -198,118 +202,8 @@ func TestTurboBlockRuleRefusesAtCheck(t *testing.T) {
 	}
 }
 
-// C2. A name nothing approved, which resolves on acceptance to an address a
-// block rule refuses: the call ends blocked, the row is denied by the system,
-// nothing is pinned.
-func TestTurboNameResolvingToBlockedAddressIsDenied(t *testing.T) {
-	d := targetTestDB(t)
-	ic, res := pgGate(t, d)
-	scope, _, taskID := turboScope(t, d, ic, time.Minute, true)
-	if _, err := d.Assets().CreateTaskInterceptRule(taskID, "block", "cidr", "10.0.0.0/8", "turbo test", true); err != nil {
-		t.Fatal(err)
-	}
-	ctx := WithTargetScope(context.Background(), scope)
-	res.set("evil.example.com", "10.0.0.5")
-	input := fetchInput("https://evil.example.com/")
-	reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
-	if out.Code != "" || len(reqs) != 1 || len(reqs[0].ResolvedIPs) != 0 || res.total() != 0 {
-		t.Fatalf("check: %+v %+v after %d lookups, want one request by name", reqs, out, res.total())
-	}
-	ch := make(chan TargetResult, 1)
-	go func() { ch <- ic.RequestTargets(ctx, scope, "WebFetch", input, reqs, nil) }()
-	got := promptResult(t, ch)
-	if got.Code != TargetRuleBlocked {
-		t.Fatalf("turbo call: %+v, want %s", got, TargetRuleBlocked)
-	}
-	row := detailOf(t, d, onlyTargetRow(t, d, scope))
-	if row.Status != "denied" || row.DecidedBy != "system" || row.Audit.EffectiveAction != "deny" {
-		t.Fatalf("row = %+v audit=%+v; want denied by the system", row.InterceptPending, row.Audit)
-	}
-	if p := pins(t, d, scope); len(p) != 0 {
-		t.Fatalf("pins = %+v, want none", p)
-	}
-}
-
-// C3. A name nothing approved, which does not exist (#1196): Turbo's acceptance
-// closes the row as denied by the system, and the call ends with
-// TargetResolveFailed whether it does not wait, waits, or is waiting when
-// Turbo is switched on.
-func TestTurboNameThatDoesNotExistFailsToResolve(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		wait     time.Duration
-		turboOff bool
-	}{
-		{"no wait", 0, false},
-		{"wait", time.Minute, false},
-		{"switched on mid-wait", time.Minute, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := targetTestDB(t)
-			ic, res := pgGate(t, d)
-			scope, flag, taskID := turboScope(t, d, ic, tc.wait, !tc.turboOff)
-			ctx := WithTargetScope(context.Background(), scope)
-			res.errs["gone.example.com"] = &net.DNSError{Err: "no such host", Name: "gone.example.com", IsNotFound: true}
-			input := fetchInput("https://gone.example.com/")
-			reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
-			if out.Code != "" || len(reqs) != 1 {
-				t.Fatalf("check: %+v %+v, want one request by name", reqs, out)
-			}
-			ch := make(chan TargetResult, 1)
-			go func() { ch <- ic.RequestTargets(ctx, scope, "WebFetch", input, reqs, nil) }()
-			if tc.turboOff {
-				id := oneOpenRow(t, d, scope)
-				eventually(t, "the call to wait", func() bool { return waiters(ic, id) == 1 })
-				switchTurbo(t, d, taskID, flag, true)
-			}
-			if got := result(t, ch); got.Code != TargetResolveFailed {
-				t.Fatalf("turbo call: %+v, want %s", got, TargetResolveFailed)
-			}
-			row := detailOf(t, d, onlyTargetRow(t, d, scope))
-			if row.Status != "denied" || row.DecidedBy != "system" || row.Audit.EffectiveAction != "deny" {
-				t.Fatalf("row = %+v audit=%+v; want denied by the system", row.InterceptPending, row.Audit)
-			}
-			if p := pins(t, d, scope); len(p) != 0 {
-				t.Fatalf("pins = %+v, want none", p)
-			}
-		})
-	}
-}
-
-// C4. A lookup that fails for a reason that may pass, such as a timeout, when
-// Turbo is switched on mid-wait: the row stays open and the call keeps waiting
-// for a human.
-func TestTurboLookupTimeoutMidWaitKeepsWaiting(t *testing.T) {
-	d := targetTestDB(t)
-	ic, res := pgGate(t, d)
-	scope, flag, taskID := turboScope(t, d, ic, time.Minute, false)
-	ctx := WithTargetScope(context.Background(), scope)
-	res.errs["slow.example.com"] = &net.DNSError{Err: "i/o timeout", Name: "slow.example.com", IsTimeout: true}
-	input := fetchInput("https://slow.example.com/")
-	reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
-	if out.Code != "" || len(reqs) != 1 {
-		t.Fatalf("check: %+v %+v, want one request by name", reqs, out)
-	}
-	ch := make(chan TargetResult, 1)
-	go func() { ch <- ic.RequestTargets(ctx, scope, "WebFetch", input, reqs, nil) }()
-	id := oneOpenRow(t, d, scope)
-	eventually(t, "the call to wait", func() bool { return waiters(ic, id) == 1 })
-	switchTurbo(t, d, taskID, flag, true)
-	eventually(t, "the lookup on acceptance", func() bool { return res.lookups("slow.example.com") > 0 })
-	stillWaiting(t, ch)
-	if s := detailOf(t, d, id).Status; s != "pending" {
-		t.Fatalf("row after a failed lookup = %s, want pending", s)
-	}
-	if err := ic.Decide(id, false, "ARTEX", "198.51.100.9"); err != nil {
-		t.Fatal(err)
-	}
-	if got := result(t, ch); got.Code != TargetDenied {
-		t.Fatalf("call after the operator denied: %+v, want %s", got, TargetDenied)
-	}
-}
-
-// D. Mid-run on: a target call and a classic ask that already wait are
-// accepted on their next poll once Turbo is switched on.
+// D. Mid-run on: a classic ask that already waits is accepted on its next poll
+// once Turbo is switched on; a waiting target call keeps waiting.
 func TestTurboSwitchedOnAcceptsWaitingCalls(t *testing.T) {
 	d := targetTestDB(t)
 	ic, _ := pgGate(t, d)
@@ -326,47 +220,44 @@ func TestTurboSwitchedOnAcceptsWaitingCalls(t *testing.T) {
 	askStillWaiting(t, asked)
 
 	switchTurbo(t, d, taskID, flag, true)
-	if got := result(t, call); got.Code != "" {
-		t.Fatalf("waiting target call after the switch: %+v, want it to pass", got)
-	}
-	assertTurboRow(t, detailOf(t, d, id), scope.TaskID)
 	if !boolResult(t, asked, 20*time.Second) {
 		t.Fatal("the waiting ask was refused after the switch")
 	}
 	assertTurboRow(t, detailOf(t, d, classic), scope.TaskID)
+	stillWaiting(t, call)
+	if err := ic.Decide(id, false, "ARTEX", "198.51.100.9"); err != nil {
+		t.Fatal(err)
+	}
+	if got := result(t, call); got.Code != TargetDenied {
+		t.Fatalf("target call after the operator denied: %+v", got)
+	}
 }
 
-// E. Mid-run off: what Turbo decided stays; a new target waits again.
+// E. Mid-run off: what Turbo decided stays; a new ask waits again.
 func TestTurboSwitchedOffStopsDecisions(t *testing.T) {
 	d := targetTestDB(t)
 	ic, _ := pgGate(t, d)
-	scope, flag, taskID := turboScope(t, d, ic, 150*time.Millisecond, true)
-	ctx := WithTargetScope(context.Background(), scope)
-	if got := result(t, request(ctx, ic, scope, nil, target("one.example.com", 443, "203.0.113.7"))); got.Code != "" {
-		t.Fatalf("first target under turbo: %+v", got)
+	scope, flag, taskID := turboScope(t, d, ic, time.Minute, true)
+	ctx := WithTargetScope(WithTaskContext(context.Background(), scope.TaskID, "work#1", nil), scope)
+	ask := Decision{Action: "ask", Message: "classic ask"}
+	if !boolResult(t, handleAsk(ctx, ic, ask, "Bash", bashInput("id")), 5*time.Second) {
+		t.Fatal("the turbo ask was refused")
 	}
-	first := onlyTargetRow(t, d, scope)
+	var first int64
+	if err := d.QueryRow(`SELECT id FROM intercept_pending WHERE task_id=$1 AND target_key IS NULL`, scope.TaskID).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
 	firstRow := detailOf(t, d, first)
 	assertTurboRow(t, firstRow, scope.TaskID)
-	firstPins := pins(t, d, scope)
-	if len(firstPins) != 1 {
-		t.Fatalf("pins = %+v, want one", firstPins)
-	}
 
 	switchTurbo(t, d, taskID, flag, false)
-	got := result(t, request(ctx, ic, scope, nil, target("two.example.com", 443, "203.0.113.8")))
-	if got.Code != TargetApprovalPending || got.PendingID == 0 {
-		t.Fatalf("second target after the switch off: %+v, want %s", got, TargetApprovalPending)
-	}
-	if row, err := d.GetInterceptPending(got.PendingID); err != nil || row == nil || row.Status != "pending" || row.DecidedBy != "" {
-		t.Fatalf("second row = %+v, %v; want pending, undecided", row, err)
+	ask.TimeoutEnabled, ask.TimeoutSeconds, ask.TimeoutAction = true, 1, "deny"
+	if boolResult(t, handleAsk(ctx, ic, ask, "Bash", bashInput("whoami")), 20*time.Second) {
+		t.Fatal("an ask after the switch off was accepted")
 	}
 	again := detailOf(t, d, first)
 	if again.Status != firstRow.Status || again.DecidedBy != firstRow.DecidedBy || !again.DecidedAt.Equal(*firstRow.DecidedAt) {
 		t.Fatalf("first row changed: %+v, was %+v", again.InterceptPending, firstRow.InterceptPending)
-	}
-	if p := pins(t, d, scope); len(p) != 1 || p[0].ID != firstPins[0].ID || p[0].Status != db.TargetPinActive || p[0].DecidedBy != db.DecidedByTurbo {
-		t.Fatalf("pins after the switch off = %+v, want the first pin unchanged", p)
 	}
 }
 
@@ -388,8 +279,8 @@ func TestTurboDatabaseIsTheAuthority(t *testing.T) {
 		if row, err := d.GetInterceptPending(got.PendingID); err != nil || row == nil || row.Status != "pending" || row.DecidedBy != "" {
 			t.Fatalf("%s: target row = %+v, %v; want pending", name, row, err)
 		}
-		if _, _, err := d.ResolveTargetRequestTurbo(got.PendingID, nil); !errors.Is(err, db.ErrTurboNotApplied) {
-			t.Fatalf("%s: ResolveTargetRequestTurbo = %v, want %v", name, err, db.ErrTurboNotApplied)
+		if ok, err := d.ResolveInterceptTurbo(got.PendingID); err != nil || ok {
+			t.Fatalf("%s: ResolveInterceptTurbo on a target row = %v, %v", name, ok, err)
 		}
 		if p := pins(t, d, scope); len(p) != 0 {
 			t.Fatalf("%s: pins = %+v, want none", name, p)
@@ -420,8 +311,8 @@ func TestTurboDatabaseIsTheAuthority(t *testing.T) {
 	check("lagging-flag", scope)
 }
 
-// G. Conversation Turbo mode: a conversation with turbo=true accepts both
-// target requests and classic asks automatically (recording decided_by=turbo),
+// G. Conversation Turbo mode: a conversation with turbo=true accepts classic
+// asks, not target requests, automatically (recording decided_by=turbo),
 // while turbo=false waits for an operator (database is the authority) and
 // human-only asks still wait for an operator.
 func TestTurboAppliesToConversation(t *testing.T) {
@@ -461,8 +352,8 @@ func TestTurboAppliesToConversation(t *testing.T) {
 		t.Fatal("a turbo-off conversation ask was allowed")
 	}
 
-	// 2. Conversation with turbo=true (default) accepts target requests and plain asks automatically.
-	convOn, err := d.CreateConversationGated("mainagent", "turbo on conversation", nil, true)
+	// 2. Conversation with turbo=true accepts plain asks, not targets, automatically.
+	convOn, err := d.CreateConversationWithOptions("mainagent", "turbo on conversation", nil, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,13 +363,13 @@ func TestTurboAppliesToConversation(t *testing.T) {
 		_ = d.DeleteConversation(convOn.ID)
 	})
 	onScope := TargetScope{ConversationID: convOn.ID, Enabled: func() bool { return true }, Turbo: func() bool { return d.ConversationTurbo(convOn.ID) },
-		WaitBound: time.Minute, Interceptor: ic}
+		WaitBound: 150 * time.Millisecond, Interceptor: ic}
 	onCtx := WithTargetScope(context.Background(), onScope)
-	if got := result(t, request(onCtx, ic, onScope, nil, target("chat.example.com", 443, "203.0.113.9"))); got.Code != "" {
-		t.Fatalf("turbo-on conversation target call: %+v, want pass", got)
+	if got := result(t, request(onCtx, ic, onScope, nil, target("chat.example.com", 443, "203.0.113.9"))); got.Code != TargetApprovalPending {
+		t.Fatalf("turbo-on conversation target call: %+v, want %s", got, TargetApprovalPending)
 	}
-	if p := pins(t, d, onScope); len(p) != 1 || p[0].DecidedBy != db.DecidedByTurbo {
-		t.Fatalf("turbo-on conversation pins = %+v, want one pin decided by turbo", p)
+	if p := pins(t, d, onScope); len(p) != 0 {
+		t.Fatalf("turbo-on conversation pins = %+v, want none", p)
 	}
 	plainAsk := Decision{Action: "ask", Message: "chat ask"}
 	chatAllowed := make(chan bool, 1)
@@ -791,38 +682,5 @@ func TestTurboAllowOutrankingDenyUnchanged(t *testing.T) {
 	dec, ok := ic.Match("Bash", bashInput("nmap -p 80 x"))
 	if !ok || dec.Action != "allow" || dec.RuleID != 1 || dec.HumanOnly {
 		t.Fatalf("decision = %+v, %v; want the allow of rule 1, unchanged", dec, ok)
-	}
-}
-
-// Turbo switched on while a call waits, for a name that resolves to an address
-// an asset block rule refuses: the call ends TARGET_RULE_BLOCKED, like the
-// up-front path, the row is denied by the system and nothing is pinned.
-func TestTurboMidRunBlockedNameEndsRuleBlocked(t *testing.T) {
-	d := targetTestDB(t)
-	ic, res := pgGate(t, d)
-	scope, flag, taskID := turboScope(t, d, ic, time.Minute, false)
-	if _, err := d.Assets().CreateTaskInterceptRule(taskID, "block", "cidr", "10.0.0.0/8", "turbo test", true); err != nil {
-		t.Fatal(err)
-	}
-	ctx := WithTargetScope(context.Background(), scope)
-	res.set("evil.example.com", "10.0.0.5")
-	input := fetchInput("https://evil.example.com/")
-	reqs, out := ic.CheckTargets(ctx, scope, "WebFetch", input)
-	if out.Code != "" || len(reqs) != 1 || len(reqs[0].ResolvedIPs) != 0 {
-		t.Fatalf("check: %+v %+v, want one request by name", reqs, out)
-	}
-	ch := make(chan TargetResult, 1)
-	go func() { ch <- ic.RequestTargets(ctx, scope, "WebFetch", input, reqs, nil) }()
-	id := oneOpenRow(t, d, scope)
-	eventually(t, "the call to wait", func() bool { return waiters(ic, id) == 1 })
-	switchTurbo(t, d, taskID, flag, true)
-	if got := result(t, ch); got.Code != TargetRuleBlocked || got.PendingID != id {
-		t.Fatalf("mid-run turbo acceptance of a blocked name: %+v, want %s", got, TargetRuleBlocked)
-	}
-	if row := detailOf(t, d, id); row.Status != "denied" || row.DecidedBy != "system" {
-		t.Fatalf("row = %+v, want denied by the system", row.InterceptPending)
-	}
-	if p := pins(t, d, scope); len(p) != 0 {
-		t.Fatalf("pins = %+v, want none", p)
 	}
 }

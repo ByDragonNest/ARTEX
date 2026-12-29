@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { EgressStatus } from "@/components/egress-status";
 import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -21,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
@@ -30,6 +32,7 @@ import { useReadState } from "@/lib/query/use-fresh-read";
 import type { Settings } from "@/lib/types";
 
 import { initialSystemSettingsPageState, systemSettingsPageReducer } from "./_state/system-settings-page.reducer";
+import { EgressIPSettingsCard } from "./egress-ip-settings-card";
 import { NoiseProfileCard } from "./noise-profile-card";
 import { SSRFVerificationCard } from "./ssrf-verification-card";
 
@@ -51,6 +54,7 @@ export default function SystemSettingsPage() {
     webSearch: webSearchState,
     apiKeys,
     globalProxy: globalProxyInput,
+    proxyExceptions: exceptionsInput,
     runtime,
     trafficRetention,
   } = state;
@@ -268,15 +272,27 @@ export default function SystemSettingsPage() {
     mutationFn: () => api.setSettings({ global_proxy: globalProxyInput.trim() }),
     onSuccess: (s) => {
       apply(s);
+      dispatch({ type: "globalProxySaved", value: s.global_proxy ?? "" });
       toast.success(s.global_proxy ? t("Saved global proxy") : t("Cleared global proxy (direct connection)"));
     },
     onError: saveFailed,
+  });
+
+  // A rejected list is explained next to the field, not in a toast.
+  const exceptionsSave = useMutation({
+    mutationFn: () => api.setSettings({ global_proxy_exceptions: exceptionsInput.trim() }),
+    onSuccess: (s) => {
+      apply(s);
+      dispatch({ type: "proxyExceptionsSaved", value: s.global_proxy_exceptions ?? "" });
+      toast.success(t("Saved proxy exceptions"));
+    },
   });
 
   // Test the proxy currently in the field (the masked placeholder means the saved one). Saves nothing.
   const globalProxyTest = useMutation({
     mutationFn: () => api.testGlobalProxy(globalProxyInput.trim()),
     onSuccess: (r) => {
+      if (r.ok && r.warning) toast.warning(r.warning, { duration: 15000 });
       if (!r.ok) toast.error(t("Proxy test failed: {error}", { error: r.error || t("unknown error") }));
       else if (r.ip)
         toast.success(
@@ -325,6 +341,9 @@ export default function SystemSettingsPage() {
   const savingWorkers = workersSave.isPending;
   const testing = searchTest.isPending;
   const testingGlobalProxy = globalProxyTest.isPending;
+  // What the server does now, from the saved value: never from the text in the field.
+  const egressState = settingsQuery.data?.egress_state;
+  const testResult = globalProxyTest.data;
 
   // brave-free selected but no key stored and none being entered → tool stays off.
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
@@ -430,6 +449,7 @@ export default function SystemSettingsPage() {
         <NoiseProfileCard />
         <DNSLogCard />
         <SSRFVerificationCard />
+        <EgressIPSettingsCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
@@ -472,21 +492,11 @@ export default function SystemSettingsPage() {
             <CardDescription>
               {rich(
                 t(
-                  "All agents' <b>target traffic</b> egresses through this proxy (hide the source IP / use a jump host). Supports <b>http / https / socks5</b>, optionally with <code>user:pass</code> authentication. Empty = direct connection.",
+                  "<b>Target traffic</b> of the agents (sandbox commands, panel tools, agents' browser) is sent through this proxy. Supports <b>http / https / socks5</b>, optionally with <code>user:pass</code> authentication. Empty = direct connection.",
                 ),
               )}
               <br />
-              {rich(
-                t(
-                  "With <b>traffic capture</b> on, it acts as the recording proxy's <b>upstream</b> (traffic is still stored in full, then egresses through this proxy); with capture off, it is injected directly into the agent's bash / WebFetch egress. Independent of the web search proxy and the LLM proxy.",
-                ),
-              )}
-              <br />
-              {rich(
-                t(
-                  "<b>Note</b>: with <b>capture off</b>, socks5 relies on each CLI tool honoring <code>ALL_PROXY</code> (curl works; some tools may ignore it). If you mainly use socks5, enable traffic capture — on that path the MITM does the dialing itself, invisible to tools and reliably effective.",
-                ),
-              )}
+              {t("LLM calls, web search, MCP over HTTP, notifications, DNSLog and updates do not use it.")}
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -515,10 +525,57 @@ export default function SystemSettingsPage() {
               </Button>
             </div>
             <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim()
-                ? t("Configured · all target traffic egresses through this proxy")
-                : t("Not configured · target traffic egresses directly")}
+              {settingsQuery.data?.proxy_check_url_set
+                ? t("The test contacts your IP check service and 192.0.2.1 through the proxy.")
+                : t("The test contacts api.ipify.org and 192.0.2.1 through the proxy.")}
             </p>
+            {testResult?.ok && (
+              <p className="break-words text-muted-foreground text-xs">
+                {testResult.connect_ip_port === false
+                  ? t("Last test: the proxy does not open IP addresses on ports other than 443.")
+                  : testResult.connect_ip_port === true && t("Last test: the proxy opens IP addresses on any port.")}
+                {testResult.warning ? <span className="block text-amber-600">{testResult.warning}</span> : null}
+              </p>
+            )}
+            {egressState ? (
+              <EgressStatus state={egressState} />
+            ) : (
+              <p className="text-muted-foreground text-xs">
+                {settingsQuery.data?.global_proxy ? t("A proxy is saved.") : t("No proxy is saved.")}
+              </p>
+            )}
+            <Label htmlFor="proxy-exceptions" className="mt-2 text-sm font-normal text-muted-foreground">
+              {t("Exceptions (reached without the proxy)")}
+            </Label>
+            <Textarea
+              id="proxy-exceptions"
+              className="max-h-40 font-mono text-sm"
+              placeholder={"10.20.0.0/16\n192.168.5.0/24"}
+              value={exceptionsInput}
+              disabled={!loaded || exceptionsSave.isPending}
+              aria-invalid={exceptionsSave.isError}
+              onChange={(e) => {
+                exceptionsSave.reset();
+                dispatch({ type: "proxyExceptionsChanged", value: e.target.value });
+              }}
+            />
+            {exceptionsSave.error ? (
+              <p role="alert" className="break-words text-red-500 text-xs">
+                {exceptionsSave.error.message}
+              </p>
+            ) : null}
+            <p className="text-muted-foreground text-xs">
+              {t("One private network (CIDR) per line. It approves nothing: the scope is still required.")}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              className="w-fit"
+              onClick={() => exceptionsSave.mutate()}
+              disabled={!loaded || exceptionsSave.isPending}
+            >
+              {t("Save exceptions")}
+            </Button>
           </CardContent>
         </Card>
 

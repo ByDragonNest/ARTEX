@@ -48,11 +48,14 @@ jobs:
               - '!*.md'
             web:
               - 'web/**'
+              - 'report/**'
               - '.github/**'
             python:
               - '**/*.py'
               - 'scripts/benchmark/**'
               - 'docs/examples/assessment-*.json'
+              - 'skills/api-recon/**'
+              - 'scripts/skill_tests/**'
               - '.github/**'
             # The chart, and the backend whose objects its admission policies admit.
             helm:
@@ -128,7 +131,7 @@ jobs:
           trap 'sudo rm -rf "$root_test_dir"' EXIT
           go test -race -c -o "$root_test_dir/server.test" ./server
           sudo env -u ARTEX_PG_DSN "$root_test_dir/server.test" -test.v \
-            -test.run 'Test(PermissionMigration|RunDir|ShareTask|ShareRun|ShareWith|TaskArchiveRestoreRunDirOwnership|PrepareExecPrivilege|IsolationSelf|LockDown|OpenJepaDir)'
+            -test.run 'Test(PermissionMigration|RunDir|ShareTask|ShareRun|ShareWith|TaskArchiveRestoreRunDirOwnership|PrepareExecPrivilege|IsolationSelf|LockDown|OpenJepaDir|SkillWriteKeepsOwner)'
       - name: online index scripts
         # Apply and roll back scripts/sql on a database built here from
         # db/schema.sql and db/migrations. The job-level artextest database
@@ -410,16 +413,23 @@ jobs:
       - run: npm run test:bash
       - run: npm run test:openai-compatible
       - run: npm run test:reducers
+      - run: npm run test:intercept-safety
       - run: npm run test:scope-approval
+      - run: npm run test:scope-state
+      - run: npm run test:approval-view
+      - run: npm run test:scope-review
       - run: npm run test:coverage-frontier
       - run: npm run test:task-egress-view
       - run: npm run test:activity-merge
       - run: npm run test:chat-mentions
       - run: npm run test:format
       - run: npm run test:http-href
+      - run: npm run test:skill-path
       - run: npm run test:markdown
+      - run: npm run test:report-markdown
       - run: npm run test:scroll-to-bottom
       - run: npm run test:query
+      - run: npm run test:read-state
       - run: npm run build:static
 
   python:
@@ -436,3 +446,7 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p 'test_assessment_waf_check.py' -v
       - run: python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -v
       - run: python3 -m unittest discover -s scripts/submission_review -p 'test_*.py' -v
+      # The scripts shipped with the skills, against local servers only (Node is
+      # preinstalled on the runner).
+      - run: node --test scripts/skill_tests/runtime_harvest.test.js
+      - run: python3 -B -m unittest discover -s scripts/skill_tests -p 'test_*.py' -v

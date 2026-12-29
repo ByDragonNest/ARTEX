@@ -96,20 +96,23 @@ func (t *ToolSet) reportPlanningWait() actool.CoreTool {
 // Plan validates the resulting queue, not the model's final text. One immediate
 // recovery is allowed. Engine scheduling supplies later bounded recovery cycles.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (bool, string, error) {
+	// First, so that no return leaves the round counted as running.
+	budgetRound := budgetRoundFrom(ctx)
+	if budgetRound.Meter != nil {
+		defer budgetRound.Meter.Finish()
+	}
 	if ts == nil {
 		return p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, "", err
 	}
-	budgetRound := budgetRoundFrom(ctx)
-	if budgetRound.Meter != nil {
-		defer budgetRound.Meter.Finish()
-	}
-	p.compactor.OnPlannerRound(ctx, ts)
 	if taskClockFrom(ctx).Final || budgetRound.WrapUp {
+		// The last round starts no compaction: no later one would read its digest.
 		return p.planOnce(ctx, taskID, as, ts, goal, triggers, hooks, emit)
 	}
+	// ctx is still the task's execution context here, without this round's timeout.
+	p.compactor.OnPlannerRound(ctx, ts)
 	parentCtx := ctx
 	if p.runTimeout > 0 {
 		var cancel context.CancelFunc
@@ -137,6 +140,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		if err == nil || met {
 			return met, reason, err
+		}
+		// Not a failed round: the engine retries it, and it never counts towards
+		// needs_attention.
+		if errors.Is(err, ErrConstraintsUnreadable) {
+			return false, reason, err
 		}
 		if errors.Is(err, ErrTaskBudgetExhausted) || (budgetRound.Meter != nil && budgetRound.Meter.Exhausted()) {
 			return false, reason, err

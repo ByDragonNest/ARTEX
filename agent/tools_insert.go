@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -246,7 +247,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}, "type"),
 			},
 		}, "assets"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		noteNUL(func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("insert_assets is not enabled: AssetStore is not initialized"), nil
 			}
@@ -266,6 +267,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				Index int    `json:"index"`
 				ID    int64  `json:"id"`
 				Type  string `json:"type"`
+				Note  string `json:"note,omitempty"`
 			}
 			type errEntry struct {
 				Index int    `json:"index"`
@@ -309,6 +311,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				typ := strings.TrimSpace(item.Type)
 				var id int64
 				var err error
+				var note string
 
 				switch typ {
 				case "root_domain":
@@ -336,6 +339,15 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					})
 
 				case "app":
+					// An agent does not hand an app to a company the operator
+					// did not approve for its task.
+					if item.CompanyID != nil && taskID > 0 {
+						approved, checkErr := t.as.CompanyApprovedForTask(taskID, *item.CompanyID)
+						if checkErr != nil || !approved {
+							item.CompanyID = nil
+							note = "company_id ignored: that company is not linked to this task"
+						}
+					}
 					id, err = t.as.UpsertApp(db.UpsertAppReq{
 						Name:        item.AppName,
 						BundleID:    item.BundleID,
@@ -402,8 +414,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					errs = append(errs, errEntry{Index: i, Error: err.Error()})
 					continue
 				}
-				results = append(results, result{Index: i, ID: id, Type: typ})
-				t.writes.Assets++
+				results = append(results, result{Index: i, ID: id, Type: typ, Note: note})
+				t.wrote(&t.writes.Assets)
 				t.anchorOwner(id)
 				// Auto-completion is triggered only for an asset that was actually
 				// written: a gated or failed item must not be resolved or probed.
@@ -463,7 +475,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				resp["frontier_seed_error"] = frontierSeedErr
 			}
 			return jsonResult(resp)
-		},
+		}),
 	)
 }
 
@@ -626,9 +638,11 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"assets": assets, "total": total, "page": a.Page, "page_size": a.PageSize,
-			})
+			out := map[string]any{"assets": assets, "total": total, "page": a.Page, "page_size": a.PageSize}
+			if note := t.excludedAssetsNote(); note != "" {
+				out["excluded_note"] = note
+			}
+			return jsonResult(out)
 		},
 	)
 }
@@ -695,11 +709,11 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 		"list_companies",
 		"List the [companies] in the asset library with their asset scopes (scope) and attributed asset counts. Used to see which companies exist and "+
 			"to get a company_id (used when insert_assets links an app, or when list_assets filters by company_id)."+
-			"The optional search fuzzy-filters by company name (case-insensitive); empty returns all.",
+			"The optional search fuzzy-filters by company name (case-insensitive); empty returns all. An agent that works for a task gets only the companies approved for it.",
 		obj(map[string]any{
 			"search": str("fuzzy filter by company name (optional, case-insensitive); empty returns all"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.cs == nil {
 				return actool.Errorf("list_companies is not enabled: CompanyStore is not initialized"), nil
 			}
@@ -710,6 +724,15 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			cos, err := t.cs.ListCompanies()
 			if err != nil {
 				return actool.Errorf("failed to query companies: " + err.Error()), nil
+			}
+			// A run that works for a task sees the task's approved companies
+			// only: the others are other customers (D-21).
+			if tasks, limited := companyTasks(ctx, t.taskID); limited {
+				approved, err := t.cs.ApprovedCompanyIDs(ctx, tasks)
+				if err != nil {
+					return actool.Errorf("failed to query companies: " + err.Error()), nil
+				}
+				cos = slices.DeleteFunc(cos, func(c *db.CompanyWithScope) bool { return !slices.Contains(approved, c.ID) })
 			}
 			q := strings.ToLower(strings.TrimSpace(a.Search))
 			type companyOut struct {

@@ -207,7 +207,13 @@ func (t telegramTransport) Send(ctx context.Context, cfg map[string]any, chatID,
 	return err
 }
 
+func (telegramTransport) FitsButtons(text string) bool { return utf16Len(text) <= telegramTextLimit }
+
 func (t telegramTransport) SendButtons(ctx context.Context, cfg map[string]any, chatID, text string, rows [][]Button) (string, error) {
+	// A cut would leave a button under a request shown in part.
+	if !t.FitsButtons(text) {
+		return "", errors.New("telegram: the message is too long to send whole with its buttons")
+	}
 	keyboard := make([][]map[string]string, 0, len(rows))
 	for _, row := range rows {
 		line := make([]map[string]string, 0, len(row))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"strconv"
@@ -16,7 +17,8 @@ import (
 
 // Hierarchical run budgets (off by default). Levels: task -> intent (one worker
 // run) -> planner round (counted inside the task). A child's effective budget is
-// min(its own budget, the parent's remaining above the wrap-up reserve). When the
+// min(its own budget, the parent's remaining above the reserve). The reserve is the
+// wrap-up margin, widened while agents run (see reserve). When the
 // task can no longer afford a worker, dispatch stops and the run settles through
 // one forced wrap-up planner round (same pattern as the task-timeout endgame).
 // Wall-clock stays in taskclock/endgame. Counting matches the llm_usage ledger:
@@ -30,16 +32,29 @@ const (
 	BudgetMarginPercent          = 5      // wrap-up reserve = max(5% of the task budget, floor)
 	BudgetMarginMinTokens        = 20_000 // token floor of the reserve
 	BudgetMarginMinTurns         = 2      // turn floor of the reserve
+	BudgetReserveMaxPercent      = 25     // ceiling of the widened reserve (never below the margin)
 	DefaultWorkerEstimateTokens  = 50_000 // one worker run, until a worker of this task finished
 	DefaultWorkerEstimateTurns   = 10
 	DefaultPlannerEstimateTokens = 10_000 // one planner round, until a normal planner round finishes
 	DefaultPlannerEstimateTurns  = 2
 	BudgetWrapupMaxTurns         = 4 // upper bound on turns in a forced budget wrap-up planner round
+	WorkerMaxRefusedTurns        = 3 // model turns in a row a worker may spend only on refused tools
 )
 
-// ErrTaskBudgetExhausted is returned by a planner provider when the task's
-// lifetime spend has exceeded its configured budget plus wrap-up reserve.
+// ErrTaskBudgetExhausted is returned by a planner or worker provider instead of
+// sending a request: the task's lifetime spend has exceeded its configured
+// budget plus wrap-up reserve.
 var ErrTaskBudgetExhausted = errors.New("task run budget exhausted")
+
+// ErrWorkerBudgetIgnored is returned to a worker whose model kept going after
+// its budget ran out, instead of writing back and stopping.
+var ErrWorkerBudgetIgnored = errors.New("worker stopped: its model kept calling tools after the run budget was used up")
+
+// IsBudgetStop reports whether a run was ended by its budget, before the request
+// reached the provider. Such a run must not be retried.
+func IsBudgetStop(err error) bool {
+	return errors.Is(err, ErrTaskBudgetExhausted) || errors.Is(err, ErrWorkerBudgetIgnored)
+}
 
 // Budget caps tokens and turns; a dimension equal to Unlimited has no cap.
 type Budget struct{ Tokens, Turns int64 }
@@ -75,7 +90,8 @@ func left(capacity, spent int64) int64 {
 	return max(capacity-spent, 0)
 }
 
-// WrapupMargin is the reserve kept for the forced wrap-up (0 when unlimited).
+// WrapupMargin is the quota of the forced wrap-up (0 when unlimited). It also
+// sets the hard ceiling, so it never depends on what is running.
 func WrapupMargin(task Budget) Budget {
 	m := func(capacity, floor int64) int64 {
 		if capacity == Unlimited {
@@ -90,8 +106,24 @@ func addUsage(s Spend, u llm.Usage) Spend {
 	return Spend{s.Tokens + int64(u.InputTokens+u.OutputTokens), s.Turns + 1}
 }
 
+// CheckBudgetEnv rejects a budget variable that BudgetsFromEnv would silently
+// read as "no limit": anything but empty or a whole number without separators.
+func CheckBudgetEnv() error {
+	for _, k := range []string{"ARTEX_TASK_BUDGET_TOKENS", "ARTEX_TASK_BUDGET_TURNS", "ARTEX_INTENT_BUDGET_TOKENS", "ARTEX_INTENT_BUDGET_TURNS"} {
+		v := strings.TrimSpace(os.Getenv(k))
+		if v == "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(v, 10, 63); err != nil {
+			return fmt.Errorf("%s=%s is not valid: use a whole number without separators, for example 3000000; empty or 0 means no limit", k, v)
+		}
+	}
+	return nil
+}
+
 // BudgetsFromEnv reads ARTEX_TASK_BUDGET_{TOKENS,TURNS} and
-// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Unset, 0 or invalid = Unlimited.
+// ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Unset or 0 = Unlimited; CheckBudgetEnv
+// stops the start on an invalid value.
 func BudgetsFromEnv() (task, intent Budget) {
 	env := func(k string) int64 {
 		n, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv(k)), 10, 64)
@@ -111,7 +143,41 @@ type BudgetLedger struct {
 	workerSpent  Spend
 	plannerRuns  int64
 	plannerSpent Spend
-	wrapup       bool // the forced wrap-up has started
+	wrapup       bool  // the forced wrap-up has started
+	intents      int   // open, unfinished worker meters
+	planners     int   // open, unfinished normal planner rounds
+	maxCall      int64 // largest tokens of one metered call
+}
+
+// reserve is what normal work leaves unspent while agents run: a call is only
+// counted when it returns, so it is the wrap-up margin plus two of the largest
+// calls per agent (in turns a call is one), up to 25% of the budget and never
+// below the margin. Callers hold l.mu.
+func (l *BudgetLedger) reserve(agents int) Budget {
+	m := WrapupMargin(l.task)
+	r := func(capacity, margin, call int64) int64 {
+		if capacity == Unlimited {
+			return 0
+		}
+		return max(margin, min(margin+2*int64(agents)*call, capacity/100*BudgetReserveMaxPercent+capacity%100*BudgetReserveMaxPercent/100))
+	}
+	return Budget{r(l.task.Tokens, m.Tokens, l.maxCall), r(l.task.Turns, m.Turns, 1)}
+}
+
+// add meters one call into the task. Callers hold l.mu.
+func (l *BudgetLedger) add(u llm.Usage) {
+	l.spent = addUsage(l.spent, u)
+	l.maxCall = max(l.maxCall, int64(u.InputTokens+u.OutputTokens))
+}
+
+// RestoreMaxCall restores the largest call recorded before this ledger existed.
+func (l *BudgetLedger) RestoreMaxCall(tokens int64) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.maxCall = max(l.maxCall, tokens)
 }
 
 // NewBudgetLedger returns nil when no budget is set: callers then change nothing.
@@ -141,30 +207,39 @@ func (l *BudgetLedger) RestoreSpend(spent Spend) {
 func (l *BudgetLedger) Record(u llm.Usage) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.spent = addUsage(l.spent, u)
+	l.add(u)
 }
 
 // BudgetState is one decision snapshot of the task level.
 type BudgetState struct {
 	Task, Remaining, Margin Budget
+	Reserve                 Budget // margin widened for the agents running now
 	Spent, Estimate         Spend
 	PlannerEstimate         Spend // estimated cost of one normal planner round
-	AtMargin                bool  // remaining is at or under the wrap-up reserve
+	AtMargin                bool  // remaining is at or under the reserve
 	Dispatch                bool  // a new worker may start
 	Plan                    bool  // a new normal planner round may start
 	HardExhausted           bool  // lifetime spend exceeded task budget + wrap-up reserve
+	PlannerRunning          bool  // a normal planner round is open
 }
 
 // State reports the remaining budget and whether a worker or planner round may
 // start: not once the wrap-up started or the reserve is reached, and not when
 // the remaining budget is below the estimated cost (the average of this task's
 // finished worker/planner runs, else the defaults; worker estimate never above
-// the intent cap). HardExhausted is the lifetime circuit breaker once total
+// the intent cap). Dispatch also needs room for the new worker in the reserve,
+// and with no worker running Plan needs Dispatch, so that the task settles
+// instead of waiting for a worker that cannot start. HardExhausted is the lifetime circuit breaker once total
 // spend has consumed both the task budget and the wrap-up reserve.
 func (l *BudgetLedger) State() BudgetState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.stateLocked()
+}
+
+func (l *BudgetLedger) stateLocked() BudgetState {
 	rem, m := l.task.Remaining(l.spent), WrapupMargin(l.task)
+	res, next := l.reserve(l.intents+l.planners), l.reserve(l.intents+l.planners+1)
 	est := Spend{DefaultWorkerEstimateTokens, DefaultWorkerEstimateTurns}
 	if l.workerRuns > 0 {
 		est = Spend{l.workerSpent.Tokens / l.workerRuns, l.workerSpent.Turns / l.workerRuns}
@@ -174,10 +249,14 @@ func (l *BudgetLedger) State() BudgetState {
 	if l.plannerRuns > 0 {
 		pEst = Spend{l.plannerSpent.Tokens / l.plannerRuns, l.plannerSpent.Turns / l.plannerRuns}
 	}
-	at := (rem.Tokens != Unlimited && rem.Tokens <= m.Tokens) || (rem.Turns != Unlimited && rem.Turns <= m.Turns)
-	dispatch := !l.wrapup && !at && rem.Tokens >= est.Tokens && rem.Turns >= est.Turns
-	avail := Budget{left(rem.Tokens, m.Tokens), left(rem.Turns, m.Turns)}
-	canPlan := dispatch && avail.Tokens >= pEst.Tokens && avail.Turns >= pEst.Turns
+	under := func(r Budget) bool {
+		return (rem.Tokens != Unlimited && rem.Tokens <= r.Tokens) || (rem.Turns != Unlimited && rem.Turns <= r.Turns)
+	}
+	at := under(res)
+	afford := !l.wrapup && rem.Tokens >= est.Tokens && rem.Turns >= est.Turns
+	dispatch := afford && !under(next)
+	avail := Budget{left(rem.Tokens, res.Tokens), left(rem.Turns, res.Turns)}
+	canPlan := afford && !at && (l.intents > 0 || dispatch) && avail.Tokens >= pEst.Tokens && avail.Turns >= pEst.Turns
 	if canPlan && (l.plannerRuns > 0 || l.spent.Tokens > 0 || l.spent.Turns > 0) {
 		canPlan = (rem.Tokens == Unlimited || (rem.Tokens >= est.Tokens && rem.Tokens-est.Tokens >= pEst.Tokens)) &&
 			(rem.Turns == Unlimited || (rem.Turns >= est.Turns && rem.Turns-est.Turns >= pEst.Turns))
@@ -188,6 +267,7 @@ func (l *BudgetLedger) State() BudgetState {
 		Task:            l.task,
 		Remaining:       rem,
 		Margin:          m,
+		Reserve:         res,
 		Spent:           l.spent,
 		Estimate:        est,
 		PlannerEstimate: pEst,
@@ -195,7 +275,16 @@ func (l *BudgetLedger) State() BudgetState {
 		Dispatch:        dispatch,
 		Plan:            canPlan,
 		HardExhausted:   hardExhausted,
+		PlannerRunning:  l.planners > 0,
 	}
+}
+
+// NoWorkerPossible reports, under one lock, that no worker is running and the
+// budget cannot start one.
+func (l *BudgetLedger) NoWorkerPossible() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.intents == 0 && !l.stateLocked().Dispatch
 }
 
 // BeginWrapup marks the forced wrap-up; true only for the first caller, so the
@@ -217,7 +306,7 @@ func (s BudgetState) Line() string {
 		return fmt.Sprintf("%d of %d", rem, capacity)
 	}
 	return fmt.Sprintf("[Task budget] remaining: tokens %s, turns %s (wrap-up reserve: %d tokens, %d turns)",
-		of(s.Remaining.Tokens, s.Task.Tokens), of(s.Remaining.Turns, s.Task.Turns), s.Margin.Tokens, s.Margin.Turns)
+		of(s.Remaining.Tokens, s.Task.Tokens), of(s.Remaining.Turns, s.Task.Turns), s.Reserve.Tokens, s.Reserve.Turns)
 }
 
 // IntentMeter meters one worker run against min(intent budget, task remaining
@@ -226,27 +315,55 @@ type IntentMeter struct {
 	l        *BudgetLedger
 	spent    Spend // guarded by l.mu
 	finished bool  // guarded by l.mu
+
+	// Past the budget, guarded by l.mu: what the hook saw since the last model
+	// call, refused turns in a row, and model calls in all.
+	refused, wrote bool
+	refusedTurns   int
+	wrapupCalls    int
 }
 
 // StartIntent opens the meter of one worker run.
-func (l *BudgetLedger) StartIntent() *IntentMeter { return &IntentMeter{l: l} }
+func (l *BudgetLedger) StartIntent() *IntentMeter {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.intents++
+	return &IntentMeter{l: l}
+}
+
+// TryStartIntent opens the meter only if a new worker may start, checked and
+// opened under one lock so two workers cannot take the same room.
+func (l *BudgetLedger) TryStartIntent() (*IntentMeter, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.stateLocked().Dispatch {
+		return nil, false
+	}
+	l.intents++
+	return &IntentMeter{l: l}, true
+}
 
 // Record meters one worker call into the intent and the task.
 func (m *IntentMeter) Record(u llm.Usage) {
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
-	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
+	m.spent = addUsage(m.spent, u)
+	m.l.add(u)
 }
 
 // Remaining is zero once the run finishes or task wrap-up starts.
 func (m *IntentMeter) Remaining() Budget {
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	return m.remainingLocked()
+}
+
+func (m *IntentMeter) remainingLocked() Budget {
 	l := m.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if m.finished || l.wrapup {
 		return Budget{}
 	}
-	rem, res := l.task.Remaining(l.spent), WrapupMargin(l.task)
+	rem, res := l.task.Remaining(l.spent), l.reserve(l.intents+l.planners)
 	parent := Budget{left(rem.Tokens, res.Tokens), left(rem.Turns, res.Turns)}
 	return EffectiveBudget(l.intent.Remaining(m.spent), parent)
 }
@@ -255,6 +372,92 @@ func (m *IntentMeter) Remaining() Budget {
 func (m *IntentMeter) Exhausted() bool {
 	r := m.Remaining()
 	return r.Tokens == 0 || r.Turns == 0
+}
+
+// ToolRefused and WroteBack record what the tool hook did past the budget. They
+// are told by the hook itself: tool output is target data and could imitate it.
+func (m *IntentMeter) ToolRefused() {
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	m.refused = true
+}
+
+func (m *IntentMeter) WroteBack() {
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	m.wrote = true
+}
+
+// Admit decides one worker model call before it is sent. Refusing tools does not
+// stop a model that keeps asking, and each of its calls is billed: past the hard
+// ceiling no call is sent, and before it a model that ignores the wrap-up gets a
+// bounded number of turns: WorkerMaxRefusedTurns in a row, maxCalls in all. Turns
+// are counted, not tools, so parallel calls in one turn still leave the model a
+// turn to read the refusal.
+func (m *IntentMeter) Admit(maxCalls int) error {
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	refused, wrote := m.refused, m.wrote
+	m.refused, m.wrote = false, false
+	if m.l.stateLocked().HardExhausted {
+		return ErrTaskBudgetExhausted
+	}
+	switch {
+	case wrote:
+		m.refusedTurns = 0
+	case refused:
+		m.refusedTurns++
+	}
+	if r := m.remainingLocked(); r.Tokens != 0 && r.Turns != 0 {
+		m.refusedTurns = 0 // room again (another agent finished): not in a row any more
+		return nil
+	}
+	if m.refusedTurns >= WorkerMaxRefusedTurns || m.wrapupCalls >= maxCalls {
+		return ErrWorkerBudgetIgnored
+	}
+	m.wrapupCalls++
+	return nil
+}
+
+// workerBudgetProvider asks the run's meter before each model call of a worker,
+// compaction included.
+type workerBudgetProvider struct {
+	llm.Provider
+	meter    *IntentMeter
+	maxCalls int
+}
+
+// budgetedProvider returns p unchanged when ctx carries no meter. wrapupTurns is
+// the length of this run's wrap-up phase.
+func budgetedProvider(ctx context.Context, p llm.Provider, wrapupTurns int) llm.Provider {
+	m, _ := ctx.Value(intentMeterKey{}).(*IntentMeter)
+	if m == nil {
+		return p
+	}
+	// An obedient worker gets its whole wrap-up phase, plus the turns in which it
+	// may still be refused before it reads the notice.
+	return &workerBudgetProvider{Provider: p, meter: m, maxCalls: wrapupTurns + WorkerMaxRefusedTurns}
+}
+
+func (p *workerBudgetProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if err := p.meter.Admit(p.maxCalls); err != nil {
+		return llm.Message{}, "", llm.Usage{}, err
+	}
+	return p.Provider.Complete(ctx, req)
+}
+
+func (p *workerBudgetProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if err := p.meter.Admit(p.maxCalls); err != nil {
+			yield(llm.StreamEvent{}, err)
+			return
+		}
+		for ev, err := range p.Provider.Stream(ctx, req) {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
 }
 
 // Finish closes the meter and samples a metered run exactly once. A run
@@ -266,6 +469,7 @@ func (m *IntentMeter) Finish() {
 		return
 	}
 	m.finished = true
+	m.l.intents--
 	if m.spent.Turns == 0 {
 		return
 	}
@@ -274,8 +478,8 @@ func (m *IntentMeter) Finish() {
 }
 
 // PlannerMeter meters one planner round against the task's remaining budget.
-// Normal rounds spend only above the wrap-up reserve; forced wrap-up rounds
-// spend only within the wrap-up reserve.
+// Normal rounds spend only above the reserve; forced wrap-up rounds
+// spend only within the wrap-up margin.
 type PlannerMeter struct {
 	l        *BudgetLedger
 	wrapup   bool
@@ -285,6 +489,11 @@ type PlannerMeter struct {
 
 // StartPlannerRound opens the meter for one planner round.
 func (l *BudgetLedger) StartPlannerRound(wrapup bool) *PlannerMeter {
+	if !wrapup {
+		l.mu.Lock()
+		l.planners++
+		l.mu.Unlock()
+	}
 	return &PlannerMeter{l: l, wrapup: wrapup}
 }
 
@@ -295,7 +504,8 @@ func (m *PlannerMeter) Record(u llm.Usage) {
 	}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
-	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
+	m.spent = addUsage(m.spent, u)
+	m.l.add(u)
 }
 
 // Remaining is this planner round's effective remaining budget. Normal rounds
@@ -310,17 +520,21 @@ func (m *PlannerMeter) Remaining() Budget {
 	if m.finished {
 		return Budget{}
 	}
-	rem, res := l.task.Remaining(l.spent), WrapupMargin(l.task)
+	rem := l.task.Remaining(l.spent)
 	if m.wrapup {
 		// An early wrap-up can start with more than the reserve left.
 		// Charge the round itself against the reserve as well as the task.
 		// A zero margin means that dimension is unlimited.
+		res := WrapupMargin(l.task)
 		own := NewBudget(res.Tokens, res.Turns)
 		return EffectiveBudget(own.Remaining(m.spent), rem)
 	}
 	if l.wrapup {
 		return Budget{}
 	}
+	// The reserve of the other agents: the one State decided Plan with, so a
+	// round that may start is not born exhausted. Workers do count the planner.
+	res := l.reserve(l.intents + l.planners - 1)
 	return Budget{left(rem.Tokens, res.Tokens), left(rem.Turns, res.Turns)}
 }
 
@@ -350,6 +564,9 @@ func (m *PlannerMeter) Finish() {
 	}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
+	if !m.finished && !m.wrapup {
+		m.l.planners--
+	}
 	if m.finished || m.wrapup || (m.spent.Tokens == 0 && m.spent.Turns == 0) {
 		m.finished = true
 		return
@@ -365,21 +582,18 @@ func BudgetWrapupBlocks(tool string) bool {
 	return tool != "record_fact" && tool != "insert_assets" && tool != "report_finding" && tool != "update_finding_report" && tool != "record_coverage"
 }
 
-// PlannerWrapupBlocks reports whether a tool is forbidden during a forced budget
-// wrap-up planner round: no new intents, no goal/constraint mutations (which
-// could revive the task), no scope changes, and no active probing or editing.
-func PlannerWrapupBlocks(tool string) bool {
-	switch tool {
-	case "add_intent", "set_goals", "set_constraints",
-		"add_task_scope", "add_company_scope",
-		"Bash", "WebFetch", "web_search",
-		"Write", "Edit", "MultiEdit",
-		"shell_open", "shell_exec", "shell_write", "shell_read", "shell_close":
-		return true
-	default:
-		return false
-	}
+// plannerFinalTools is all a final planner round may call, whether the budget or
+// the task deadline forced it: judging goals, writing back findings and the local
+// reads that cite their proof. A tool not listed here is refused, a new one too.
+var plannerFinalTools = map[string]bool{
+	"prove_goal": true, "goal_met": true, "report_finding": true, "update_finding_report": true,
+	"node_detail": true, "list_findings": true, "list_facts": true, "list_goals": true,
+	"get_worker_output": true, "graph_overview": true,
 }
+
+// PlannerWrapupBlocks reports whether a tool is forbidden during a final planner
+// round (see plannerFinalTools).
+func PlannerWrapupBlocks(tool string) bool { return !plannerFinalTools[tool] }
 
 // PlannerBudgetExhaustedBlocks reports whether a planner tool is refused once
 // the round's budget is exhausted: only final goal judgment and finding
@@ -394,6 +608,10 @@ const WorkerBudgetWrapup = "[Budget reached] This intent's token/turn budget is 
 // PlannerBudgetWrapup is returned in place of a refused planner tool call when
 // the task budget is exhausted or the forced wrap-up round forbids the tool.
 const PlannerBudgetWrapup = "[Budget reached] This task's token/turn budget is used up; the tool call was not executed. Do not dispatch new intents, add goals, or run probes. Only call prove_goal or report_finding/update_finding_report if already proven by existing evidence, then finish with a single standalone sentence summarizing where the task stands."
+
+// PlannerDeadlineWrapup is returned in place of a tool call the final round of a
+// timed-out task may not make.
+const PlannerDeadlineWrapup = platformControlBanner + " This task reached its time limit and this is its final judgment round; the tool call was not executed. Do not dispatch new intents, add goals, or run probes. Only call prove_goal or report_finding/update_finding_report if already proven by existing evidence, then finish with a single standalone sentence summarizing where the task stands."
 
 const plannerBudgetWrapup = "**The task's token/turn budget is exhausted and the task is about to end** (a normal end, not an error). Based on the current facts and findings, make the final goal judgment: call prove_goal for goals proven met by evidence. **Do not generate any new intents** (they will not be executed). Then, in a single standalone sentence of plain text, summarize where the task stands."
 
@@ -411,6 +629,9 @@ type intentMeterKey struct{}
 func WithBudgetRound(ctx context.Context, r BudgetRound) context.Context {
 	return context.WithValue(ctx, budgetRoundKey{}, r)
 }
+
+// BudgetRoundFrom returns the planner round budget attached to ctx.
+func BudgetRoundFrom(ctx context.Context) BudgetRound { return budgetRoundFrom(ctx) }
 
 func budgetRoundFrom(ctx context.Context) BudgetRound {
 	r, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
@@ -476,19 +697,33 @@ func (h plannerBudgetHooks) Stop(ctx context.Context, messages []llm.Message) (b
 	return false, nil, ""
 }
 
+// finalRoundSettlement splits a final round's turn cap between the round and its
+// wrap-up, so the two together never exceed it (the SDK adds the wrap-up turns to
+// MaxTurns). The wrap-up repeats the final-round words: the per-run prompt asks
+// for new intents. A cap of 1 leaves no wrap-up (0 would mean the SDK default).
+func finalRoundSettlement(turns int, prompt string) (int, *harness.Settlement) {
+	wrap := turns / 2
+	if wrap == 0 {
+		return turns, nil
+	}
+	return turns - wrap, &harness.Settlement{Prompt: prompt, MaxTurns: wrap}
+}
+
 // turnCap is the planner's MaxTurns for this round: its own, clamped by the
-// round's remaining turn budget (and tightly bounded on forced budget wrap-up).
+// round's remaining turn budget, and tightly bounded on a final round (budget or
+// deadline), where it covers the wrap-up too (finalRoundSettlement).
 func (p *Planner) turnCap(ctx context.Context) int {
 	r := budgetRoundFrom(ctx)
+	final := r.WrapUp || taskClockFrom(ctx).Final
 	if r.Meter == nil {
-		if r.WrapUp && (p.maxTurns <= 0 || BudgetWrapupMaxTurns < p.maxTurns) {
+		if final && (p.maxTurns <= 0 || BudgetWrapupMaxTurns < p.maxTurns) {
 			return BudgetWrapupMaxTurns
 		}
 		return p.maxTurns
 	}
 	rem := r.Meter.Remaining()
 	capTurns := rem.Turns
-	if r.WrapUp {
+	if final {
 		if capTurns == Unlimited {
 			capTurns = BudgetWrapupMaxTurns
 		} else {

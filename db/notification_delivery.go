@@ -28,6 +28,23 @@ import (
 // itself; the engine is just the executor.
 const MaxNotifyAttempts = 3
 
+// UnknownOutcomeError closes a delivery whose last allowed attempt was
+// interrupted before its result was recorded.
+const UnknownOutcomeError = "interrupted on the last attempt: the outcome is unknown and the message may already have arrived"
+
+// FailExhaustedDeliveries closes the deliveries left in sending by an
+// interrupted last attempt, once their lease has expired. They are not claimed
+// again; a manual resend zeroes the counter and sends them.
+func (d *DB) FailExhaustedDeliveries(ctx context.Context) (int64, error) {
+	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries SET state=$1, last_error=$2
+WHERE state=$3 AND next_attempt_at <= now() AND attempts >= $4`,
+		NotifyStateFailed, UnknownOutcomeError, NotifyStateSending, MaxNotifyAttempts)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // MaxDigestBatchSize is the maximum number of deliveries merged into one digest batch.
 //
 // The reason it exists is resources: if a digest period sweeps up tens of thousands of
@@ -95,11 +112,7 @@ func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*Notification
 		&channel.ID, &channel.Name, &channel.Kind, &chEnabled, &channel.Config, &channel.Mode, &channel.Filter, &channel.RatePerMin); err != nil {
 		return nil, err
 	}
-	cfg, err := openSecret(colNotifConfig, string(channel.Config))
-	if err != nil {
-		return nil, err
-	}
-	channel.Config = json.RawMessage(cfg)
+	openChannelConfig(&channel)
 	dl.LastError = lastErr.String
 	if batchID.Valid {
 		dl.BatchID = &batchID.Int64
@@ -147,11 +160,12 @@ func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
+  AND (dd.state = $2 OR dd.attempts < $6)
   AND c.enabled AND c.mode = $4
 ORDER BY dd.next_attempt_at, dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $5`,
-		args: []any{channelID, NotifyStatePending, NotifyStateSending, NotifyModeRealtime, limit},
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, NotifyModeRealtime, limit, MaxNotifyAttempts},
 	}, nil)
 }
 
@@ -172,9 +186,10 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
   SELECT 1 FROM notification_deliveries d
   JOIN notification_channels c ON c.id = d.channel_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
+    AND (d.state = $2 OR d.attempts < $5)
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
-)`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
+)`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds()), MaxNotifyAttempts).Scan(&due)
 	return due, err
 }
 
@@ -209,10 +224,11 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
+  AND (dd.state = $2 OR dd.attempts < $5)
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,
-		args: []any{channelID, NotifyStatePending, NotifyStateSending, limit},
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, limit, MaxNotifyAttempts},
 	}, func(tx *sql.Tx, ids []int64) error {
 		batchID := ids[0]
 		for _, id := range ids {

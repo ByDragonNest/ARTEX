@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,10 +92,9 @@ func TestTargetOnlyGuardSkipsRules(t *testing.T) {
 	}
 
 	// Control: on the same store-less interceptor the full guard does reach the
-	// rule store and panics, which hook.Registry.PreToolUse recovers fail-closed
-	// into a hook-failure block; that is what makes the unblocked passes below
-	// meaningful.
-	if block, msg, _ := NewWithInterceptor(intercept.New(nil)).Hooks().PreToolUse(context.Background(), calls[0].tool, []byte(calls[0].input)); !block || msg != "a PreToolUse hook failed; the call was blocked" {
+	// rule store and panics, which preToolUse recovers fail-closed into a block;
+	// that is what makes the unblocked passes below meaningful.
+	if block, msg, _ := NewWithInterceptor(intercept.New(nil)).Hooks().PreToolUse(context.Background(), calls[0].tool, []byte(calls[0].input)); !block || !strings.Contains(msg, "a platform safety check failed") {
 		t.Fatalf("control: the full guard was expected to fail reading the rule store, got block=%v msg=%q", block, msg)
 	}
 
@@ -377,6 +377,43 @@ func TestExecuteExtraToolDenyAppliesToInnerTool(t *testing.T) {
 		if !block || !strings.Contains(msg, "the inner tool is forbidden") {
 			t.Errorf("%s: block=%v msg=%q, want the inner deny", name, block, msg)
 		}
+	}
+}
+
+// The agent loop also runs a deferred tool the model calls by its own name: the
+// rules on it must not depend on how it is called.
+func TestDirectCallOfADeferredToolMeetsTheRules(t *testing.T) {
+	rules := []db.InterceptRule{{
+		ID: 1, Name: "deny the tool", Enabled: true, Priority: 50,
+		MatchTarget: "tool_name", MatchType: "regex", Action: "deny",
+		Pattern: `^(?:probe_\w+|mcp__scan__run)$`, Message: "the tool is forbidden",
+	}}
+	gdb := newGateDB(t)
+	gdb.ic.SetRulesForTest(rules)
+	gdb.ic.SetDeferredToolCheck(func(name string) bool { return name == "probe_deferred" })
+	g := NewWithInterceptor(gdb.ic)
+	for name, want := range map[string]bool{"mcp__scan__run": true, "probe_deferred": true, "probe_listed": false} {
+		if block, msg := pre(g, context.Background(), name, `{"target":"203.0.113.7"}`); block != want {
+			t.Errorf("%s: block=%v msg=%q, want %v", name, block, msg, want)
+		}
+	}
+	// Planner and main agent: the built-in deny rules, both ways.
+	builtin := slices.Clone(rules)
+	builtin[0].Name = "[built-in] deny the tool"
+	gdb.ic.SetRulesForTest(builtin)
+	targetOnly := NewTargetOnly(gdb.ic)
+	for tool, input := range map[string]string{
+		"mcp__scan__run":   `{"target":"203.0.113.7"}`,
+		"ExecuteExtraTool": `{"tool_name":"mcp__scan__run","params":{"target":"203.0.113.7"}}`,
+	} {
+		if block, msg := pre(targetOnly, context.Background(), tool, input); !block {
+			t.Errorf("target-only guard: %s: block=%v msg=%q, want a deny", tool, block, msg)
+		}
+	}
+	// An operator who took ExecuteExtraTool out of the scope took them out too.
+	gdb.ic.SetRulesForTest(rules, "Bash")
+	if block, msg := pre(g, context.Background(), "mcp__scan__run", `{"target":"203.0.113.7"}`); block {
+		t.Errorf("outside the scope: blocked: %s", msg)
 	}
 }
 

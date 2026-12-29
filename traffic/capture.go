@@ -1,17 +1,16 @@
 package traffic
 
 import (
-	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,11 +18,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
-	xproxy "golang.org/x/net/proxy"
 )
 
 // CaptureMarkerUser is the Proxy-Authorization user a sandbox egress proxy
@@ -96,6 +97,9 @@ func WithFingerprintPin(ctx context.Context, reportTLSFailure func(error), repor
 type upstreamPin struct {
 	dial PinDial
 	ctx  context.Context
+	// permanent marks the ticket of the connections that have no pin of their
+	// own (checkedLeg).
+	permanent bool
 }
 
 // upstreamRoute is where the upstream connections of one client connection
@@ -115,6 +119,7 @@ type upstreamRoute struct {
 	// Fingerprint pins preserve the read-only request and response the caller
 	// sent and authenticate origin TLS before the recorder sends HTTP bytes.
 	bypassRewrites      bool
+	connectHost         atomic.Pointer[string] // set by the CONNECT (intercept)
 	verifyTargetTLS     bool
 	reportTLSFailure    func(error)
 	reportOriginFailure func(error)
@@ -361,6 +366,13 @@ func (t *Traffic) rememberFlowTask(f *mproxy.Flow) {
 	if id := t.taskIDForConn(f.ConnContext.ClientConn); id != "" {
 		t.flowTasks.Store(keyOf(f), id)
 	}
+	// Kept per flow too: go-mitmproxy can close the client connection before it
+	// reports the failure of the request.
+	if v, ok := t.routes.Load(f.ConnContext.ClientConn.Id); ok {
+		if host := v.(*upstreamRoute).connectHost.Load(); host != nil {
+			t.flowHosts.Store(keyOf(f), *host)
+		}
+	}
 }
 
 // rememberFingerprintFlow captures the route while the connection is live, so
@@ -417,6 +429,7 @@ func (t *Traffic) takeFlowDurationMs(f *mproxy.Flow) int64 {
 func (t *Traffic) takeFlowTaskID(f *mproxy.Flow) string {
 	if f != nil {
 		t.fingerprintFlows.Delete(keyOf(f))
+		t.flowHosts.Delete(keyOf(f))
 		if v, ok := t.flowTasks.LoadAndDelete(keyOf(f)); ok {
 			return v.(string)
 		}
@@ -430,6 +443,7 @@ func (t *Traffic) forgetFlowTask(f *mproxy.Flow) {
 	if f != nil {
 		t.flowTasks.Delete(keyOf(f))
 		t.flowStarts.Delete(keyOf(f))
+		t.flowHosts.Delete(keyOf(f))
 		t.fingerprintFlows.Delete(keyOf(f))
 	}
 }
@@ -468,6 +482,7 @@ func (t *Traffic) bypassRewritesForFlow(f *mproxy.Flow) bool {
 func (t *Traffic) connOpened(c *mproxy.ClientConn) {
 	if c != nil && c.Conn != nil {
 		t.conns.Store(connKey(c.Conn.RemoteAddr().String()), c.Id)
+		t.clientConns.Store(c.Id, c.Conn)
 	}
 }
 
@@ -476,6 +491,12 @@ func (t *Traffic) connClosed(c *mproxy.ClientConn) {
 		return
 	}
 	t.routes.Delete(c.Id)
+	t.clientConns.Delete(c.Id)
+	// Removed only once its end is written: Close writes those still listed.
+	if v, ok := t.tunnels.Load(c.Id); ok {
+		t.tunnelClosed(v.(*tunnel))
+		t.tunnels.Delete(c.Id)
+	}
 	if c.Conn != nil {
 		// Only this connection's entry: the address may already belong to a
 		// newer one.
@@ -550,6 +571,14 @@ func (t *Traffic) pinLeg() (string, error) {
 			return
 		}
 		t.pinLegAddr = ln.Addr().String()
+		// The permanent ticket of every connection without a leg of its own:
+		// the recording proxy then never resolves or dials a target itself.
+		ticket := rand.Text()
+		t.pinTickets.Store(ticket, &upstreamPin{permanent: true, ctx: context.Background(),
+			dial: func(ctx context.Context, network, addr string, open DialFunc) (net.Conn, error) {
+				return open(ctx, network, addr)
+			}})
+		t.directLeg = &url.URL{Scheme: "http", User: url.UserPassword(pinLegUser, ticket), Host: t.pinLegAddr}
 		srv := &http.Server{Handler: http.HandlerFunc(t.servePinLeg), ReadHeaderTimeout: 15 * time.Second}
 		go func() { _ = srv.Serve(ln) }()
 		if t.closed != nil {
@@ -560,6 +589,19 @@ func (t *Traffic) pinLeg() (string, error) {
 		}
 	})
 	return t.pinLegAddr, t.pinLegErr
+}
+
+// checkedLeg is the upstream proxy of a captured request that has no leg of
+// its own: the pin leg, where openUpstream resolves, checks and dials the
+// target on the current route.
+func (t *Traffic) checkedLeg() (*url.URL, error) {
+	if _, err := t.pinLeg(); err != nil {
+		return nil, err
+	}
+	if t.egressRoute().Mode() == egressroute.ModeBlocked {
+		return nil, egressroute.ErrBlocked
+	}
+	return t.directLeg, nil
 }
 
 // servePinLeg is the pinned leg: a proxy only the recording proxy uses, with
@@ -584,13 +626,23 @@ func (t *Traffic) servePinLeg(w http.ResponseWriter, r *http.Request) {
 		defer stop()
 		return pin.dial(pinCtx, network, target, t.openUpstream)
 	}
+	// An ordinary captured request gets the empty 502 the recording proxy
+	// answers when it cannot connect: the reason stays in the log.
+	fail := func(status int, err error) {
+		if pin.permanent {
+			slog.Warn("[traffic] upstream not opened", "host", r.Host, "err", err)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		http.Error(w, err.Error(), status)
+	}
 	if r.Method != http.MethodConnect {
-		pinForward(w, r, dial)
+		pinForward(w, r, dial, pin.permanent, fail)
 		return
 	}
 	up, err := dial(r.Context(), "tcp", r.Host)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		fail(http.StatusForbidden, err)
 		return
 	}
 	defer up.Close()
@@ -629,7 +681,7 @@ func (t *Traffic) servePinLeg(w http.ResponseWriter, r *http.Request) {
 }
 
 // pinForward sends one plain-HTTP request to its target over dial.
-func pinForward(w http.ResponseWriter, r *http.Request, dial DialFunc) {
+func pinForward(w http.ResponseWriter, r *http.Request, dial DialFunc, permanent bool, fail func(int, error)) {
 	if !r.URL.IsAbs() || !strings.EqualFold(r.URL.Scheme, "http") {
 		http.Error(w, "pinned leg: CONNECT or an absolute http URL only", http.StatusBadRequest)
 		return
@@ -638,10 +690,13 @@ func pinForward(w http.ResponseWriter, r *http.Request, dial DialFunc) {
 	out.RequestURI = ""
 	out.Header.Del("Proxy-Authorization")
 	out.Header.Del("Proxy-Connection")
+	if _, ok := out.Header["User-Agent"]; !ok {
+		out.Header.Set("User-Agent", "") // add none of this process's own
+	}
 	tr := &http.Transport{DialContext: dial, DisableKeepAlives: true, DisableCompression: true}
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		fail(http.StatusBadGateway, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -650,106 +705,38 @@ func pinForward(w http.ResponseWriter, r *http.Request, dial DialFunc) {
 			w.Header().Add(k, v)
 		}
 	}
+	// The server would add its own Date and a sniffed Content-Type, and the
+	// record would show them as the target's.
+	for _, k := range []string{"Date", "Content-Type"} {
+		if _, ok := resp.Header[k]; !ok {
+			w.Header()[k] = nil
+		}
+	}
 	// One request per leg connection: the ticket in the leg's address makes
 	// an idle one useless to every other pin.
-	w.Header().Set("Connection", "close")
+	if !permanent {
+		w.Header().Set("Connection", "close")
+	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	// Flushed as it arrives: a streamed response must not wait in a buffer.
+	_, _ = io.Copy(flushWriter{w}, resp.Body)
 }
 
-// openUpstream opens addr the way the recording proxy leaves this host:
-// through the global egress proxy when one is set (SetUpstreamProxy),
-// directly otherwise. A pinned connection's dial uses it for the address it
-// approved, so the pin changes who resolves and checks the target, not the
-// address the target sees.
+type flushWriter struct{ w http.ResponseWriter }
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if fl, ok := f.w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	return n, err
+}
+
+// openUpstream opens addr the way the recording proxy leaves this host, on its
+// egress route: through the global egress proxy, directly, or not at all. A
+// pinned connection's dial uses it for the address it approved, so the pin
+// changes who resolves and checks the target, not the address the target sees.
+// The bans and the proxy-as-target refusal apply here too.
 func (t *Traffic) openUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
-	u := t.upstream.Load()
-	if u == nil {
-		var d net.Dialer
-		return d.DialContext(ctx, network, addr)
-	}
-	return dialUpstreamProxy(ctx, u, network, addr)
-}
-
-// ProxyDialer returns a dialer that opens only the address it receives through
-// raw. Callers resolve and approve the target first, then pass the resulting IP
-// address here; HTTP proxies therefore receive CONNECT for that pinned address
-// instead of resolving the target name themselves.
-func ProxyDialer(raw string) (DialFunc, error) {
-	u, err := ValidateProxyURL(raw)
-	if err != nil {
-		return nil, err
-	}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialUpstreamProxy(ctx, u, network, addr)
-	}, nil
-}
-
-func dialUpstreamProxy(ctx context.Context, u *url.URL, network, addr string) (net.Conn, error) {
-	if u.Scheme == "socks5" {
-		var auth *xproxy.Auth
-		if u.User != nil {
-			pass, _ := u.User.Password()
-			auth = &xproxy.Auth{User: u.User.Username(), Password: pass}
-		}
-		d, err := xproxy.SOCKS5("tcp", u.Host, auth, xproxy.Direct)
-		if err != nil {
-			return nil, errors.New("global egress proxy: " + err.Error())
-		}
-		return d.(xproxy.ContextDialer).DialContext(ctx, network, addr)
-	}
-	var d net.Dialer
-	return dialHTTPUpstreamProxy(ctx, u, addr, d.DialContext)
-}
-
-func dialHTTPUpstreamProxy(ctx context.Context, u *url.URL, addr string, connect DialFunc) (net.Conn, error) {
-	conn, err := connect(ctx, "tcp", u.Host)
-	if err != nil {
-		return nil, errors.New("global egress proxy: cannot connect")
-	}
-	rawConn := conn
-	defer context.AfterFunc(ctx, func() { _ = rawConn.Close() })()
-	if u.Scheme == "https" {
-		// Keep the proxy hop consistent with the recorder, WebFetch and Bash.
-		// Supporting private proxy CAs is a separate, shared egress setting.
-		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true})
-		if err := tc.HandshakeContext(ctx); err != nil {
-			conn.Close()
-			return nil, errors.New("global egress proxy: TLS handshake failed")
-		}
-		conn = tc
-	}
-	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: http.Header{}}
-	if u.User != nil {
-		pass, _ := u.User.Password()
-		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+pass)))
-	}
-	if err := req.Write(conn); err != nil {
-		conn.Close()
-		return nil, errors.New("global egress proxy: CONNECT failed")
-	}
-	// Byte by byte up to the end of the header: nothing of the tunnel is read
-	// ahead, so the connection can be handed over as it is.
-	br := bufio.NewReaderSize(oneByteReader{conn}, 1)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		conn.Close()
-		return nil, errors.New("global egress proxy: CONNECT failed")
-	}
-	if resp.StatusCode != http.StatusOK {
-		conn.Close()
-		return nil, errors.New("global egress proxy: CONNECT refused with status " + strconv.Itoa(resp.StatusCode))
-	}
-	return conn, nil
-}
-
-// oneByteReader hands out one byte per Read, so a bufio.Reader on top of it
-// never holds bytes past the ones it has returned.
-type oneByteReader struct{ r io.Reader }
-
-func (o oneByteReader) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	return o.r.Read(p[:1])
+	return intercept.PanelDialer(t.egressRoute, nil)(ctx, network, addr)
 }

@@ -208,6 +208,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clientConn.Close()
 
+	pol.logDecision(host, port, addr.String(), p.proto("https-connect"), EgressDecisionOpen, 0)
 	_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 	n := relayBidirectional(clientConn, buf, up)
 	pol.logDecision(host, port, addr.String(), p.proto("https-connect"), "allow", n)
@@ -259,11 +260,18 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 			DisableKeepAlives: true,
 		}
+		// With capture nothing is open yet: the direct leg logs it.
+		p.Policy.logDecision(host, port, addr.String(), p.proto("http"), EgressDecisionOpen, 0)
 	}
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		p.Policy.logDecision(host, port, addr.String(), p.proto("http"), EgressDecisionError, 0)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		msg := err.Error()
+		if p.Policy.routed() {
+			// The error names the connection's peer: the global proxy.
+			msg = "egress: upstream request failed"
+		}
+		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -279,7 +287,6 @@ func (p *EgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ServeSOCKS5 accepts RFC 1928 SOCKS5 TCP CONNECT connections on ln using the same Policy.
 func (p *EgressProxy) ServeSOCKS5(ctx context.Context, ln net.Listener) error {
-	p.socksLn = ln
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -368,6 +375,8 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 	}
 	up, addr, err := pol.DialPinned(ctx, host, port, p.proto("socks5"))
 	if err != nil {
+		// A slow global proxy may have used the handshake's time.
+		_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 		_, _ = c.Write([]byte{0x05, socksReplyCode(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
@@ -377,6 +386,7 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 		deadline := time.Now().Add(adbControlTimeout)
 		_ = c.SetDeadline(deadline)
 		_ = up.SetDeadline(deadline)
+		pol.logDecision(host, port, addr.String(), p.proto("socks5"), EgressDecisionOpen, 0)
 		if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 			return
 		}
@@ -390,6 +400,7 @@ func (p *EgressProxy) handleSOCKS5Conn(ctx context.Context, c net.Conn) {
 	}
 
 	_ = c.SetDeadline(time.Time{})
+	pol.logDecision(host, port, addr.String(), p.proto("socks5"), EgressDecisionOpen, 0)
 	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 	n := relayBidirectional(c, br, up)
 	pol.logDecision(host, port, addr.String(), p.proto("socks5"), "allow", n)
@@ -469,7 +480,7 @@ func (p *EgressProxy) Close() error {
 // upstream that cannot be reached, is a 502 so the client does not read it as
 // a missing approval.
 func egressErrorStatus(err error) int {
-	if errors.Is(err, ErrEgressDNS) || errors.Is(err, ErrEgressUpstream) {
+	if errors.Is(err, ErrEgressDNS) || errors.Is(err, ErrEgressUpstream) || isRouteError(err) {
 		return http.StatusBadGateway
 	}
 	return http.StatusForbidden
@@ -477,13 +488,16 @@ func egressErrorStatus(err error) int {
 
 // socksReplyCode is egressErrorStatus for SOCKS5 (RFC 1928): 0x04 host
 // unreachable for a name without addresses, 0x05 connection refused for an
-// upstream failure, 0x02 not allowed by ruleset otherwise.
+// upstream failure, 0x01 general failure for the global proxy (never read as a
+// closed port), 0x02 not allowed by ruleset otherwise.
 func socksReplyCode(err error) byte {
 	switch {
 	case errors.Is(err, ErrEgressDNS):
 		return 0x04
 	case errors.Is(err, ErrEgressUpstream):
 		return 0x05
+	case isRouteError(err):
+		return 0x01
 	}
 	return 0x02
 }

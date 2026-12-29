@@ -145,6 +145,22 @@ func (c *Client) doOnce(ctx context.Context, method, path string, raw []byte, ou
 	}
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(string(respRaw))
+		var coded struct {
+			Code     string `json:"code"`
+			Revision uint64 `json:"revision"`
+			Boot     string `json:"boot"`
+		}
+		_ = json.Unmarshal(respRaw, &coded)
+		switch coded.Code {
+		case ErrCodeStalePolicy:
+			return &StalePolicyError{Revision: coded.Revision, Boot: coded.Boot}
+		case ErrCodeUnsupported:
+			return fmt.Errorf("%w: %w: %s", ErrBadRequest, ErrUnsupported, msg)
+		case ErrCodeEgressOpen:
+			return fmt.Errorf("%w: %s", ErrEgressOpen, msg)
+		case ErrCodeRecovering:
+			return fmt.Errorf("%w: %w", ErrRunnerUnavailable, ErrRecovering)
+		}
 		switch resp.StatusCode {
 		case http.StatusBadRequest:
 			return fmt.Errorf("%w: %s", ErrBadRequest, msg)
@@ -204,5 +220,20 @@ func (c *Client) Delete(ctx context.Context, taskID string) (DeleteResponse, err
 	}
 	var out DeleteResponse
 	err := c.doJSON(ctx, http.MethodDelete, "/v1/tasks/"+url.PathEscape(taskID), nil, &out)
+	return out, err
+}
+
+// UpdateEgress calls PUT /v1/tasks/{id}/egress. A runner without the route
+// answers 404, returned as ErrUnsupported: it must not read as "no such task,
+// nothing to revoke".
+func (c *Client) UpdateEgress(ctx context.Context, taskID string, spec *EgressSpec) (EgressUpdateResponse, error) {
+	if err := ValidateTaskID(taskID); err != nil {
+		return EgressUpdateResponse{}, err
+	}
+	var out EgressUpdateResponse
+	err := c.doJSON(ctx, http.MethodPut, "/v1/tasks/"+url.PathEscape(taskID)+"/egress", EgressUpdateRequest{Egress: spec}, &out)
+	if errors.Is(err, ErrNotFound) {
+		return out, fmt.Errorf("%w: %w: this runner cannot update the egress of a running task", ErrBadRequest, ErrUnsupported)
+	}
 	return out, err
 }

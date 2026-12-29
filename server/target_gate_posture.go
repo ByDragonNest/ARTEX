@@ -5,6 +5,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 const targetGatePostureQueryTimeout = 5 * time.Second
@@ -23,5 +25,10 @@ func (s *Server) targetGatePosture(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "target-gate posture unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, posture)
+	// sandbox_mode lets the UI say, where Turbo is switched on, that nothing
+	// isolates the network.
+	writeJSON(w, http.StatusOK, struct {
+		db.TargetGatePosture
+		SandboxMode string `json:"sandbox_mode"`
+	}{posture, s.sandboxMode})
 }

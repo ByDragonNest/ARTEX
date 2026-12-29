@@ -237,7 +237,8 @@ func (f *targetScopeFixture) plannerLoopRound(t *testing.T, task *Task) scopePro
 // its session carried.
 func (f *targetScopeFixture) finalPlannerRound(t *testing.T, task *Task) scopeProbe {
 	t.Helper()
-	probe := newScopeProbeProvider()
+	// The final round refuses every tool outside its allowlist before the guard.
+	probe := newScopeProbeProviderFor("graph_overview")
 	f.usePlanner(probe)
 	f.e.runFinalPlannerRound(context.Background(), task, false, nil)
 	return probe.first(t)
@@ -323,7 +324,7 @@ func TestEveryAgentKindCarriesTargetScope(t *testing.T) {
 		wantTool   string
 	}{
 		{"planner round", f.plannerLoopRound, intercept.DefaultTargetWaitBound, true, "LS"},
-		{"final planner round", f.finalPlannerRound, 0, true, "LS"},
+		{"final planner round", f.finalPlannerRound, 0, true, "graph_overview"},
 		{"main-agent turn", f.mainAgentTurn, intercept.DefaultTargetWaitBound, true, "graph_overview"},
 		{"worker intent", f.workerIntent, intercept.DefaultTargetWaitBound, false, "LS"},
 	}

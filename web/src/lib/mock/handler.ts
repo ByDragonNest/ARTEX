@@ -820,7 +820,13 @@ function mockScopeRows(
       continue;
     }
     const normalized = normalizeCompanyScopeValue(rule);
-    const row: ScopeRow = { id: nextID++, company_id: companyID, kind: rule.kind, raw: rule.value.trim() };
+    const row: ScopeRow = {
+      id: nextID++,
+      company_id: companyID,
+      kind: rule.kind,
+      raw: rule.value.trim(),
+      approved: true,
+    };
     if (rule.kind === "domain") row.domain = normalized;
     else if (rule.kind === "ip") row.net = `${normalized}/${normalized.includes(":") ? 128 : 32}`;
     else if (rule.kind === "cidr") row.net = normalized;
@@ -1234,7 +1240,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       status: "created",
       target_gate: requestedTargetGate ?? hasScope,
       target_gate_opt_out: requestedTargetGate === false,
-      turbo: b.turbo !== false,
+      turbo: b.turbo === true,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,
@@ -1619,6 +1625,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const current = mockTaskScopes.get(seg[1]) ?? [];
     const kind = String(b.kind ?? "") as TaskScopeRow["kind"];
     const value = String(b.value ?? "").trim();
+    if (b.preview === true) {
+      const company = mockCompanies.find((item) => String(item.id) === value || item.name === value);
+      if (!company) throw new Error("company does not exist");
+      return { company_id: company.id, name: company.name, egress: [], version: "mock" };
+    }
     const row: TaskScopeRow = {
       id: Date.now(),
       task_id: mockTaskAssetID(seg[1]) ?? Number(seg[1]),
@@ -1683,6 +1694,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── Token usage by model (demo: one sample) ──
   if (path === "/llm/records/by-model")
     return {
+      side: { btw: 1800, reporter: 5400 },
       models: [
         {
           model: "claude-opus-4-6",
@@ -1774,6 +1786,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         if (!rule || error) throw new Error(`Scope entry ${index + 1} is invalid: ${error}`);
         return rule;
       });
+      if (b.preview === true) {
+        const entries = rules.map((rule) => ({ kind: rule.kind, value: normalizeCompanyScopeValue(rule) }));
+        const coverageOnly = (kind: string) => kind === "icp" || kind === "keyword";
+        return {
+          network: entries.filter((entry) => !coverageOnly(entry.kind)),
+          coverage: entries.filter((entry) => coverageOnly(entry.kind)),
+          sandbox_mode: "required",
+        };
+      }
       const mutation: TaskAssetScopeMutation = {
         requested: rules.length,
         assets_linked: 0,
@@ -1869,7 +1890,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (!asset.task_ids.includes(numericTaskID)) throw new Error("asset is not linked to the current task");
     asset.task_ids = asset.task_ids.filter((id) => id !== numericTaskID);
     deleteMockTaskAssetSources(seg[1], asset.id);
-    return { detached: asset.id };
+    if (q.get("close_network") !== "true") return { detached: asset.id };
+    return {
+      detached: asset.id,
+      network: { host: asset.domain || asset.ip || "", revoked: [], still_open: [], sandbox_mode: "required" },
+    };
   }
   if (seg[0] === "tasks" && seg[2] === "intent-assets" && seg.length === 3 && m === "GET") {
     let mappings: Array<{ intentID: string; assetID: number; summary: string }> = [];
@@ -1932,12 +1957,46 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "companies" && seg[2] === "scope" && m === "POST") {
     const company = mockCompanies.find((item) => item.id === Number(seg[1]));
     if (!company) throw new Error("company not found");
-    const reset = b.reset === true;
-    const scopeResult = mockScopeRows(company.id, b.scope, reset ? [] : (company.scope ?? []));
-    if (reset && scopeResult.invalid > 0)
+    const current = company.scope ?? [];
+    if (b.reset !== true && seg[3] !== "preview") {
+      const appended = mockScopeRows(company.id, b.scope, current);
+      company.scope = [...current, ...appended.rows];
+      return { added: appended.rows.length, skipped: appended.skipped, invalid: appended.invalid, approved: 0 };
+    }
+    // The mock keeps no version and no task egress: it only reviews the rules.
+    const ids = (value: unknown) => (Array.isArray(value) ? value.map(Number) : []);
+    const approve = ids(b.approve_ids);
+    const discard = ids(b.discard_ids);
+    const edited = mockScopeRows(company.id, b.scope);
+    if (edited.invalid > 0)
       throw new Error("company scope contains invalid rules; the original scope was not overwritten");
-    company.scope = reset ? scopeResult.rows : [...(company.scope ?? []), ...scopeResult.rows];
-    return { added: scopeResult.rows.length, skipped: scopeResult.skipped, invalid: scopeResult.invalid };
+    const key = (row: ScopeRow) => row.domain ?? row.net ?? `${row.kind}|${row.value}`;
+    const wanted = new Set(edited.rows.map(key));
+    const known = new Set(current.map(key));
+    const removed = current.filter((row) => row.approved && !wanted.has(key(row)));
+    const added = edited.rows.filter((row) => !known.has(key(row)));
+    const next = current
+      .filter((row) => !removed.includes(row) && !discard.includes(row.id))
+      .map((row) => (approve.includes(row.id) ? { ...row, approved: true } : row));
+    if (seg[3] === "preview") return { removed, frozen: [], lines: edited.rows };
+    company.scope = [...next, ...added];
+    return {
+      added: added.length,
+      skipped: 0,
+      invalid: 0,
+      approved: approve.length,
+      discarded: discard.length,
+      removed,
+      still_proposed: next.filter((row) => !row.approved && wanted.has(key(row))),
+      removed_from_tasks: [],
+      kept_in_tasks: [],
+      scope_version: "",
+    };
+  }
+  if (seg[0] === "companies" && seg.length === 2 && m === "GET") {
+    const company = mockCompanies.find((item) => item.id === Number(seg[1]));
+    if (!company) throw new Error("company not found");
+    return structuredClone({ company, scope: company.scope ?? [], scope_version: "" });
   }
   if (seg[0] === "companies" && seg.length === 2 && m === "DELETE") {
     const id = Number(seg[1]);
@@ -2354,9 +2413,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── traffic / audit / settings ──
   if (path === "/audit") return D.audit;
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
+  if (path === "/traffic/hosts/impact") {
+    const picked = (b.hosts as string[]) ?? [];
+    const hosts = D.trafficHosts.filter((h) => picked.includes(h.host));
+    return { hosts, exchanges: hosts.reduce((n, h) => n + h.count, 0), tasks: 0, retest_exchanges: 0 };
+  }
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
+  if (path === "/traffic/exchange" && m === "DELETE") return { deleted: 1 };
   if (path === "/traffic/exchange") return D.trafficStreamDetails[q.get("id") ?? ""] ?? D.trafficDetail;
   if (path === "/traffic/stream") {
     const direction = (q.get("direction") ?? "").trim().toLowerCase();
@@ -2396,7 +2461,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/gc") return { removed: 0 };
 
   // ── Tool execution history ──
-  if (path === "/commands" && m === "GET") return { commands: D.commandRecords, total: D.commandRecords.length };
+  if (path === "/commands" && m === "GET") {
+    const commands = D.commandRecords.map((c) => ({ ...c, task_id: c.exploration_id }));
+    return { commands, total: commands.length };
+  }
   if (path === "/commands/stats" && m === "GET") {
     const tally = new Map<string, { tool: string; total: number; errors: number }>();
     for (const c of D.commandRecords) {
@@ -2477,6 +2545,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       title,
       llm_profile_id: typeof b.llm_profile_id === "number" ? b.llm_profile_id : undefined,
       pinned: false,
+      turbo: b.turbo === true,
+      target_gate: b.target_gate === true,
       created_at: now,
       updated_at: now,
     };
@@ -2487,6 +2557,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const conversation = mockConversations.find((item) => item.id === Number(seg[1]));
     if (!conversation) return {};
     if (typeof b.title === "string") conversation.title = b.title.trim();
+    if (typeof b.turbo === "boolean") conversation.turbo = b.turbo;
     if (typeof b.pinned === "boolean") {
       conversation.pinned = b.pinned;
       conversation.pinned_at = b.pinned ? (conversation.pinned_at ?? new Date().toISOString()) : null;
@@ -2630,7 +2701,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       page_size: size,
     };
   }
-  if (path === "/intercept/tool-config") return { enabled_tools: ["bash"] };
+  if (path === "/intercept/tool-config") return { enabled_tools: ["bash"], default_tools: ["bash"] };
   if (path === "/intercept/judge" && m === "GET")
     return {
       enabled: false,

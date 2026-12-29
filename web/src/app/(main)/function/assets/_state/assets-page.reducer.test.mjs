@@ -1,4 +1,4 @@
-import { assetsPageReducer, initialAssetsPageState } from "./assets-page.reducer.ts";
+import { assetsPageReducer, deletionSummary, initialAssetsPageState } from "./assets-page.reducer.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -60,4 +60,39 @@ test("toggling a page selects all rows, then deselects only that page", () => {
   const off = assetsPageReducer(s, { type: "pageRowsToggled", ids: [1, 2] });
   assert.deepEqual([...off.selection], [9]);
   assert.deepEqual([...s.selection].sort(), [1, 2, 9], "previous state not mutated");
+});
+
+test("a new search drops the selection, so nothing hidden by it is deleted", () => {
+  const s = assetsPageReducer(loadedIpTab(), { type: "queryChanged", query: "port=80" });
+  assert.equal(s.selection.size, 0);
+});
+
+test("the confirmation names the selected assets of other pages and counts who is affected", () => {
+  const rows = (...list) => ({ type: "listLoaded", tab: "ip", rows: list, total: 4 });
+  const s = reduce([
+    { type: "tabChanged", tab: "ip" },
+    rows({ id: 1, ip: "10.0.0.1", task_ids: [7], company_id: 1 }, { id: 2, ip: "10.0.0.2", task_ids: [7, 8] }),
+    { type: "pageRowsToggled", ids: [1, 2] },
+    { type: "pageChanged", page: 1 },
+    rows({ id: 3, ip: "10.0.0.3", task_ids: [9], company_id: 2 }),
+    { type: "selection/toggled", id: 3 },
+    { type: "assetDeleteChanged", patch: { ids: [1, 2, 3], open: true } },
+  ]);
+  assert.deepEqual(deletionSummary(s), {
+    hidden: 2,
+    hiddenNames: ["10.0.0.1", "10.0.0.2"],
+    tasks: 3,
+    companies: 2,
+  });
+});
+
+test("a row ticked while the new search loads is still named with its tasks and company", () => {
+  const s = reduce([
+    { type: "tabChanged", tab: "ip" },
+    { type: "listLoaded", tab: "ip", rows: [{ id: 1, ip: "10.0.0.1", task_ids: [7, 8], company_id: 1 }], total: 1 },
+    { type: "queryChanged", query: "port=80" },
+    { type: "selection/toggled", id: 1 },
+    { type: "assetDeleteChanged", patch: { ids: [1], open: true } },
+  ]);
+  assert.deepEqual(deletionSummary(s), { hidden: 0, hiddenNames: [], tasks: 2, companies: 1 });
 });

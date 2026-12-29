@@ -15,7 +15,12 @@ func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
 	size := atoiDefault(q.Get("size"), 50)
 	keyword := q.Get("q")
 
-	records, total, err := s.m.PG().ListCommands(commandTaskFilter(q.Get("task")), keyword, page, size)
+	task, ok := commandTaskFilter(w, q.Get("task"))
+	if !ok {
+		return
+	}
+
+	records, total, err := s.m.PG().ListCommands(task, keyword, page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -28,12 +33,16 @@ func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
 // filtered set, not the page on screen.
 func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	task, ok := commandTaskFilter(w, q.Get("task"))
+	if !ok {
+		return
+	}
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, 200, map[string]any{"stats": []db.ToolStat{}})
 		return
 	}
-	stats, err := pg.ToolStats(commandTaskFilter(q.Get("task")), q.Get("q"))
+	stats, err := pg.ToolStats(task, q.Get("q"))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -41,17 +50,19 @@ func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"stats": stats})
 }
 
-// commandTaskFilter parses the ?task= exploration id. Absent or unparsable → nil
-// (no filter), matching the list endpoint's long-standing lenient behaviour.
-func commandTaskFilter(v string) *int64 {
+// commandTaskFilter parses the ?task= task id; absent means no filter. Anything
+// that is not a positive number answers 400 and reports false: a filter that
+// cannot be read must never list every task.
+func commandTaskFilter(w http.ResponseWriter, v string) (*int64, bool) {
 	if v == "" {
-		return nil
+		return nil, true
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return nil
+	if err != nil || n <= 0 {
+		writeErr(w, 400, "task must be a positive task id")
+		return nil, false
 	}
-	return &n
+	return &n, true
 }
 
 // pgListLLMRecords returns paginated LLM call records.
@@ -91,7 +102,12 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"models": models})
+	side, err := pg.TaskSideSpend(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"models": models, "side": side})
 }
 
 // pgUsageStats returns global llm_usage aggregates for the dashboard's "new" token

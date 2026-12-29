@@ -871,7 +871,7 @@ func (t *ToolSet) runIngestAndroidSurface(ctx context.Context, in json.RawMessag
 	}
 	_ = t.as.SetTaskAssetSource(t.taskID, appAssetID, "agent",
 		"registered via ingest_android_surface (APK sha256 "+apkSHA+")", sourceNodeID)
-	t.writes.Assets++
+	t.wrote(&t.writes.Assets)
 	t.anchorOwner(appAssetID)
 	if t.notify != nil {
 		t.notify()

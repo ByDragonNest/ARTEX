@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egressroute"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 )
@@ -174,8 +176,10 @@ func TestFingerprintDoesNotUseRecorderWithMismatchedUpstream(t *testing.T) {
 	if tr.Proxy != nil {
 		t.Fatal("fingerprint selected recorder whose effective upstream did not match the configured proxy")
 	}
+	intercept.SetEgressRoute(m.EgressRoute)
+	defer intercept.SetEgressRoute(nil)
 	ctx := intercept.WithTargetScope(context.Background(), intercept.TargetScope{Enabled: func() bool { return false }})
-	if _, err := tr.DialContext(ctx, "tcp", "203.0.113.7:80"); err == nil || !strings.Contains(err.Error(), "configured global proxy is invalid") {
+	if _, err := tr.DialContext(ctx, "tcp", "203.0.113.7:80"); !errors.Is(err, egressroute.ErrBlocked) {
 		t.Fatalf("mismatched recorder fallback dial error = %v", err)
 	}
 }
@@ -240,13 +244,18 @@ func TestFingerprintGlobalProxyOpensSandboxPinnedAddress(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
 	}
 
+	// A global proxy that records what each CONNECT asks for.
 	var opened string
-	tr := fingerprintTransportVia(policy, func(_ context.Context, _, addr string) (net.Conn, error) {
-		opened = addr
-		client, peer := net.Pipe()
-		_ = peer.Close()
-		return client, nil
-	})
+	seen := make(chan struct{}, 2)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opened = r.Host
+		w.WriteHeader(http.StatusOK)
+		seen <- struct{}{}
+	}))
+	defer proxy.Close()
+	intercept.SetEgressRoute((&Manager{globalProxy: proxy.URL}).EgressRoute)
+	defer intercept.SetEgressRoute(nil)
+	tr := directFingerprintTransport(policy)
 	ctx := intercept.WithTargetScope(context.Background(), intercept.TargetScope{Enabled: func() bool { return false }})
 	conn, err := tr.DialContext(ctx, "tcp", "target.example:80")
 	if err != nil {

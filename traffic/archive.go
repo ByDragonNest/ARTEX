@@ -19,6 +19,11 @@ import (
 const (
 	archiveVersionV1 = 1
 	archiveVersionV2 = 2
+	// V3 keeps each exchange's owner, completeness and duration.
+	archiveVersionV3 = 3
+	// V4 adds why an exchange is incomplete, the stream messages and the full
+	// rewrite trace (see archive_v4.go).
+	archiveVersionV4 = 4
 	// maxIndexCompressedInput leaves room for framing overhead and incompressible data.
 	maxIndexCompressedInput = 2 * maxIndexBody
 )
@@ -30,6 +35,8 @@ type ArchiveSnapshot struct {
 	Version   int               `json:"version"`
 	Exchanges []ArchiveExchange `json:"exchanges"`
 	Blobs     []string          `json:"blobs"`
+	Streams   *ArchiveRows      `json:"streams,omitempty"`
+	Rewrites  *ArchiveRows      `json:"rewrites,omitempty"`
 }
 
 type ArchiveExchange struct {
@@ -51,26 +58,42 @@ type ArchiveExchange struct {
 	RespBlob       string  `json:"resp_blob,omitempty"`
 	Rewritten      bool    `json:"rewritten,omitempty"`
 	RewriteRuleIDs []int64 `json:"rewrite_rule_ids,omitempty"`
+	TaskID         string  `json:"task_id,omitempty"`
+	Incomplete     bool    `json:"incomplete,omitempty"`
+	DurationMs     int64   `json:"duration_ms,omitempty"`
+	WireError      string  `json:"wire_error,omitempty"`
 }
 
-// ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// ExportHosts writes an exact-host snapshot to dir.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
 	}
+	return t.export("host", uniqueArchiveHosts(hosts), dir)
+}
+
+// ExportTasks writes to dir the exchanges owned by owners, a task's id and those
+// of its retests, whatever their host: a task archive carries no other traffic.
+func (t *Traffic) ExportTasks(owners []string, dir string) (int64, error) {
+	if t == nil || len(owners) == 0 {
+		return 0, nil
+	}
+	return t.export("task_id", owners, dir)
+}
+
+// export holds the traffic writer lock while reading SQLite and blobs, so each
+// body and its index row come from one consistent point in time.
+func (t *Traffic) export(col string, values []string, dir string) (int64, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		return 0, err
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	unique := uniqueArchiveHosts(hosts)
-	placeholders := make([]string, len(unique))
-	args := make([]any, len(unique))
-	for i, host := range unique {
+	placeholders := make([]string, len(values))
+	args := make([]any, len(values))
+	for i, value := range values {
 		placeholders[i] = "?"
-		args[i] = host
+		args[i] = value
 	}
 	// Keep a single cursor even with a one-connection pool. Aggregate the
 	// trace separately so multiple applied rules never duplicate large bodies.
@@ -79,14 +102,15 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
   b.id IS NOT NULL, COALESCE(b.req_head,''), b.req_body, COALESCE(b.req_blob,''),
   COALESCE(b.resp_head,''), b.resp_body, COALESCE(b.resp_blob,''),
   (SELECT json_group_array(DISTINCT r.rule_id ORDER BY r.rule_id) FILTER (WHERE r.rule_id IS NOT NULL)
-   FROM exchange_rewrites r WHERE r.exchange_id=e.id AND r.outcome='applied' HAVING count(*)>0)
+   FROM exchange_rewrites r WHERE r.exchange_id=e.id AND r.outcome='applied' HAVING count(*)>0),
+  e.task_id, e.incomplete, COALESCE(e.duration_ms,0), e.wire_error
 FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id
-WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
+WHERE e.`+col+` IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: archiveVersionV2}
+	snapshot := ArchiveSnapshot{Version: archiveVersionV4}
 	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
@@ -96,7 +120,7 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
 			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath,
 			&hasBody, &item.ReqHead, &item.ReqBody, &item.ReqBlob,
-			&item.RespHead, &item.RespBody, &item.RespBlob, &ruleIDs); err != nil {
+			&item.RespHead, &item.RespBody, &item.RespBlob, &ruleIDs, &item.TaskID, &item.Incomplete, &item.DurationMs, &item.WireError); err != nil {
 			return 0, err
 		}
 		if !hasBody {
@@ -131,6 +155,19 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
 		return 0, err
 	}
 	_ = rows.Close()
+	ofExported := ` WHERE exchange_id IN (SELECT id FROM exchanges WHERE ` + col + ` IN (` + strings.Join(placeholders, ",") + `)) ORDER BY exchange_id,seq`
+	snapshot.Streams, err = exportRows(t.db, filepath.Join(dir, archiveStreamsFile),
+		`SELECT `+archiveStreamColumns+` FROM stream_messages`+ofExported, args,
+		(*archiveStreamMessage).columns, func(m *archiveStreamMessage) *string { return m.PayloadBlob }, blobs)
+	if err != nil {
+		return 0, err
+	}
+	snapshot.Rewrites, err = exportRows(t.db, filepath.Join(dir, archiveRewritesFile),
+		`SELECT `+archiveRewriteColumns+` FROM exchange_rewrites`+ofExported, args,
+		(*archiveRewrite).columns, func(r *archiveRewrite) *string { return r.AfterBlob }, blobs)
+	if err != nil {
+		return 0, err
+	}
 	// Sort the materialized entries, keeping body bytes out of SQLite's sorter.
 	sort.Slice(snapshot.Exchanges, func(i, j int) bool {
 		a, b := &snapshot.Exchanges[i], &snapshot.Exchanges[j]
@@ -186,8 +223,14 @@ func splitLegacyArchiveHTTP(raw []byte) (string, []byte) {
 	return string(raw), nil
 }
 
-// ImportArchive imports only missing exchange IDs. Current hot rows always win,
+// ImportArchive imports only missing exchange IDs. Archives before version 3 do
+// not say who sent an exchange, so theirs stay without a task.
+// Current hot rows always win,
 // and repeated restore attempts are safe after a partial external failure.
+// From version 3 the archive names who sent each exchange: a row already there
+// under another owner is not the archived one, and fails the restore so that the
+// package is kept. A row with no owner that is a copy of the archived exchange (a
+// full HAR export keeps the ids) is replaced by it.
 // Version 1 archives carry no rewrite provenance (imported as unrewritten).
 // Version 2 archives carry per-exchange rewritten + rewrite_rule_ids and
 // reconstruct minimal applied rows in exchange_rewrites (phase='archived',
@@ -208,7 +251,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return 0, err
 	}
-	if snapshot.Version != archiveVersionV1 && snapshot.Version != archiveVersionV2 {
+	if snapshot.Version < archiveVersionV1 || snapshot.Version > archiveVersionV4 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
 	t.wmu.Lock()
@@ -253,17 +296,46 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
+	added := make(map[string]bool)
+	var inTheWay []string
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+		insert := func() (bool, error) {
+			res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,incomplete,duration_ms,wire_error)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+				item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.TaskID, item.Incomplete, item.DurationMs, item.WireError)
+			if err != nil {
+				return false, err
+			}
+			n, _ := res.RowsAffected()
+			return n > 0, nil
+		}
+		inserted, err := insert()
 		if err != nil {
 			return imported, err
 		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
+		if !inserted && snapshot.Version >= archiveVersionV3 {
+			owner, isCopy, err := exchangeInTheWay(tx, &item)
+			if err != nil {
+				return 0, err
+			}
+			switch {
+			case owner == item.TaskID:
+			case owner == "" && isCopy:
+				if _, err := t.deleteWhere(tx, `id=?`, item.ID); err != nil {
+					return 0, err
+				}
+				if inserted, err = insert(); err != nil {
+					return 0, err
+				}
+			default:
+				address, _, _ := strings.Cut(redactURLUserinfo(item.URL), "?")
+				inTheWay = append(inTheWay, fmt.Sprintf("%s (host %s, %s %s)", item.ID, item.Host, item.Method, address))
+			}
+		}
+		if !inserted {
 			continue
 		}
+		added[item.ID] = true
 		reqHeader, respHeader := archiveBodyHeaders(item)
 		reqB, err := t.archiveBody(item.ReqBody, item.ReqBlob, reqHeader.Get("Content-Type"), createdBlobs)
 		if err != nil {
@@ -285,7 +357,7 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, reqB.inline, nullIfEmpty(reqB.has
 				}
 			}
 		}
-		if snapshot.Version >= archiveVersionV2 && item.Rewritten {
+		if snapshot.Version >= archiveVersionV2 && snapshot.Version < archiveVersionV4 && item.Rewritten {
 			if err := insertArchivedRewriteProvenance(tx, item.ID, item.RewriteRuleIDs); err != nil {
 				return imported, err
 			}
@@ -309,6 +381,16 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, reqB.inline, nullIfEmpty(reqB.has
 			}
 		}
 		imported++
+	}
+	if n := len(inTheWay); n > 0 {
+		return 0, fmt.Errorf("%d of the task's exchanges are already in the store under another task, or differ from the archived ones: "+
+			"nothing was restored and the package is kept. Delete each on the Traffic page (open it, then \"Delete exchange\") and restore again: %s",
+			n, strings.Join(inTheWay[:min(n, 10)], "; "))
+	}
+	if snapshot.Version >= archiveVersionV4 {
+		if err := importRows(tx, dir, &snapshot, added); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return imported, err
@@ -493,4 +575,32 @@ func uniqueArchiveHosts(hosts []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// exchangeInTheWay reads the row that holds the id of item: its owner, and whether
+// it is a copy of item with nothing of its own, as a HAR import leaves it: same
+// host, request line, time, status and bodies, no messages and no rewrite trace.
+func exchangeInTheWay(tx *sql.Tx, item *ArchiveExchange) (owner string, isCopy bool, err error) {
+	var host, method, address, reqBlob, respBlob string
+	var reqBody, respBody []byte
+	var ts, rows int64
+	var status int
+	if err := tx.QueryRow(`SELECT e.task_id,e.host,e.method,e.url,e.ts,e.status,COALESCE(b.req_blob,''),b.req_body,COALESCE(b.resp_blob,''),b.resp_body,
+  (SELECT COUNT(*) FROM stream_messages m WHERE m.exchange_id=e.id)+(SELECT COUNT(*) FROM exchange_rewrites r WHERE r.exchange_id=e.id)
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?`, item.ID).Scan(
+		&owner, &host, &method, &address, &ts, &status, &reqBlob, &reqBody, &respBlob, &respBody, &rows); err != nil {
+		return "", false, err
+	}
+	// A body has the same digest whether it is stored inline or as a blob.
+	digest := func(blob string, body []byte) string {
+		if blob != "" {
+			return strings.ToLower(blob)
+		}
+		sum := sha256.Sum256(body)
+		return hex.EncodeToString(sum[:])
+	}
+	isCopy = rows == 0 && foldHost(host) == foldHost(item.Host) && method == item.Method && address == item.URL &&
+		ts == item.TS && status == item.Status &&
+		digest(reqBlob, reqBody) == digest(item.ReqBlob, item.ReqBody) && digest(respBlob, respBody) == digest(item.RespBlob, item.RespBody)
+	return owner, isCopy, nil
 }

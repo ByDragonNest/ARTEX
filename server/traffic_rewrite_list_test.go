@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 )
@@ -153,10 +154,11 @@ func TestTaskArchiveRestorePreservesRewriteProvenanceAndV1DoesNot(t *testing.T) 
 	tid := *finding.TaskID
 	s.ctx = ctx
 
+	owner := tid // the task the next flows are recorded for
 	seedHostFlow := func(host, id, path string) {
 		t.Helper()
-		if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,100,?,'GET',?,?,200,'text/plain',0,4,'')`, id, host, path, "https://"+host+path); err != nil {
+		if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
+VALUES(?,100,?,'GET',?,?,200,'text/plain',0,4,'',?)`, id, host, path, "https://"+host+path, strconv.FormatInt(owner, 10)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body)
@@ -171,7 +173,7 @@ VALUES(?,?, 'HTTP/1.1 200 OK', ?, ?)`, id, "GET "+path+" HTTP/1.1\nHost: "+host,
 			if tool.Name() != "traffic_get" {
 				continue
 			}
-			res, err := tool.Call(ctx, json.RawMessage(fmt.Sprintf(`{"id":%q}`, id)), nil)
+			res, err := tool.Call(agent.WithRunInfo(ctx, agent.RunInfo{TaskID: owner}), json.RawMessage(fmt.Sprintf(`{"id":%q}`, id)), nil)
 			if err != nil || res.IsError {
 				t.Fatalf("traffic_get(%s) err=%v res=%s", id, err, res.Flatten())
 			}
@@ -179,6 +181,15 @@ VALUES(?,?, 'HTTP/1.1 200 OK', ?, ?)`, id, "GET "+path+" HTTP/1.1\nHost: "+host,
 		}
 		t.Fatal("traffic_get tool not found")
 		return ""
+	}
+
+	// Archives before version 3 do not carry the capture owner: the operator
+	// assigns it, as only the owner's traffic can be bound.
+	assign := func(taskID, id string) {
+		t.Helper()
+		if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET task_id=? WHERE id=?`, taskID, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	bindAndFetchViewer := func(findingID int64, trafficID string) (rewritten bool, ruleIDs []int64) {
@@ -288,6 +299,7 @@ VALUES(?,?, 'HTTP/1.1 200 OK', ?, ?)`, id, "GET "+path+" HTTP/1.1\nHost: "+host,
 	}
 	t.Cleanup(func() { _, _ = s.m.pg.Exec(`DELETE FROM assets WHERE id=$1`, v1AssetID) })
 
+	owner = tidV1
 	seedHostFlow(v1Host, "ex-v1-legacy", "/legacy")
 	if err := s.m.SetTaskPaused(taskV1.ID, true); err != nil {
 		t.Fatal(err)
@@ -358,6 +370,7 @@ VALUES(?,?, 'HTTP/1.1 200 OK', ?, ?)`, id, "GET "+path+" HTTP/1.1\nHost: "+host,
 	if out := callTrafficGet("ex-v1-legacy"); strings.Contains(out, "REWRITTEN") {
 		t.Fatalf("restored v1 traffic_get(ex-v1-legacy) unexpectedly gained REWRITTEN: %q", out)
 	}
+	assign(taskV1.ID, "ex-v1-legacy")
 	if rw, ids := bindAndFetchViewer(fV1.FindingID, "ex-v1-legacy"); rw || len(ids) != 0 {
 		t.Fatalf("restored v1 evidence viewer(ex-v1-legacy) = (%v, %v), want (false, nil)", rw, ids)
 	}

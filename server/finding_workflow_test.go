@@ -13,6 +13,18 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+// ownSeededFlows records the seeded flows for the finding's task.
+func ownSeededFlows(t *testing.T, s *Server, findingID int64) {
+	t.Helper()
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.traffic.DB().Exec(`UPDATE exchanges SET task_id=? WHERE host='evidence.local'`, strconv.FormatInt(*f.TaskID, 10)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func workflowCall(t *testing.T, ctx context.Context, tool actool.CoreTool, input any, wantError bool) string {
 	t.Helper()
 	raw, err := json.Marshal(input)
@@ -51,6 +63,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	seedServerEvidenceFlow(t, s, "handoff-proof", []byte("verified local proof"))
 	seedServerEvidenceFlow(t, s, "handoff-baseline", []byte("local baseline"))
 	seedServerEvidenceFlow(t, s, "handoff-verification", []byte{0, 1, 255})
+	ownSeededFlows(t, s, initial.FindingID)
 	// Manual binding is independent of the Agent switch.
 	if r := request("POST", fmt.Sprintf("/api/exploration/findings/%d/traffic", initial.FindingID), `{"traffic_refs":[{"traffic_id":"handoff-proof"}]}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
@@ -66,6 +79,8 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	}
 	f, _ := pg.GetFinding(initial.FindingID)
 	task := s.m.ResolveTask(fmt.Sprint(*f.TaskID))
+	// From here the calls are the task's: a chat without one reads and binds nothing.
+	ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: *f.TaskID})
 	refs := []db.TrafficRef{{TrafficID: "handoff-baseline", Role: "baseline", Note: "normal response"}, {TrafficID: "handoff-proof", Role: "proof", Note: "proves the finding"}, {TrafficID: "handoff-verification", Role: "verification", Note: "binary verification"}}
 	// Real cross-task Auto hint handler -> persisted graph -> Planner tool.
 	hintResult := workflowCall(t, ctx, s.toolAddHint(), map[string]any{"task_id": task.ID, "hints": []any{map[string]any{"text": "Report the confirmed local finding with its verified evidence", "traffic_refs": refs}}}, false)
@@ -90,7 +105,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	ts.SetTaskID(*f.TaskID)
 	ts.SetFindingRecorder(s.evidenceStore())
 	notices := 0
-	ts.SetNotifyFinding(func(int64, string) { notices++ })
+	ts.SetNotifyFinding(func(int64, int64, string) { notices++ })
 	tools, def, cleanup := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
 	defer cleanup()
 	if !strings.Contains(def.FindingGuidance, "evidence_hint_id") || !strings.Contains(def.FindingGuidance, "cancel Workers") {
@@ -145,14 +160,21 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 		t.Fatal("duplicate changed evidence", after, err)
 	}
 	// A malformed handoff must not create a partial finding or notify Planner.
-	badHint := workflowCall(t, ctx, s.toolAddHint(), map[string]any{"task_id": task.ID, "text": "missing packet", "traffic_refs": []db.TrafficRef{{TrafficID: "missing"}}}, false)
-	var badID int64
-	fmt.Sscanf(badHint, "hint added: %d", &badID)
+	// A hint cannot hand over traffic the task did not capture.
+	refused := workflowCall(t, ctx, s.toolAddHint(), map[string]any{"task_id": task.ID, "text": "missing packet", "traffic_refs": []db.TrafficRef{{TrafficID: "missing"}}}, true)
+	if !strings.Contains(refused, "not a complete exchange") {
+		t.Fatal(refused)
+	}
+	// Nor can one saved before this rule make a finding out of it.
+	badID, err := task.Store.AddNode(db.KindHint, map[string]any{"text": "old handoff", "traffic_refs": []db.TrafficRef{{TrafficID: "missing"}}}, 0, "active", "orchestrator", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "must fail", "evidence_hint_id": badID}, true)
 	if notices != 1 {
 		t.Fatal("failed handoff notified before commit")
 	}
-	child, err := s.m.CreateTaskWithOptions("inherited handoff", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*f.TaskID}})
+	child, err := s.m.CreateTaskWithOptions("inherited handoff", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*f.TaskID}, SourcesTrustedBy: "operator"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,6 +300,13 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	}
 	seedServerEvidenceFlow(t, s, "reporter-proof", []byte("local proof payload"))
 	seedServerEvidenceFlow(t, s, "reporter-baseline", []byte("local normal response"))
+	ownSeededFlows(t, s, f.FindingID)
+	// The reporter runs for the task whose finding triggered it.
+	reported, err := pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = agent.WithSourceTasks(ctx, []int64{*reported.TaskID})
 	tools, def, cleanup := agent.AugmentTools(ctx, "reporter", nil)
 	defer cleanup()
 	if !strings.Contains(def.FindingGuidance, "Auto-link traffic before reporting") || !strings.Contains(def.FindingGuidance, "After a successful bind, call get_finding_traffic again") {

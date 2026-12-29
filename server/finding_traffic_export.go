@@ -42,6 +42,11 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			return err
 		}
 		for _, b := range f.TrafficBindings {
+			// No directory at all: a manifest without its messages would read as
+			// a damaged delivery. The Markdown lists it as not included.
+			if b.Foreign {
+				continue
+			}
 			prefix := fmt.Sprintf("evidence/%d/%d/", f.ID, b.ID)
 			w, err := zw.Create(prefix + "manifest.json")
 			if err != nil {

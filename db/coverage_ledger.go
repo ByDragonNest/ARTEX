@@ -38,6 +38,14 @@ const (
 // per run: a revive to running clears it (ApplyTaskAdmission, SetStatus).
 const EndReasonBudget = "budget"
 
+// tasks.end_reason of a paused task names who paused it. Only pauses that are
+// not the operator's are written: anything else, empty included, means operator.
+const (
+	PauseOwnerAgent  = "pause:agent"
+	PauseOwnerSystem = "pause:system"
+	PauseOwnerSafety = "pause:safety"
+)
+
 // Ledger field limits (characters, after normalisation). Over a limit the write
 // is refused, never truncated.
 const (
@@ -114,6 +122,9 @@ type CoverageLedger struct {
 	Unexamined      []string              `json:"unexamined"`        // mandatory classes with no entry
 	FindingsByClass map[string]int        `json:"findings_by_class"` // machine_observed
 	Completeness    *CoverageCompleteness `json:"completeness"`
+	// Excluded is for the operator's panel. Reports and agents do not read it:
+	// it names other companies.
+	Excluded []ExcludedAssets `json:"excluded,omitempty"`
 }
 
 func normRiskArea(s string) string { return strings.ToLower(NormalizeCoverageField(s)) }
@@ -309,6 +320,16 @@ FROM tasks t WHERE t.id=$1`, taskID, EndReasonBudget).Scan(&status, &paused, &bu
 	}
 	l := BuildCoverageLedger(entries, classes, CoverageCompletenessFor(status, paused, budget, pastDeadline))
 	l.FindingsByClass = byClass
+	if l.Excluded, err = s.ExcludedAssetsWithSources(taskID); err != nil {
+		return nil, err
+	}
+	if len(l.Excluded) > 0 {
+		c := l.Completeness
+		if c.Complete {
+			c.Complete, c.State = false, "partial"
+		}
+		c.Caveat += " Some assets are left out of this coverage because their company is not linked to this task."
+	}
 	return l, nil
 }
 

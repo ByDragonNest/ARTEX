@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -150,7 +151,7 @@ type ToolSet struct {
 	// trafficProofChecker verifies that a bound snapshot's source_traffic_id
 	// exists in the live capture store during prove_goal. Planner.Plan wires it
 	// from the finding recorder; nil or any error fails closed.
-	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+	trafficProofChecker db.ProofChecker
 	// taskTrafficChecker verifies that a traffic id cited by record_coverage
 	// exists in the live capture store and is owned by taskID (rejecting
 	// unowned and cross-task exchanges).
@@ -161,7 +162,10 @@ type ToolSet struct {
 	statefulGuard      *intercept.StatefulTargetGuard
 	strictGateConstant *bool
 	worker             string
-	taskID             int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	// hintWriter is the origin stored on the hints of this set when it is not
+	// worker (the main agent writes goals as "human" and hints as itself).
+	hintWriter string
+	taskID     int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -180,6 +184,7 @@ type ToolSet struct {
 	ownerNode int64
 	GoalMet   bool
 	Reason    string
+	writesMu  sync.Mutex // an interrupted call may still finish beside the next one
 	writes    WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
@@ -198,13 +203,14 @@ type ToolSet struct {
 	// notifyFinding, if set, wakes the task's planner when this run reports a finding,
 	// carrying (intentID, summary) so the round can spell out which intent found what.
 	// Wired for workers; nil elsewhere → falls back to notify (bare wake).
-	notifyFinding func(intentID int64, summary string)
+	notifyFinding func(intentID, findingNodeID int64, summary string)
 	// resumeTask, if set, revives the task after a graph change that should make a
 	// stopped task run again (currently: set_goals adds a goal). It flips a terminal/
 	// paused task back to running and (re)starts the engine loops — a plain notify()
 	// can't, because the planner's terminal gate swallows wakes. Wired ONLY for the
 	// main agent (human steering); nil for the goals decomposer and workers.
-	resumeTask func()
+	// It returns why the task stays paused, or "" otherwise.
+	resumeTask func() string
 	// notifyGoal, if set, wakes the planner AND records ONE "human added N goals: …"
 	// trigger for a whole set_goals call (batch-aware — one call, one trigger, not
 	// one per goal) so the next round spells out the added goals (instead of the
@@ -233,14 +239,21 @@ func (t *ToolSet) SetNotifyHint(fn func(string, []string)) { t.notifyHint = fn }
 
 // SetResumeTask wires the task-revive callback (see ToolSet.resumeTask). Set only by
 // the main-agent chat, so runtime-added goals can pull a finished task back to running.
-func (t *ToolSet) SetResumeTask(fn func()) { t.resumeTask = fn }
+func (t *ToolSet) SetResumeTask(fn func() string) { t.resumeTask = fn }
+
+func withNote(text, note string) string {
+	if note == "" {
+		return text
+	}
+	return text + "; " + note
+}
 
 // SetNotify wires the planner-wake callback (see ToolSet.notify). Set by callers
 // that hold the task handle (main-agent chat, cross-task orchestration).
 func (t *ToolSet) SetNotify(fn func()) { t.notify = fn }
 
 // SetNotifyFinding wires the finding-wake callback (see ToolSet.notifyFinding).
-func (t *ToolSet) SetNotifyFinding(fn func(int64, string)) { t.notifyFinding = fn }
+func (t *ToolSet) SetNotifyFinding(fn func(int64, int64, string)) { t.notifyFinding = fn }
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -271,7 +284,18 @@ func (w WriteCounts) String() string {
 // Writes reports what this run wrote back, split by node kind (so the engine can
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
-func (t *ToolSet) Writes() WriteCounts { return t.writes }
+func (t *ToolSet) Writes() WriteCounts {
+	t.writesMu.Lock()
+	defer t.writesMu.Unlock()
+	return t.writes
+}
+
+// wrote adds one to a counter of t.writes.
+func (t *ToolSet) wrote(n *int) {
+	t.writesMu.Lock()
+	*n++
+	t.writesMu.Unlock()
+}
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
@@ -469,13 +493,13 @@ func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, run func
 }
 
 func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return writeTool(name, desc, schema, t.needExploration(name, run))
+	return writeTool(name, desc, schema, cleanNUL(t.needExploration(name, run)))
 }
 
 // writeExpToolRaw is writeExpTool with the harness schema check skipped (see
 // writeRawTool); the handler validates the input itself.
 func (t *ToolSet) writeExpToolRaw(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return writeRawTool(name, desc, schema, t.needExploration(name, run))
+	return writeRawTool(name, desc, schema, cleanNUL(t.needExploration(name, run)))
 }
 
 // needExploration wraps a handler so it only runs with an exploration store.
@@ -526,7 +550,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	out := map[string]any{}
 	// goals summary folded in so the planner needn't call list_goals each round.
-	goals, _ := t.ts.PlanningGoalsContext(ctx, 100)
+	goals, goalsErr := t.ts.PlanningGoalsContext(ctx, 100)
+	if goalsErr != nil {
+		out["goals_error"] = goalsUnreadable
+	}
 	gsum := make([]map[string]any, 0, len(goals))
 	for _, g := range goals {
 		var p map[string]any
@@ -576,7 +603,7 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	// this run registers get saved back (see save_task_credential).
 	if creds := t.taskCredentialOverview(); creds != nil {
 		out["task_credentials"] = creds
-		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+		out["task_credentials_note"] = taskCredentialsNote
 	}
 	return out
 }
@@ -648,11 +675,11 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 	// Filter in SQL, so an old paused intent is not hidden by newer terminal work.
 	paused, pausedTotal, pausedErr := t.ts.NodesPage(db.NodeFilter{Kinds: []string{db.KindIntent}, States: []string{"paused"}}, 1, 100)
 	if pausedErr != nil {
-		out["paused_intents_error"] = "Paused work could not be read; do not infer that the queue is empty."
+		out["paused_intents_error"] = pausedUnreadable
 	} else {
 		out["paused_intents"] = compactIntents(paused, parentsOf, yieldsOf)
 		out["paused_intents_total"] = pausedTotal
-		out["paused_work_instruction"] = "Human-paused work must not be duplicated or silently resumed. If remaining work depends on it, report_planning_wait using its ID. A pause is not completion."
+		out["paused_work_instruction"] = pausedWorkInstruction
 	}
 	// done_intents_total: the total number of finished intents (done/blocked/exhausted),
 	// named in parallel with recent_done_intents — the latter is just its newest windowed
@@ -678,7 +705,11 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 	// findings_total is what goal judgment reads. A false_positive, duplicate,
 	// or ignored triage label is not an open finding, so it does not count.
 	// finding_list still shows those rows, with status, so the planner can see them.
-	out["findings_total"] = countActionableFindings(vulnNodes)
+	if vulnErr != nil {
+		out["findings_error"] = findingsUnreadable
+	} else {
+		out["findings_total"] = countActionableFindings(vulnNodes)
+	}
 	out["facts"] = len(factNodes) // number of exploration facts/conclusions (including negative conclusions)
 	// Planner-only directives (stagnation_warning and unlocked_chains): gated
 	// behind planning=true so workers never receive pivot/close directives in
@@ -858,10 +889,10 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage = asset test coverage (including endpoints and all kinds of related assets), a rough estimate for reference only: includes the current task's and directly related tasks' scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low — don't take it as fully tested; use add_task_scope to extend this task's scope, list_untested_assets to see untested assets [usually no need to call list_untested_assets; just proceed with the task];"
+					m["note"] = coverageNote
 					if cov.Denominator == 0 {
 						m["pct"] = nil
-						m["status"] = "scope not anchored"
+						m["status"] = coverageUnanchored
 					} else {
 						m["pct"] = cov.Pct
 					}
@@ -874,6 +905,9 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 				// list_assets on demand.
 				m["host_count"] = len(hosts)
 			}
+			if note := t.excludedAssetsNote(); note != "" {
+				m["excluded_note"] = note
+			}
 			if len(m) > 0 {
 				out["coverage"] = m
 			}
@@ -883,6 +917,16 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 		out["mutation_leases"] = leases
 	}
 	return out
+}
+
+// excludedAssetsNote tells an agent that something is missing, without saying
+// how much, what, or whose.
+func (t *ToolSet) excludedAssetsNote() string {
+	excluded, err := t.as.ExcludedAssetsWithSources(t.taskID)
+	if err != nil || len(excluded) == 0 {
+		return ""
+	}
+	return "Some assets are not shown: they belong to a company that is not linked to this task. Only the operator can link it."
 }
 
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
@@ -994,6 +1038,10 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 	if len(sources) > db.MaxTaskSourceCount {
 		sources = sources[:db.MaxTaskSourceCount]
 	}
+	unconfirmed, err := t.ts.UnconfirmedSources(context.Background())
+	if err != nil {
+		return []map[string]any{{"error": "cannot read the task's source links: " + err.Error()}}
+	}
 	perSourceTextBudget := relatedOverviewBudgetForSources(len(sources))
 	out := make([]map[string]any, 0, len(sources))
 	for _, source := range sources {
@@ -1027,7 +1075,10 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 			}
 		}
 
-		goals, _ := ts.ListByKind(db.KindGoal, relatedOverviewMaxGoalsPerSource)
+		goals, goalsErr := ts.ListByKind(db.KindGoal, relatedOverviewMaxGoalsPerSource)
+		if goalsErr != nil {
+			item["goals_error"] = goalsUnreadable
+		}
 		goalSummary := make([]map[string]any, 0, len(goals))
 		for _, goal := range goals {
 			var payload map[string]any
@@ -1050,7 +1101,10 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		item["hints"] = hintSummary
 
 		facts, _ := ts.ListByKind(db.KindFact, relatedOverviewMaxFactsPerSource)
-		findings, _ := ts.ListByKind(db.KindFinding, relatedOverviewMaxFindingsPerTask)
+		findings, findingsErr := ts.ListByKind(db.KindFinding, relatedOverviewMaxFindingsPerTask)
+		if findingsErr != nil {
+			item["findings_error"] = findingsUnreadable
+		}
 		intentNodes, _ := ts.ListByKind(db.KindIntent, 300)
 		terminalIntent := make(map[int64]bool, len(intentNodes))
 		for _, intent := range intentNodes {
@@ -1185,6 +1239,11 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		}
 		out = append(out, item)
 	}
+	// A link nobody entitled has confirmed shares no content: name only.
+	for _, link := range unconfirmed {
+		out = append(out, map[string]any{"task_id": link.SourceID, "name": truncateScopeUTF8Bytes(link.Name, 120),
+			"note": "link to be confirmed by the operator: nothing of this task is inherited"})
+	}
 	return out
 }
 
@@ -1268,15 +1327,38 @@ func countActionableFindings(nodes []*db.Node) int {
 	return n
 }
 
+// What the overview says in place of rows the database did not return.
+const (
+	goalsUnreadable    = "Goals could not be read; do not infer that there are none or that they are met."
+	findingsUnreadable = "Findings could not be read; do not infer that there are none."
+
+	// The other fixed texts of graph_overview (see overviewFixedTexts).
+	goalCountsUnreadable    = "Goal counts unavailable; do not infer completion from the recent window."
+	continuationsUnreadable = "Continuation candidates unavailable; a missing view is not completion."
+	pausedUnreadable        = "Paused work could not be read; do not infer that the queue is empty."
+	goalsOrderNote          = "open goals first; if open_goals_total exceeds visible open entries, use list_goals with state=open and pagination"
+	pausedWorkInstruction   = "Human-paused work must not be duplicated or silently resumed. If remaining work depends on it, report_planning_wait using its ID. A pause is not completion."
+	taskCredentialsNote     = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	coldDigestInstruction   = "Historical digest previews are bounded. Use expand_digest(id) and node_detail(member_id) only when relevant to your assigned intent. Referenced intent evidence is supplied separately."
+	coverageUnanchored      = "scope not anchored"
+	coverageNote            = "coverage = asset test coverage (including endpoints and all kinds of related assets), a rough estimate for reference only: includes the current task's and directly related tasks' scopes and fact anchors; related scopes are read-only. Container-type assets/mass enumeration skew it low — don't take it as fully tested; use add_task_scope to extend this task's scope, list_untested_assets to see untested assets [usually no need to call list_untested_assets; just proceed with the task];"
+)
+
 func (t *ToolSet) listFindings() actool.CoreTool {
 	return t.readExpTool("list_findings", "List the [confirmed findings] of this task and directly related tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+state+status). Related-task entries carry source_task_id/inherited=true and are read-only. Only findings here; for ordinary exploration facts use list_facts, for details node_detail(id).",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
-			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
+			f, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
+			if err != nil {
+				return actool.Errorf("findings could not be read (" + err.Error() + "); this is not an empty list"), nil
+			}
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			intentOf, _ := t.ts.FindingIntentsWithSources() // finding id -> the intent id that produced it
+			intentOf, err := t.ts.FindingIntentsWithSources() // finding id -> the intent id that produced it
+			if err != nil {
+				return actool.Errorf("findings could not be read (" + err.Error() + "); this is not an empty list"), nil
+			}
 			taskID := t.taskID
 			if taskID <= 0 {
 				taskID, _ = t.ts.TaskID()
@@ -1455,6 +1537,7 @@ type intentItem struct {
 // fact. This enforces at the creation path that "every intent links to a fact node and
 // is finding-driven rather than planned out of thin air".
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
+	stripNUL(&it.Summary, &it.NewEvidence, &it.ReopenReason)
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
@@ -1498,8 +1581,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		if len(hits) > 0 {
 			var b strings.Builder
 			fmt.Fprintf(&b, "the assets bound to intent \"%s\" failed the test-scope check; stop testing the related assets:", it.Summary)
+			// The check covers every anchored asset; the content of one the task
+			// cannot read is not repeated.
+			readable := map[int64]bool{}
+			if visible, err := t.as.GetVisibleByIDs(t.taskID, anchors); err == nil {
+				for _, a := range visible {
+					readable[a.ID] = true
+				}
+			}
 			for _, h := range hits {
-				fmt.Fprintf(&b, "\n - %s", h.Describe())
+				if readable[h.Asset.ID] {
+					fmt.Fprintf(&b, "\n - %s", h.Describe())
+				} else {
+					fmt.Fprintf(&b, "\n - asset id %d", h.Asset.ID)
+				}
 			}
 			return 0, fmt.Errorf("%s", b.String())
 		}
@@ -1602,17 +1697,21 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			// no-op when the planner itself calls add_intent and doesn't disturb its
 			// normal intent production. The intent node is already created above (open),
 			// so it won't be misjudged as drained on revival.
+			held := ""
 			if createdAny && t.resumeTask != nil {
-				t.resumeTask()
+				held = t.resumeTask()
 			}
 
 			if !batch { // single: keep the original return
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
+				return actool.Text(withNote(fmt.Sprintf("intent created: %d", ids[0]), held)), nil
 			}
 			out := map[string]any{"ids": ids}
+			if held != "" {
+				out["note"] = held
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
@@ -1670,7 +1769,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 // SetTrafficProofChecker wires a live capture-store verifier used by prove_goal
 // when checking a finding's bound traffic_ref, and by record_coverage for the
 // traffic ids its evidence cites. Returning an error fails closed.
-func (t *ToolSet) SetTrafficProofChecker(fn func(ctx context.Context, trafficID string) (bool, error)) {
+func (t *ToolSet) SetTrafficProofChecker(fn db.ProofChecker) {
 	t.trafficProofChecker = fn
 }
 
@@ -1688,7 +1787,7 @@ func normalizeOperatorMatchText(s string) string {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met. Evidence must belong to this task (facts or findings from linked tasks cannot close this task's goals). A finding closes a goal ONLY when it has at least one server-verified bound traffic_ref whose host matches the finding's asset (recomputed from current bindings, so a later bind_finding_traffic counts); an unbound finding stays recorded and visible but cannot close a goal. Non-HTTP goals (TCP, DNS, cloud without packets) can close with an observed task-scoped tool_output fact tied to a recorded tool_result activity in this task, or an observed operator_input fact that quotes a human message in this task. Facts with missing, unverified, or legacy provenance fail closed. A finding whose triage status is false_positive, duplicate, or ignored is refused. Any other evidence is refused and the goal stays open. A goal the operator has waived (abandoned) is already settled and cannot be proven met.",
+	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met. Evidence must belong to this task (facts or findings from linked tasks cannot close this task's goals). A finding closes a goal ONLY when it has at least one server-verified bound traffic_ref, with a role other than baseline, captured by this task (or by a retest of the finding), whose host matches the finding's asset (recomputed from current bindings, so a later bind_finding_traffic counts); an unbound finding stays recorded and visible but cannot close a goal. Non-HTTP goals (TCP, DNS, cloud without packets) can close with an observed task-scoped tool_output fact tied to a recorded tool_result activity in this task, or an observed operator_input fact that quotes a human message in this task. Facts with missing, unverified, or legacy provenance fail closed. A finding whose triage status is false_positive, duplicate, or ignored is refused. A tool_output fact proves a goal only when the output it quotes is that of Bash, the interactive shell, ghidra_*, ingest_scan_output or a custom command or script tool; output of any other tool is refused whatever source the fact declares. Proof the operator rejected by reopening the goal is refused. A capability never proves a goal by itself: one of its proving_ids must be a fact or finding of this task that passes these same rules now. Any other evidence is refused and the goal stays open. A goal the operator has waived (abandoned) is already settled and cannot be proven met.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
@@ -1706,7 +1805,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
 			}
 			goalNode, err := t.ts.GetNode(goal)
-			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal failed: goal %d could not be read (%v); nothing was decided", goal, err)), nil
+			}
+			if goalNode == nil || goalNode.Kind != db.KindGoal {
 				return actool.Errorf("goal_id must be a goal node of this task (related-task goals are read-only)"), nil
 			}
 			// An operator waiver is a human sign-off that settles the goal without
@@ -1714,146 +1816,70 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if goalNode.State == "abandoned" {
 				return actool.Errorf(fmt.Sprintf("prove_goal refused: goal %d was settled by an operator waiver; it cannot be marked met", goal)), nil
 			}
+			// Nothing to write on a met goal; only the completion check runs again
+			// (the coverage frontier may have held the task open).
+			if goalNode.State == "met" {
+				return t.afterGoalMet(goal, fmt.Sprintf("goal %d is already met", goal))
+			}
 			// Task-local only: evidence from a linked/source task must never close this task's goal.
 			evidenceNode, err := t.ts.GetNode(ev)
-			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal failed: evidence %d could not be read (%v); goal %d stays open", ev, err, goal)), nil
+			}
+			if evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id must be a fact/finding node of this task (evidence from linked tasks cannot close this task's goals)"), nil
 			}
-			// A fact proves a goal only when it was directly observed AND carries
-			// server-verified task-scoped provenance (#124, F5, #602): missing,
-			// unverified, or retired provenance fails closed and keeps the goal open.
-			cp, isCap := isCapabilityNode(evidenceNode)
-			if isCap && !cp.Verified {
-				return actool.Errorf(fmt.Sprintf("prove_goal refused: capability #%d is unverified (requires a proving finding, fact, or traffic reference)", ev)), nil
+			// The same gate for a fact, a finding and the evidence of a capability,
+			// checked now: see goal_proof.go.
+			proof, refusal := t.goalProofFrom(ctx, goalNode, evidenceNode)
+			if refusal != "" {
+				if !strings.Contains(refusal, "operator bind") {
+					refusal += bindingOffProofHint()
+				}
+				return actool.Errorf(refusal), nil
 			}
-			if evidenceNode.Kind == db.KindFact && !isCap {
-				var fp map[string]any
-				_ = json.Unmarshal(evidenceNode.Payload, &fp)
-				provRaw, _ := fp["provenance"].(string)
-				prov := strings.ToLower(strings.TrimSpace(provRaw))
-				switch prov {
-				case factProvenanceOperator, factProvenanceRecorded:
-					// Allowed provenances; validated against source and task activity below.
-				case factProvenanceUnverified:
-					note, _ := fp["provenance_note"].(string)
-					if note == "" {
-						note = "its evidence is not tied to a recorded activity"
-					}
-					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d is unverified (%s). Goal %d stays open: use a verified finding, a task-scoped observed tool_output fact tied to recorded tool_result activity, or a fact backed by a recorded operator message.", ev, note, goal)), nil
-				default:
-					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): fact %d has missing or unverified provenance %q. Goal %d stays open: prove it with a verified finding, a task-scoped observed tool_output fact tied to recorded tool_result activity, or an operator_input fact.", ev, provRaw, goal)), nil
-				}
-				confidence, _ := fp["confidence"].(string)
-				if strings.ToLower(strings.TrimSpace(confidence)) != "observed" {
-					if confidence == "" {
-						confidence = "none"
-					}
-					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d has confidence %q, and a fact proves a goal only when its confidence is \"observed\". Goal %d stays open: prove it with a finding backed by verified bound traffic, a task-scoped observed tool_output fact, or an operator_input fact.", ev, confidence, goal)), nil
-				}
-				sourceRaw, _ := fp["source"].(string)
-				source := strings.ToLower(strings.TrimSpace(sourceRaw))
-				// A fact whose declared source is the target's own response is not
-				// authoritative (#124, F4): the target could have planted it.
-				if source == factSourceTargetResponse {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused: fact %d has source \"target_response\" (its content comes from the target, which could have planted it), and such a fact never proves a goal. Goal %d stays open: prove it with a finding backed by verified bound traffic or with a verified task-scoped tool_output/operator_input fact.", ev, goal)), nil
-				}
-				// Verify source matches provenance and references an actual activity of THIS task.
-				var wantOperator bool
-				switch {
-				case source == factSourceOperatorInput && prov == factProvenanceOperator:
-					wantOperator = true
-				case source == factSourceToolOutput && prov == factProvenanceRecorded:
-					wantOperator = false
-				default:
-					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): fact %d source %q with provenance %q cannot prove a goal. Goal %d stays open: use a verified finding, a task-scoped recorded tool_output fact, or an operator_input fact.", ev, sourceRaw, provRaw, goal)), nil
-				}
-				var actID int64
-				if rawID, ok := fp["provenance_activity_id"].(float64); ok && rawID > 0 {
-					actID = int64(rawID)
-				}
-				okAct, err := t.ts.ActivityMatchesProvenance(actID, wantOperator)
-				if err != nil {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): fact %d activity verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
-				}
-				if !okAct {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): fact %d is not backed by a matching recorded activity in this task. Goal %d stays open.", ev, goal)), nil
-				}
-				// Every evidence line of a tool_output fact must be in the tool
-				// result it is tied to, checked again here so a fact stored
-				// before that rule, or by any other path, cannot carry free text.
-				if !wantOperator {
-					evidenceRaw, _ := fp["evidence"].(string)
-					quoted, fits := factQuotedLines(evidenceRaw)
-					holds, err := t.ts.ToolResultContainsQuotedLines(actID, quoted)
-					if err != nil {
-						return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): fact %d evidence verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
-					}
-					if !fits || len(quoted) == 0 || !holds {
-						return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): a line of fact %d's evidence is not in the tool result it is tied to. Goal %d stays open: record a fact whose every evidence line quotes that tool output verbatim.", ev, goal)), nil
-					}
-				}
-				// For operator_input facts, prevent a benign real operator quote in
-				// evidence from smuggling an unrelated summary claim (e.g. "admin access
-				// granted"): the normalized summary must appear inside the verified
-				// operator evidence quote. tool_output paths stay unchanged.
-				if source == factSourceOperatorInput {
-					summaryRaw, _ := fp["summary"].(string)
-					evidenceRaw, _ := fp["evidence"].(string)
-					normSummary := normalizeOperatorMatchText(summaryRaw)
-					normEvidence := normalizeOperatorMatchText(evidenceRaw)
-					if normSummary == "" || normEvidence == "" || !strings.Contains(normEvidence, normSummary) {
-						return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): operator_input fact %d summary %q is not contained in its verified operator evidence quote. Goal %d stays open: quote the operator's actual statement in summary without extrapolating.", ev, summaryRaw, goal)), nil
-					}
-				}
+			sources := []int64{proof.node}
+			if proof.node != ev {
+				sources = append(sources, ev)
 			}
-			if evidenceNode.Kind == db.KindFinding {
-				triage := findingPayloadStatus(evidenceNode)
-				if findingTriageBlocksGoal(triage) {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d has status %q, and a false_positive, duplicate, or ignored finding never proves a goal. Goal %d stays open: prove it with a confirmed finding or with an observed fact.", ev, triage, goal)), nil
-				}
+			err = t.ts.ProveGoal(ctx, goal, db.GoalProof{EvidenceID: strconv.FormatInt(proof.node, 10), Kind: proof.kind, Note: proof.note}, sources...)
+			if errors.Is(err, db.ErrGoalNotOpen) {
+				return actool.Errorf(fmt.Sprintf("prove_goal refused: goal %d is no longer open (settled or removed meanwhile); nothing was written", goal)), nil
 			}
-			// A finding closes a goal only when server-side verification confirms at least
-			// one bound traffic_ref matching the finding's asset host (#124, P4.3).
-			// Lookup errors fail closed; unbound findings remain saved and visible.
-			if evidenceNode.Kind == db.KindFinding {
-				check, err := t.ts.VerifyFindingProofForNode(ctx, evidenceNode.ID, t.trafficProofChecker)
-				if err != nil {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused (fail-closed): finding %d proof verification unavailable (%v). Goal %d stays open.", ev, err, goal)), nil
-				}
-				if !check.Proven {
-					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d (%s). The finding remains recorded and visible; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or for non-HTTP goals prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Goal %d stays open.", ev, goal, check.Reason, goal)), nil
-				}
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("prove_goal failed: goal %d could not be marked met (%v); it stays open", goal, err)), nil
 			}
-			_ = t.ts.Link(ev, db.RelProves, goal)
-			_ = t.ts.SetNodeState(goal, "met")
-			// Each time a goal is marked met, check whether [all goals] of this task are
-			// met; if so, automatically judge the task complete (set GoalMet) — no need to
-			// rely on the model explicitly calling goal_met.
-			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
-				for _, g := range goals {
-					// abandoned is settled too (operator waiver): it must not keep the
-					// task from completing now that every remaining goal is met.
-					if g.State != "met" && g.State != "abandoned" {
-						allMet = false
-						break
-					}
-				}
-				if allMet {
-					blocker, ferr := t.coverageFrontierBlocker()
-					if ferr != nil {
-						return actool.Errorf(fmt.Sprintf("goal %d marked met, but coverage frontier check failed (%v); task stays open", goal, ferr)), nil
-					}
-					if blocker != "" {
-						return actool.Text(fmt.Sprintf("goal %d marked met; task stays open because %s", goal, blocker)), nil
-					}
-					t.GoalMet = true
-					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goal)), nil
-				}
-			}
-			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			return t.afterGoalMet(goal, fmt.Sprintf("goal %d marked met", goal))
 		})
+}
+
+// afterGoalMet judges the task complete when no goal is left open, so it does
+// not depend on the model calling goal_met. said is the outcome for this goal.
+func (t *ToolSet) afterGoalMet(goal int64, said string) (actool.Result, error) {
+	goals, err := t.ts.ListByKind(db.KindGoal, 1000)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("%s, but the goals of this task could not be read (%v); task stays open", said, err)), nil
+	}
+	for _, g := range goals {
+		// abandoned is settled too (operator waiver): it must not keep the
+		// task from completing now that every remaining goal is met.
+		if g.State != "met" && g.State != "abandoned" {
+			return actool.Text(said), nil
+		}
+	}
+	if len(goals) == 0 {
+		return actool.Text(said), nil
+	}
+	blocker, ferr := t.coverageFrontierBlocker()
+	if ferr != nil {
+		return actool.Errorf(fmt.Sprintf("%s, but coverage frontier check failed (%v); task stays open", said, ferr)), nil
+	}
+	if blocker != "" {
+		return actool.Text(fmt.Sprintf("%s; task stays open because %s", said, blocker)), nil
+	}
+	t.GoalMet = true
+	t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
+	return actool.Text(said + "; all goals of this task are met — the task is automatically judged complete"), nil
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
@@ -1909,7 +1935,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"counterevidence":      str("optional: what you tested that did not work (variants, paths, or bypasses that were blocked or came back negative). Fill it when your confidence is not high; omitting it never blocks reporting."),
 		"confidence_rationale": str("optional: why the conclusion holds (which observation rules out the benign explanation). Fill it when your confidence is not high; omitting it never blocks reporting."),
 		"force_register":       map[string]any{"type": "boolean", "description": "optional: register even though the advisory duplicate check would suppress this finding. Use it only after a suppression when the new evidence is in fact a distinct defect (different endpoint, parameter or root cause); the suppression answer says so and names the finding it matched."},
-	}, "vulnclass", "name", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "name", "severity", "summary"), cleanNUL(func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Title, Severity, Summary, Evidence string
 			Counterevidence                                     string            `json:"counterevidence"`
@@ -1962,6 +1988,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Counterevidence: a.Counterevidence, ConfidenceRationale: a.ConfidenceRationale}
+		// Before the duplicate checks, so the fingerprint is taken from the text
+		// that will be stored.
+		input.Clean()
+		a.Summary = input.Summary
 		// Advisory dedup (agent/triage.go): a decision model answers "same defect as
 		// an already registered finding?" in one small request instead of a
 		// main-model turn. A confident duplicate is not registered a second time —
@@ -1986,8 +2016,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
 					dup.Fingerprint, dup.FindingID, dup.NodeID, dup.NodeID),
 			}
+			where := fmt.Sprintf("node %d", dup.NodeID)
+			if dup.TaskID > 0 {
+				where = fmt.Sprintf("node %d of task #%d", dup.NodeID, dup.TaskID)
+				res["duplicate_of_task_id"] = dup.TaskID
+				res["note"] = otherTaskDuplicateNote(fmt.Sprintf("Deterministic fingerprint (%s)", dup.Fingerprint), dup.FindingID, dup.NodeID, dup.TaskID)
+			}
 			raw, _ := json.Marshal(res)
-			return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (node %d, fingerprint %s) — not registered again\n%s", dup.FindingID, dup.NodeID, dup.Fingerprint, raw)), nil
+			return actool.Text(fmt.Sprintf("finding matched existing finding_id %d (%s, fingerprint %s) — not registered again\n%s", dup.FindingID, where, dup.Fingerprint, raw)), nil
 		} else if ans, ok := t.triageDuplicate(ctx, input); ok && triageDuplicateHit(ans) {
 			res := map[string]any{
 				"duplicate_of_finding_id":      ans.DuplicateOf,
@@ -1999,8 +2035,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					"If the new evidence is in fact a distinct defect (different endpoint, parameter or root cause), call report_finding again with force_register=true.",
 					ans.DuplicateOf, ans.DuplicateOfNode, ans.DuplicateOfNode),
 			}
+			where := fmt.Sprintf("node %d", ans.DuplicateOfNode)
+			if ans.DuplicateOfTask > 0 {
+				where = fmt.Sprintf("node %d of task #%d", ans.DuplicateOfNode, ans.DuplicateOfTask)
+				res["duplicate_of_task_id"] = ans.DuplicateOfTask
+				res["note"] = otherTaskDuplicateNote("Triage", ans.DuplicateOf, ans.DuplicateOfNode, ans.DuplicateOfTask)
+			}
 			raw, _ := json.Marshal(res)
-			return actool.Text(fmt.Sprintf("finding matched to existing finding_id %d (node %d, triage confidence %.2f) — not registered again\n%s", ans.DuplicateOf, ans.DuplicateOfNode, ans.Confidence, raw)), nil
+			return actool.Text(fmt.Sprintf("finding matched to existing finding_id %d (%s, triage confidence %.2f) — not registered again\n%s", ans.DuplicateOf, where, ans.Confidence, raw)), nil
 		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
@@ -2011,6 +2053,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			recorded, err = t.ts.RecordFinding(ctx, input)
 		}
 		if err != nil {
+			if hintID > 0 && len(refs) > 0 {
+				return actool.Errorf(fmt.Sprintf("the finding was NOT registered: %v. Its traffic references include those of hint %d; call report_finding again without evidence_hint_id, passing only traffic_refs you verified, or none", err, hintID)), nil
+			}
 			return actool.Errorf(err.Error()), nil
 		}
 		if t.notifyFinding != nil {
@@ -2018,12 +2063,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
-			t.notifyFinding(iid, a.Summary)
+			t.notifyFinding(iid, recorded.NodeID, a.Summary)
 		}
 		if t.notify != nil {
 			t.notify()
 		}
-		t.writes.Findings++
+		t.wrote(&t.writes.Findings)
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
@@ -2033,7 +2078,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus string `json:"evidence_status"`
 			EvidenceNote   string `json:"evidence_note,omitempty"`
+			SeverityNote   string `json:"severity_note,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+		if level := db.NormalizeSeverity(input.Severity); !db.ValidSeverity(level) && level != "info" {
+			result.SeverityNote = "The severity was not recognized as one of critical|high|medium|low. The finding is saved with the text as written, is counted as unrecognized and is notified whatever the channel threshold. Do not create the finding again."
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "Finding saved without bound traffic (recorded and visible, but cannot close a goal via prove_goal until verified traffic matching its asset is bound). Bind verified HTTP traffic via bind_finding_traffic or the findings page; for non-HTTP goals, prove the goal with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Do not create the finding again."
@@ -2050,7 +2099,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
-	})
+	}))
+}
+
+// otherTaskDuplicateNote explains a duplicate owned by another task. It carries
+// numbers only, and no update_finding_report advice: that tool refuses the
+// findings of other tasks.
+func otherTaskDuplicateNote(source string, findingID, nodeID, taskID int64) string {
+	return fmt.Sprintf("%s matched finding_id %d (exploration node %d) of task #%d, so no new finding was created. "+
+		"That finding belongs to another task and is read-only from here. "+
+		"To record it in this task too, call report_finding again with force_register=true.", source, findingID, nodeID, taskID)
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a
@@ -2217,6 +2275,9 @@ func normalizeFactSource(s string) (string, error) {
 // defaultIntent is the default intent for batch mode (used when this item gives no
 // intent_id).
 func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+	// First, so that no check below reads a text other than the stored one.
+	// Recorded activity has no NUL bytes either, so the quote matches it.
+	stripNUL(&it.Summary, &it.Detail, &it.Evidence, &it.Checkpoint, &it.RevisitCondition, &it.TestDimension, &it.Source, &it.Confidence, &it.Outcome)
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty: every fact, including each batch item, requires its own one-sentence summary")
 	}
@@ -2316,6 +2377,10 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		payload["confidence"] = confidence
 	}
 	if provActivity > 0 {
+		// Informative: prove_goal reads the activity again.
+		if tool, err := t.activityTool(provActivity); err == nil && tool != "" {
+			payload["provenance_tool"] = tool
+		}
 		payload["provenance_activity_id"] = provActivity
 	}
 	if provNote != "" {
@@ -2329,7 +2394,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
-	t.writes.Facts++
+	t.wrote(&t.writes.Facts)
 	return id, nil
 }
 
@@ -2418,7 +2483,7 @@ type hintItem struct {
 
 // addOneHint attaches a hint node (active) to the exploration graph, optionally
 // anchored to assets; returns the id. Its origin is t.worker, the agent that wrote
-// it: "human" for the main-agent chat, "orchestrator" for cross-task orchestration.
+// it: "mainagent" for the main-agent chat, "orchestrator" for cross-task orchestration.
 func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
 		return 0, fmt.Errorf("automatic agent traffic binding is off; the hint carrying traffic_refs was not saved — enable it in system settings, or hand over text only")
@@ -2436,6 +2501,9 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := t.checkHintTraffic(refs); err != nil {
+		return 0, err
+	}
 	payload := map[string]any{"text": it.Text}
 	if len(refs) > 0 {
 		payload["traffic_refs"] = refs
@@ -2443,7 +2511,37 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	// Waking the planner is not done here per item — addHint fires it once after the
 	// whole batch is written (carrying the hint texts), so one add_hint with multiple
 	// hints doesn't spam the planner's trigger lines one by one.
-	return t.ts.AddNode(db.KindHint, payload, 0, "active", t.worker, anchors)
+	return t.ts.AddNode(db.KindHint, payload, 0, "active", t.hintOrigin(), anchors)
+}
+
+// hintOrigin is the origin stored on the hints this set writes.
+func (t *ToolSet) hintOrigin() string {
+	if t.hintWriter != "" {
+		return t.hintWriter
+	}
+	return t.worker
+}
+
+// checkHintTraffic refuses refs a finding of this task could never bind: a hint
+// hands over only complete exchanges captured by the task it is written to.
+func (t *ToolSet) checkHintTraffic(refs []db.TrafficRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	checker, ok := t.findingRecorder.(TaskTrafficCaptureChecker)
+	if !ok {
+		return errors.New("traffic_refs cannot be verified here; the hint was not saved — hand over text only")
+	}
+	for _, ref := range refs {
+		ok, err := checker.TrafficExistsForTask(context.Background(), t.taskID, ref.TrafficID)
+		if err != nil {
+			return fmt.Errorf("verify traffic %s: %w", ref.TrafficID, err)
+		}
+		if !ok {
+			return fmt.Errorf("traffic %s is not a complete exchange captured by the task of this hint; the hint was not saved", ref.TrafficID)
+		}
+	}
+	return nil
 }
 
 type goalItem struct {
@@ -2494,7 +2592,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			"text":      str("[single] one independently verifiable final goal"),
 			"vulnclass": str("[single] the corresponding vulnerability class (if clear), e.g. SQLi/IDOR; may be empty for business-logic goals"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		cleanNUL(func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
 				return actool.Errorf("set_goals is not enabled: ExplorationStore is not initialized"), nil
 			}
@@ -2521,6 +2619,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				ids[i] = id
 				addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
 			}
+			held := ""
 			if len(addedTexts) > 0 {
 				// Wake the planner (once for the whole batch). Prefer notifyGoal: one
 				// set_goals records a single "human added N goals: …" trigger instead of
@@ -2537,7 +2636,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				// to running (the terminal gate swallows plain notifies; an explicit revive
 				// is required). Only mainagent has this callback wired; decomposer/worker are nil.
 				if t.resumeTask != nil {
-					t.resumeTask()
+					held = t.resumeTask()
 				}
 			}
 
@@ -2545,14 +2644,17 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("goal added: %d", ids[0])), nil
+				return actool.Text(withNote(fmt.Sprintf("goal added: %d", ids[0]), held)), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
+			if held != "" {
+				out["note"] = held
+			}
 			return jsonResult(out)
-		})
+		}))
 }
 
 type constraintItem struct {
@@ -2596,7 +2698,7 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 			"text":        str("[single] the content of one operation constraint"),
 			"type":        str("[single] allow or deny; defaults to deny when omitted"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		cleanNUL(func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
 				return actool.Errorf("set_constraints is not enabled: ExplorationStore is not initialized"), nil
 			}
@@ -2631,11 +2733,11 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 				out["errors"] = errs
 			}
 			return jsonResult(out)
-		})
+		}))
 }
 
 func (t *ToolSet) addHint() actool.CoreTool {
-	return t.writeExpTool("add_hint", "Attach a strategic hint to the exploration graph; the planner reads it the next time it generates intents. The hint is stored with the calling agent as its origin (human for the main-agent chat, orchestrator for cross-task orchestration, otherwise the agent's name).\n"+
+	return t.writeExpTool("add_hint", "Attach a strategic hint to the exploration graph; the planner reads it the next time it generates intents. The hint is stored with the calling agent as its origin (mainagent for the main-agent chat, orchestrator for cross-task orchestration, otherwise the agent's name).\n"+
 		"★Batch preferred: put multiple hints in the hints array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as hints (failed items get id=0, details in errors). For a single hint, omit hints and pass the top-level text.",
 		obj(map[string]any{
 			"hints":        map[string]any{"type": "array", "description": "[Prefer this] array of hints to add, processed in order. Each element has the same fields as the top-level ones below (text/asset_ids/traffic_refs). The returned ids match this array in length and order.", "items": obj(map[string]any{"text": str("hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
@@ -2675,7 +2777,7 @@ func (t *ToolSet) addHint() actool.CoreTool {
 				// notify (bare wake; the hint is still folded into the graph for it to read).
 				switch {
 				case t.notifyHint != nil:
-					t.notifyHint(t.worker, addedTexts)
+					t.notifyHint(t.hintOrigin(), addedTexts)
 				case t.notify != nil:
 					t.notify()
 				}
@@ -2685,9 +2787,16 @@ func (t *ToolSet) addHint() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("hint added: %d", ids[0])), nil
+				msg := fmt.Sprintf("hint added: %d", ids[0])
+				if t.hintOrigin() == MainAgentHintOrigin {
+					msg += "\n" + mainAgentHintNote
+				}
+				return actool.Text(msg), nil
 			}
 			out := map[string]any{"ids": ids}
+			if len(addedTexts) > 0 && t.hintOrigin() == MainAgentHintOrigin {
+				out["note"] = mainAgentHintNote
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
@@ -2813,7 +2922,7 @@ func traceSteps(acts []db.Activity) []map[string]any {
 	for i := range acts {
 		step := map[string]any{
 			"step_id": acts[i].ID, "kind": acts[i].Kind, "tool": acts[i].Tool,
-			"is_error": acts[i].IsError, "summary": firstLine(acts[i].Summary, 100),
+			"is_error": acts[i].IsError, "summary": firstLine(quoteHookRefusals(acts[i].Summary), 100),
 		}
 		if acts[i].Inherited {
 			inheritedMap(step, acts[i].SourceTaskID)
@@ -2891,7 +3000,7 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 					}
 					step := map[string]any{
 						"step_id": acts[i].ID, "kind": acts[i].Kind, "tool": acts[i].Tool,
-						"is_error": acts[i].IsError, "detail": acts[i].Detail,
+						"is_error": acts[i].IsError, "detail": quoteHookRefusals(acts[i].Detail),
 					}
 					if acts[i].Inherited {
 						inheritedMap(step, acts[i].SourceTaskID)
@@ -2967,7 +3076,7 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 				hit := map[string]any{
 					"intent_id": intent, "step_id": acts[i].ID, "worker": acts[i].Worker,
 					"kind": acts[i].Kind, "tool": acts[i].Tool, "is_error": acts[i].IsError,
-					"summary": firstLine(acts[i].Summary, 100),
+					"summary": firstLine(quoteHookRefusals(acts[i].Summary), 100),
 				}
 				if acts[i].Inherited {
 					inheritedMap(hit, acts[i].SourceTaskID)
@@ -3020,7 +3129,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 				if q != "" && !strings.Contains(strings.ToLower(summary), q) {
 					continue
 				}
-				item := map[string]any{"intent_id": n.ID, "summary": summary, "state": n.State}
+				item := map[string]any{"intent_id": n.ID, "summary": quoteHookRefusals(summary), "state": n.State}
 				if n.Inherited {
 					inheritedMap(item, n.SourceTaskID)
 				}

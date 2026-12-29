@@ -12,6 +12,9 @@ package agent
 //	           the whole grouping from source and merges fragments (§5.1/§5.2),
 //	           reusing bodies whose signature is unchanged (§5.3).
 //
+// A background run belongs to the task: it stops with the task's execution
+// context: at a pause, a deletion or the end of the task.
+//
 // Concurrency: one compaction per task at a time (mutex), ≥cooldown between runs,
 // and a batch-wide liveness check before replacement. A revival during
 // preparation leaves the old digests intact for a fresh pass.
@@ -98,8 +101,9 @@ func (c *Compactor) maxTokens() int {
 
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
 // round, maintains the cold stamps synchronously, then (if a threshold is hit and
-// no compaction is running / cooling down) launches a background compaction that
-// outlives this planner round.
+// no compaction is running / cooling down) launches a background compaction. ctx
+// must be the task's execution context: it outlives this planner round and ends
+// when the task is paused, deleted or over, and the compaction with it.
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
 	if c == nil || c.prov == nil || ts == nil {
 		return
@@ -119,7 +123,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	}
 	go func() {
 		defer c.finish(ts.ID())
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
+		bg, cancel := context.WithTimeout(ctx, c.maxDur)
 		defer cancel()
 		// Compression is a bare provider call (compress calls prov.Complete directly) and
 		// does not go through agentcore's session loop, so the ctx carries no session id;
@@ -135,7 +139,9 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		} else {
 			complete = c.minor(bg, ts)
 		}
-		c.noteRun(ts.ID(), complete, !threshold)
+		if ctx.Err() == nil { // a run that was stopped is not a failed attempt
+			c.noteRun(ts.ID(), complete, !threshold)
+		}
 	}()
 	_ = round
 }
@@ -505,7 +511,9 @@ func replaceBatch(ctx context.Context, ts *db.ExplorationStore, source map[int64
 	}
 	slices.Sort(stale)
 	if err := ts.ReplaceDigestsContext(ctx, stale, prepared); err != nil {
-		slog.Warn("[compaction] replace digests failed", "exp", ts.ID(), "err", err)
+		if ctx.Err() == nil {
+			slog.Warn("[compaction] replace digests failed", "exp", ts.ID(), "err", err)
+		}
 		return false
 	}
 	return true

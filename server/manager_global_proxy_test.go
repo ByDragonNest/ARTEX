@@ -13,6 +13,9 @@ type fakeGlobalProxyReader struct {
 }
 
 func (f fakeGlobalProxyReader) GetSetting(key string) (string, bool, error) {
+	if key == settingProxyExceptions {
+		return "", false, f.err
+	}
 	if key != settingGlobalProxy {
 		return "", false, errors.New("unexpected setting key: " + key)
 	}

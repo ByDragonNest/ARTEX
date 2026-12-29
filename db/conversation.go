@@ -1,8 +1,11 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -62,7 +65,13 @@ type Conversation struct {
 	// TargetGate is the per-conversation opt-in of the approval gate for asset
 	// targets (a chat has no task). false (default) = no gate.
 	TargetGate bool `json:"target_gate"`
-	// Turbo is the per-conversation Turbo mode (on by default): while on,
+	// TrafficWide: the operator let the agents of this chat search the traffic
+	// of every task. Off by default.
+	TrafficWide bool `json:"traffic_wide"`
+	// SourceTaskIDs are the tasks whose trigger started the chat: empty for the
+	// operator's chat and a trigger without a task, nil in a chat older than it.
+	SourceTaskIDs []int64 `json:"-"`
+	// Turbo is the per-conversation Turbo mode (off by default): while on,
 	// approval requests of the conversation are accepted automatically and
 	// recorded as decided by turbo. Block rules and human-only asks still apply.
 	Turbo bool `json:"turbo"`
@@ -74,14 +83,21 @@ type ConversationPatch struct {
 	Pinned     *bool
 	TargetGate *bool
 	Turbo      *bool
+	// ChangedBy and ClientIP say who switched Turbo, for the chat's history.
+	ChangedBy string
+	ClientIP  string
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate, turbo`
+const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate, turbo, traffic_wide, COALESCE(to_jsonb(source_task_ids),'null'::jsonb)`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate, &c.Turbo)
+	var sources []byte
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate, &c.Turbo, &c.TrafficWide, &sources)
+	if err == nil {
+		err = json.Unmarshal(sources, &c.SourceTaskIDs)
+	}
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
@@ -96,26 +112,61 @@ func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*C
 }
 
 // CreateConversationGated is CreateConversation with the target-gate opt-in set
-// at creation (Turbo defaults to true).
+// at creation (Turbo is off).
 func (d *DB) CreateConversationGated(agentKey, title string, llmProfileID *int64, targetGate bool) (*Conversation, error) {
-	return d.CreateConversationWithOptions(agentKey, title, llmProfileID, targetGate, true)
+	return d.CreateConversationWithOptions(agentKey, title, llmProfileID, targetGate, false)
 }
 
 // CreateConversationWithOptions opens a new chat thread with explicit
 // target_gate and turbo settings.
 func (d *DB) CreateConversationWithOptions(agentKey, title string, llmProfileID *int64, targetGate, turbo bool) (*Conversation, error) {
+	return d.CreateConversationBy(agentKey, title, llmProfileID, targetGate, turbo, "system", "")
+}
+
+// CreateConversationBy is CreateConversationWithOptions recording who asked for
+// a chat that starts in Turbo mode.
+func (d *DB) CreateConversationBy(agentKey, title string, llmProfileID *int64, targetGate, turbo bool, changedBy, clientIP string) (*Conversation, error) {
+	return d.createConversation(agentKey, title, llmProfileID, targetGate, turbo, nil, changedBy, clientIP)
+}
+
+// CreateTriggeredConversation opens the chat of a trigger fire and saves the
+// tasks that fired it. turbo asks for Turbo: the chat has it only when every
+// source task is alive and in Turbo mode as the row is written, and holds it on
+// their behalf (see EndInheritedTurbo).
+func (d *DB) CreateTriggeredConversation(agentKey, title string, targetGate, turbo bool, sourceTaskIDs []int64) (*Conversation, error) {
+	return d.createConversation(agentKey, title, nil, targetGate, turbo && len(sourceTaskIDs) > 0, sourceTaskIDs, "system", "")
+}
+
+// TriggerChatWithoutSources reports a chat a trigger started before its tasks
+// were saved, told by the title or by the first message a trigger writes.
+func (d *DB) TriggerChatWithoutSources(ctx context.Context, id int64) (bool, error) {
+	var old bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversations c WHERE c.id=$1 AND c.source_task_ids IS NULL AND (
+  c.title ~ '^((Finding|Goal|Timeout|Task-create|Tool) trigger · |Merged triggers · )'
+  OR (SELECT a.summary ~ '^\[(Task #[0-9]|This conversation merges )' FROM conversation_activities a
+      WHERE a.conversation_id=c.id AND a.kind='user' ORDER BY a.id LIMIT 1) IS TRUE))`, id).Scan(&old)
+	return old, err
+}
+
+func (d *DB) createConversation(agentKey, title string, llmProfileID *int64, targetGate, turbo bool, sourceTaskIDs []int64, changedBy, clientIP string) (*Conversation, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
+	if turbo && len(sourceTaskIDs) > 0 {
+		if turbo, err = tasksInTurbo(tx, sourceTaskIDs); err != nil {
+			return nil, err
+		}
+	}
+
 	// Insert the child without a profile first. The new row is exclusively owned
 	// by this transaction before it takes a profile lock, matching DeleteProfile's
 	// child-row -> profile-row protocol.
 	c, err := scanConv(tx.QueryRow(`
-INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate, turbo) VALUES ($1, $2, NULL, $3, $4)
-RETURNING `+convCols, agentKey, title, targetGate, turbo))
+INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate, turbo, source_task_ids) VALUES ($1, $2, NULL, $3, $4, $5::bigint[])
+RETURNING `+convCols, agentKey, title, targetGate, turbo, append([]int64{}, sourceTaskIDs...)))
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +177,11 @@ RETURNING `+convCols, agentKey, title, targetGate, turbo))
 		c, err = scanConv(tx.QueryRow(`UPDATE conversations SET llm_profile_id=$2
 WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 		if err != nil {
+			return nil, err
+		}
+	}
+	if turbo {
+		if err := recordConversationTurbo(tx, c.ID, false, true, changedBy, clientIP, sourceTaskIDs); err != nil {
 			return nil, err
 		}
 	}
@@ -207,7 +263,23 @@ func (d *DB) ConversationTurbo(id int64) bool {
 // UpdateConversation applies a partial title/pin/target-gate/turbo mutation and returns the updated
 // row. Pinning an already-pinned conversation preserves its original pin order.
 func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`UPDATE conversations SET
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var turboBefore bool
+	if patch.Turbo != nil {
+		err := tx.QueryRow(`SELECT turbo FROM conversations WHERE id=$1 FOR UPDATE`, id).Scan(&turboBefore)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	c, err := scanConv(tx.QueryRow(`UPDATE conversations SET
 	title = CASE WHEN $2::boolean THEN $3 ELSE title END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -224,7 +296,35 @@ RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned, patch.T
 	if err != nil {
 		return nil, err
 	}
+	if patch.Turbo != nil && turboBefore != c.Turbo {
+		if err := recordConversationTurbo(tx, id, turboBefore, c.Turbo, patch.ChangedBy, patch.ClientIP, nil); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// recordConversationTurbo appends a Turbo mode switch to the chat's history, in
+// the transaction that commits it, like recordTurboChange does for a task.
+// sourceTaskIDs marks Turbo held on behalf of tasks; nil for a person's switch.
+func recordConversationTurbo(tx *sql.Tx, convID int64, before, after bool, changedBy, clientIP string, sourceTaskIDs []int64) error {
+	change := map[string]any{
+		"conversation_id": convID, "changed_by": changedBy, "client_ip": clientIP,
+		"before": before, "after": after,
+	}
+	if len(sourceTaskIDs) > 0 {
+		change["source_task_ids"] = sourceTaskIDs
+	}
+	metadata, err := json.Marshal(change)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO conversation_activities(conversation_id, worker, kind, summary, detail) VALUES ($1,'system','turbo_changed',$2,$3)`,
+		convID, fmt.Sprintf("Turbo mode changed from %t to %t", before, after), string(metadata))
+	return err
 }
 
 // UpdateConversationTurbo flips a conversation's Turbo flag and returns the updated row.
@@ -248,7 +348,7 @@ func (d *DB) TouchConversation(id int64) error {
 // DeleteConversation removes a thread; its activities cascade via FK. Its
 // target pins are not rows of the thread: they are revoked in the same
 // transaction and stay as history. Locks conversations before target_pins to
-// match ResolveTargetRequestTurbo's lock order and prevent deadlocks.
+// match ResolveInterceptTurbo's lock order and prevent deadlocks.
 func (d *DB) DeleteConversation(id int64) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -396,4 +496,15 @@ func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 		return "", nil
 	}
 	return s.String, err
+}
+
+// SetConversationTrafficWide records the operator's choice to let the agents of
+// one chat search the traffic of every task. false: no such conversation.
+func (d *DB) SetConversationTrafficWide(id int64, wide bool, by string) (bool, error) {
+	res, err := d.Exec(`UPDATE conversations SET traffic_wide=$2, traffic_wide_by=$3, traffic_wide_at=now() WHERE id=$1`, id, wide, by)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }

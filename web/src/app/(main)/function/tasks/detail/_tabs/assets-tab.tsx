@@ -18,6 +18,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { useBroadScopeConfirm } from "@/components/broad-scope-confirm";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -39,14 +40,17 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { t } from "@/i18n";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { formatBytes } from "@/lib/format";
+import { latest } from "@/lib/latest";
 import { setVisibleInterval } from "@/lib/polling";
+import { assetHost, egressEntryLabel, egressViaList, egressWarningLabel } from "@/lib/scope-state";
 import { httpStatusTone } from "@/lib/status";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
-import type { Asset, NewAssetType } from "@/lib/types";
+import type { Asset, CompanyScopeRule, NewAssetType, TaskAssetNetworkClose, TaskAssetScopePreview } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { visibleText } from "@/lib/visible-text";
 
 import { assetsTabReducer, initialAssetsTabState } from "../_state/assets-tab.reducer";
 
@@ -261,6 +265,63 @@ function AssetCard({
   );
 }
 
+// Says what "remove and close the network" left open.
+function reportNetworkClose(network: TaskAssetNetworkClose) {
+  const host = visibleText(network.host);
+  const description =
+    network.revoked.length > 0
+      ? t("Revoked scope entries: {list}", { list: visibleText(network.revoked.join(", ")) })
+      : undefined;
+  if (network.sandbox_mode === "off") {
+    toast.warning(t("The sandbox is off: the scope does not limit the network."));
+  } else if (!network.host) {
+    toast.info(t("This asset names no host: no scope was revoked."));
+  } else if (network.unchecked) {
+    toast.warning(t("Scope revoked, but the network could not be checked."), { description });
+  } else if (network.still_open.length > 0) {
+    toast.warning(t("{host} stays reachable through {list}", { host, list: egressViaList(network.still_open) }), {
+      description,
+    });
+  } else if (network.panel_tools) {
+    const closed = t(
+      "{host} is closed to commands, but panel tools (WebFetch, RawHTTP, RaceHTTP, custom HTTP tools) can still reach it.",
+      { host },
+    );
+    toast.warning(closed, { description });
+  } else {
+    toast.success(t("{host} was removed from the network scope.", { host }), { description });
+  }
+}
+
+function ScopePreview({ preview }: { preview: TaskAssetScopePreview }) {
+  return (
+    <div className="mt-3 flex flex-col gap-1 text-xs">
+      {preview.sandbox_mode === "off" && (
+        <p className="font-medium text-amber-600 dark:text-amber-400">
+          {t("The sandbox is off: the scope does not limit the network.")}
+        </p>
+      )}
+      <p className="font-semibold">{t("Opens the network")}</p>
+      {preview.network.length === 0 && <p className="text-muted-foreground">{t("None")}</p>}
+      {preview.network.map((entry) => (
+        <p key={`${entry.kind} ${entry.value}`} className="break-all font-mono">
+          {egressEntryLabel({ kind: entry.kind === "domain" ? "domain" : "cidr", value: entry.value })}
+          {entry.warning && (
+            <span className="block font-sans text-red-500">{egressWarningLabel(entry.warning, entry.value)}</span>
+          )}
+        </p>
+      ))}
+      <p className="mt-1 font-semibold">{t("Coverage only")}</p>
+      {preview.coverage.length === 0 && <p className="text-muted-foreground">{t("None")}</p>}
+      {preview.coverage.map((entry) => (
+        <p key={`${entry.kind} ${entry.value}`} className="break-all font-mono">
+          {entry.kind} {visibleText(entry.value)}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 function AddTaskAssetsSheet({
   onAttached,
   onOpenChange,
@@ -275,17 +336,43 @@ function AddTaskAssetsSheet({
   const [scopeText, setScopeText] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
+  // The server's preview of what saving would open, with the rules it was asked
+  // for: only those are saved. Editing the text drops it, and a late answer.
+  const [preview, setPreview] = React.useState<(TaskAssetScopePreview & { rules: CompanyScopeRule[] }) | null>(null);
+  const [startPreview] = React.useState(latest);
+  const { run, dialog } = useBroadScopeConfirm();
 
   React.useEffect(() => {
     if (!open) return;
+    startPreview();
     setScopeText("");
-  }, [open]);
+    setPreview(null);
+  }, [open, startPreview]);
 
-  const attach = async () => {
+  const review = async () => {
     if (parsedScope.rules.length === 0 || parsedScope.errors.length > 0) return;
+    const current = startPreview();
+    const rules = parsedScope.rules;
     setSaving(true);
     try {
-      const result = await api.registerTaskAssetScopes(taskId, parsedScope.rules);
+      const answer = await api.previewTaskAssetScopes(taskId, rules);
+      if (current()) setPreview({ ...answer, rules });
+    } catch (reason) {
+      toast.error(t("Failed to add: {error}", { error: String((reason as Error)?.message ?? reason) }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const attach = async () => {
+    if (!preview) return;
+    setSaving(true);
+    try {
+      let result = {} as Awaited<ReturnType<typeof api.registerTaskAssetScopes>>;
+      const saved = await run(async (confirm) => {
+        result = await api.registerTaskAssetScopes(taskId, preview.rules, confirm);
+      });
+      if (!saved) return;
       const assetSummary = result.assets_linked + result.assets_existing;
       toast.success(
         t("Registered {scopes} scopes, linked {assets} domain/IP assets", {
@@ -317,29 +404,33 @@ function AddTaskAssetsSheet({
           <ScopeTextEditor
             id="task-asset-scope"
             value={scopeText}
-            onValueChange={setScopeText}
+            onValueChange={(value) => {
+              startPreview();
+              setScopeText(value);
+              setPreview(null);
+            }}
             parsed={parsedScope}
             label={t("Test assets and scope")}
             description={t(
               "One entry per line; domains, IPs, CIDRs, ICP records, and keywords are recognized automatically.",
             )}
           />
+          {preview && <ScopePreview preview={preview} />}
         </div>
         <SheetFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
             {t("Cancel")}
           </Button>
           <Button
-            onClick={() => void attach()}
+            onClick={() => void (preview ? attach() : review())}
             disabled={saving || parsedScope.rules.length === 0 || parsedScope.errors.length > 0}
           >
             {saving ? <Spinner data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}
-            {parsedScope.rules.length > 0
-              ? t("Register {count} entries", { count: parsedScope.rules.length })
-              : t("Register entries")}
+            {preview ? t("Register {count} entries", { count: preview.rules.length }) : t("Preview")}
           </Button>
         </SheetFooter>
       </SheetContent>
+      {dialog}
     </Sheet>
   );
 }
@@ -411,16 +502,26 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     dispatch({ type: "refreshRequested" });
   }, []);
 
-  const remove = async () => {
+  const remove = async (closeNetwork: boolean) => {
     if (!removeTarget) return;
     dispatch({ type: "request/started", key: "remove" });
     try {
-      await api.detachTaskAsset(taskId, removeTarget.id);
+      const result = await api.detachTaskAsset(taskId, removeTarget.id, closeNetwork);
       toast.success(t("Removed {label} from the current task", { label: assetLabel(removeTarget) }));
+      if (result.network) reportNetworkClose(result.network);
       dispatch({ type: "dialogsChanged", patch: { removeTarget: null } });
       refresh();
     } catch (reason) {
-      toast.error(t("Failed to remove: {error}", { error: String((reason as Error)?.message ?? reason) }));
+      const error = String((reason as Error)?.message ?? reason);
+      const revoked = reason instanceof ApiError ? reason.revoked : undefined;
+      if (revoked) {
+        toast.error(t("Scope revoked, but the asset could not be removed: {error}", { error }), {
+          description: t("Revoked scope entries: {list}", { list: visibleText(revoked.join(", ")) }),
+          duration: 15_000,
+        });
+      } else {
+        toast.error(t("Failed to remove: {error}", { error }));
+      }
     } finally {
       dispatch({ type: "request/finished", key: "remove" });
     }
@@ -698,7 +799,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           !open && !removing && dispatch({ type: "dialogsChanged", patch: { removeTarget: null } })
         }
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="grid-cols-[minmax(0,1fr)] data-[size=default]:max-w-lg data-[size=default]:sm:max-w-lg">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("Remove from this task?")}</AlertDialogTitle>
             <AlertDialogDescription className="[overflow-wrap:anywhere]">
@@ -706,20 +807,38 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 ? `${t('Remove "{label}" from this task\'s test assets.', { label: assetLabel(removeTarget) })} `
                 : ""}
               {t("Global assets, linked traffic, and historical blackboard anchors are kept.")}
+              {removeTarget && assetHost(removeTarget) && (
+                <span className="mt-2 block font-medium">
+                  {t(
+                    "Closing the network revokes every scope entry naming {host}, for the whole host and any other asset on it.",
+                    { host: visibleText(assetHost(removeTarget)) },
+                  )}
+                </span>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <AlertDialogFooter className="sm:flex-wrap">
             <AlertDialogCancel disabled={removing}>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="outline"
+              disabled={removing}
+              onClick={(event) => {
+                event.preventDefault();
+                void remove(false);
+              }}
+            >
+              {t("From the list only, the network stays open")}
+            </AlertDialogAction>
             <AlertDialogAction
               variant="destructive"
               disabled={removing}
               onClick={(event) => {
                 event.preventDefault();
-                void remove();
+                void remove(true);
               }}
             >
               {removing ? <Spinner data-icon="inline-start" /> : <Trash2Icon data-icon="inline-start" />}
-              {removing ? t("Removing") : t("Remove")}
+              {removing ? t("Removing") : t("Remove and close the network")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

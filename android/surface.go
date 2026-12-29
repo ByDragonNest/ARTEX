@@ -15,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -181,7 +182,9 @@ type Surface struct {
 }
 
 var (
-	urlPattern     = regexp.MustCompile(`(?i)https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+`)
+	urlPattern = regexp.MustCompile(`(?i)https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+`)
+	// anyURLPattern also finds ftp, database and other URLs that hold passwords.
+	anyURLPattern  = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
 	secretPatterns = []struct {
 		kind string
 		re   *regexp.Regexp
@@ -294,7 +297,39 @@ func parseAPKFile(apkPath string, allowArchive bool) (*Surface, error) {
 		}
 		hostSources[host][source] = struct{}{}
 	}
+	urlSecrets := map[string]map[string]map[string]struct{}{} // kind → digest → sources
+	noteURLSecret := func(kind, raw, source string) {
+		sum := sha256.Sum256([]byte(raw))
+		digest := hex.EncodeToString(sum[:])
+		if urlSecrets[kind] == nil {
+			urlSecrets[kind] = map[string]map[string]struct{}{}
+		}
+		if urlSecrets[kind][digest] == nil {
+			urlSecrets[kind][digest] = map[string]struct{}{}
+		}
+		urlSecrets[kind][digest][source] = struct{}{}
+	}
 	noteURL := func(raw, source string) {
+		// A password in a URL is reported as a secret, by digest, and never
+		// kept with the URL, whether the URL parses or not.
+		if oversizedURL(raw) {
+			s.noteTruncated("urls")
+			if strings.Contains(raw, "@") {
+				noteURLSecret("url_possible_credentials", raw, source)
+			}
+			return
+		}
+		masked, found := maskURLCredentials(raw)
+		switch {
+		case found.certain:
+			noteURLSecret("url_credentials", raw, source)
+		case found.possible:
+			noteURLSecret("url_possible_credentials", raw, source)
+		}
+		if found.misread {
+			return // what follows the "@" is not known to be a host
+		}
+		raw = masked
 		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
 			return
@@ -428,6 +463,11 @@ func parseAPKFile(apkPath string, allowArchive bool) (*Surface, error) {
 				SHA256:  digest,
 				Sources: sortedKeys(secretSets[i][digest]),
 			})
+		}
+	}
+	for kind, byDigest := range urlSecrets {
+		for digest, sources := range byDigest {
+			s.Secrets = append(s.Secrets, SecretRef{Kind: kind, Preview: "***", SHA256: digest, Sources: sortedKeys(sources)})
 		}
 	}
 	sort.Slice(s.Secrets, func(i, j int) bool {
@@ -632,9 +672,187 @@ func trustAnchorsHasUserCerts(n *xmlNode) bool {
 	return false
 }
 
+// Bounds on one URL taken from an app: a longer one, or one holding more URLs
+// than this, is dropped whole rather than shown.
+const (
+	maxURLLen     = 8 << 10
+	maxNestedURLs = 8
+)
+
+func oversizedURL(raw string) bool {
+	return len(raw) > maxURLLen || strings.Count(raw, "://") > maxNestedURLs
+}
+
+// urlCredentials says what maskURLCredentials hid.
+type urlCredentials struct {
+	certain  bool // a user or password before a host
+	possible bool // text before an "@" further on, which may be a password
+	misread  bool // the first URL has no readable host: nothing of it is one
+}
+
+// maskURLCredentials hides the user and password of a URL, and of the URLs
+// inside it, as "***". url.Parse is not used: a password holding "#", "?" or "/"
+// ends the authority early for it. When an "@" follows the host, the text from
+// the separator after the host to the last "@" is hidden; when what precedes the
+// separator cannot be a host, all up to the last "@" is. After an earlier "@" a
+// bare word is no host either: it can be the rest of a password. The caller
+// bounds raw (oversizedURL).
+func maskURLCredentials(raw string) (string, urlCredentials) {
+	var out strings.Builder
+	var found urlCredentials
+	rest := raw
+	for first := true; ; first = false {
+		i := strings.Index(rest, "://")
+		if i < 0 {
+			break
+		}
+		out.WriteString(rest[:i+3])
+		rest = rest[i+3:]
+		last := strings.LastIndexByte(rest, '@')
+		if last < 0 {
+			break
+		}
+		end := strings.IndexAny(rest, "/?#")
+		if end < 0 {
+			end = len(rest)
+		}
+		at := strings.LastIndexByte(rest[:end], '@')
+		switch {
+		case last < end:
+			found.certain = true
+			out.WriteString("***@")
+			rest = rest[at+1:]
+		case !validHostPort(rest[at+1 : end]), at >= 0 && !plainHost(rest[at+1:end]):
+			found.certain = true
+			found.misread = found.misread || first
+			out.WriteString("***@")
+			rest = rest[last+1:]
+		default:
+			if at >= 0 {
+				found.certain = true
+				out.WriteString("***@")
+			}
+			out.WriteString(rest[at+1 : end+1]) // the host and its separator
+			if hidden := rest[end+1 : last]; hidden != "" {
+				// The "@" can close the user of a URL inside the hidden text.
+				if j := strings.LastIndex(hidden, "://"); j >= 0 && !strings.ContainsAny(hidden[j+3:], "/?#") {
+					found.certain = true
+				} else {
+					found.possible = true
+				}
+				out.WriteString("***")
+			}
+			rest = rest[last:]
+		}
+	}
+	out.WriteString(rest)
+	return out.String(), found
+}
+
+// validHostPort reports whether s can be a host with an optional port.
+func validHostPort(s string) bool {
+	name, port, _ := strings.Cut(s, ":")
+	if strings.HasPrefix(s, "[") {
+		closing := strings.IndexByte(s, ']')
+		if closing < 0 {
+			return false
+		}
+		name, port = s[1:closing], s[closing+1:]
+		if port != "" && !strings.HasPrefix(port, ":") {
+			return false
+		}
+		port = strings.TrimPrefix(port, ":")
+	}
+	if port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// plainHost reports whether s, a valid host with an optional port, is a dotted
+// name, an IP address or localhost.
+func plainHost(s string) bool {
+	name, _, _ := strings.Cut(s, ":")
+	return strings.HasPrefix(s, "[") || strings.Contains(name, ".") || strings.EqualFold(name, "localhost")
+}
+
+// findURLSpans returns where pattern matches in data. A match cut short by a
+// character the pattern does not take is extended up to the next blank, quote,
+// angle bracket or control character when an "@" lies there: it can be a
+// password. Spans do not overlap and each byte is looked at once.
+func findURLSpans(pattern *regexp.Regexp, data []byte) [][]int {
+	var out [][]int
+	stop, lastAt, prevEnd := 0, -1, 0
+	for _, loc := range pattern.FindAllIndex(data, maxScanEntry) {
+		if loc[0] < prevEnd {
+			continue // part of an extended match
+		}
+		end := loc[1]
+		if end > stop {
+			for stop = end; stop < len(data) && !isURLDelimiter(data[stop]); stop++ {
+				if data[stop] == '@' {
+					lastAt = stop
+				}
+			}
+		}
+		if lastAt >= end {
+			end = stop
+		}
+		prevEnd = end
+		out = append(out, []int{loc[0], end})
+	}
+	return out
+}
+
+func isURLDelimiter(c byte) bool {
+	return c <= ' ' || c == 0x7f || c == '"' || c == '\'' || c == '<' || c == '>'
+}
+
+// urlCredentialsIn is what the URLs in v hold. An oversized URL counts as
+// holding a password.
+func urlCredentialsIn(v string) urlCredentials {
+	var all urlCredentials
+	for _, loc := range findURLSpans(anyURLPattern, []byte(v)) {
+		raw := v[loc[0]:loc[1]]
+		if oversizedURL(raw) {
+			all.certain = true
+			continue
+		}
+		_, found := maskURLCredentials(raw)
+		all.certain = all.certain || found.certain
+		all.possible = all.possible || found.possible
+	}
+	return all
+}
+
+// hasURLCredentials reports whether a URL in v carries, or may carry, a password.
+func hasURLCredentials(v string) bool {
+	found := urlCredentialsIn(v)
+	return found.certain || found.possible
+}
+
+// maskURLsIn returns v with what maskURLCredentials hides in each of its URLs.
+func maskURLsIn(v string) string {
+	var out strings.Builder
+	done := 0
+	for _, loc := range findURLSpans(anyURLPattern, []byte(v)) {
+		masked := "***"
+		if raw := v[loc[0]:loc[1]]; !oversizedURL(raw) {
+			masked, _ = maskURLCredentials(raw)
+		}
+		out.WriteString(v[done:loc[0]])
+		out.WriteString(masked)
+		done = loc[1]
+	}
+	out.WriteString(v[done:])
+	return out.String()
+}
+
 func scanText(data []byte, source string, noteURL func(string, string), secretSets []map[string]map[string]struct{}, secretPreviews []map[string]string) {
-	for _, raw := range urlPattern.FindAll(data, maxScanEntry) {
-		clean := strings.TrimRight(string(raw), ".,;:!?)]}'\"")
+	for _, loc := range findURLSpans(urlPattern, data) {
+		clean := strings.TrimRight(string(data[loc[0]:loc[1]]), ".,;:!?)]}'\"")
 		noteURL(clean, source)
 	}
 	for i, pat := range secretPatterns {

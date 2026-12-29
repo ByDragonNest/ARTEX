@@ -6,6 +6,7 @@ import { type Query, useMutation, useQueries, useQuery, useQueryClient } from "@
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirmDelete } from "@/components/confirm-delete";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -25,9 +26,29 @@ import { retryToast, useReadState } from "@/lib/query/use-fresh-read";
 import { useQueryErrorToast } from "@/lib/query/use-query-error-toast";
 import type { MCPServer } from "@/lib/types";
 
-import { type FormState, initialMCPPageState, type MCPEditorTab, mcpPageReducer } from "./_state/mcp-page.reducer";
+import {
+  argsToText,
+  argsWarnings,
+  envToText,
+  type FormState,
+  initialMCPPageState,
+  type MCPEditorTab,
+  mcpPageReducer,
+  parseArgs,
+  parseEnv,
+} from "./_state/mcp-page.reducer";
 
 const VISIBILITY_TOAST = "mcp-visibility-failed";
+
+// What the server notes beside a working connection (mcpListNote).
+function mcpListNotes(note: string, translate: typeof t): string[] {
+  const incomplete = /incomplete list, (\d+) usable tools/.exec(note);
+  const skipped = /(\d+) tools skipped/.exec(note);
+  const notes: string[] = [];
+  if (incomplete) notes.push(translate("Incomplete tool list, {count} usable tools", { count: incomplete[1] }));
+  if (skipped) notes.push(translate("{count} tools skipped: repeated or invalid name", { count: skipped[1] }));
+  return notes.length > 0 ? notes : [note];
+}
 
 export default function MCPPage() {
   const [state, dispatch] = React.useReducer(mcpPageReducer, initialMCPPageState);
@@ -118,25 +139,6 @@ export default function MCPPage() {
     dispatch({ type: "formFieldChanged", patch });
   }
 
-  function parseEnv(text: string): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const idx = trimmed.indexOf("=");
-      if (idx > 0) {
-        const key = trimmed.slice(0, idx).trim();
-        if (key) out[key] = trimmed.slice(idx + 1).trim();
-      }
-    }
-    return out;
-  }
-  function envToText(env: Record<string, string> | undefined): string {
-    return Object.entries(env ?? {})
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n");
-  }
-
   function openAdd() {
     dispatch({ type: "newServerOpened" });
     if (draft.current) dispatch({ type: "formFieldChanged", patch: draft.current });
@@ -151,7 +153,7 @@ export default function MCPPage() {
         name: s.name,
         transport: s.transport,
         command: s.command ?? "",
-        args: (s.args ?? []).join(" "),
+        args: argsToText(s.args),
         url: s.url ?? "",
         env: envToText(s.env),
         insecure: s.insecure ?? false,
@@ -166,8 +168,17 @@ export default function MCPPage() {
     onSettled: () => {
       save.reset();
     },
-    onSuccess: (_, server) => {
+    onSuccess: (saved, server) => {
       toast.success(server.id !== undefined ? t("Saved") : t("MCP server added"));
+      if (saved.rules_left?.length) {
+        toast.warning(
+          t(
+            "Tools are named after the server: these rules and settings still use one of the two names and no longer cover both: {rules}. Update them on the interception page.",
+            { rules: saved.rules_left.join(", ") },
+          ),
+          { duration: 30000 },
+        );
+      }
       if (server.id === undefined) draft.current = null;
       if (server.id === undefined) dispatch({ type: "editorChanged", patch: { open: false } });
       reload();
@@ -190,6 +201,12 @@ export default function MCPPage() {
     }
     const current = editing ? servers.find((s) => s.id === editing.id) : undefined;
     if (editing && (!serversFresh || !current)) return;
+    const env = parseEnv(form.env, editing?.env);
+    // The line number only: the line itself may be a secret.
+    if ("badLine" in env) {
+      toast.error(t("Line {line} is not KEY=VALUE; nothing was saved", { line: env.badLine }));
+      return;
+    }
     const base =
       form.transport !== "stdio"
         ? {
@@ -197,7 +214,7 @@ export default function MCPPage() {
             url: form.url.trim(),
             command: "",
             args: [] as string[],
-            env: parseEnv(form.env), // in remote mode env holds request headers
+            env: env.env, // in remote mode env holds request headers
             insecure: form.insecure,
             ...(Number.isFinite(Number(form.timeoutSeconds)) && Number(form.timeoutSeconds) > 0
               ? { timeout_seconds: Number(form.timeoutSeconds) }
@@ -206,8 +223,8 @@ export default function MCPPage() {
         : {
             transport: "stdio" as const,
             command: form.command.trim(),
-            args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
-            env: parseEnv(form.env),
+            args: parseArgs(form.args, editing?.args),
+            env: env.env,
             insecure: false,
           };
     save.mutate({
@@ -220,16 +237,19 @@ export default function MCPPage() {
 
   const refresh = useMutation({
     mutationFn: (id: number) => api.refreshMcpServer(id),
-    onSuccess: (found, id) => {
+    onSuccess: ({ tools: found, warning }, id) => {
       void writeQueryData(queryClient, queryKeys.mcpTools(id), found);
-      toast.success(t("Found {count} tools", { count: found.length }));
+      if (warning) toast.warning(mcpListNotes(warning, t).join(" · "));
+      else toast.success(t("Found {count} tools", { count: found.length }));
       reload();
     },
     onError: (e) => toast.error(t("Refresh failed: {error}", { error: e.message })),
   });
 
+  const { confirm: confirmDelete, dialog: deleteDialog } = useConfirmDelete();
   async function removeServer(s: MCPServer) {
     if (!serversRead.seen) return;
+    if (!(await confirmDelete(s.name))) return;
     try {
       await api.deleteMcpServer(s.id);
       toast.success(t("Deleted: {name}", { name: s.name }));
@@ -319,14 +339,29 @@ export default function MCPPage() {
               />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="m-args">{t("Arguments (space-separated)")}</Label>
-              <Input
+              <Label htmlFor="m-args">{t("Arguments (one per line)")}</Label>
+              <Textarea
                 id="m-args"
                 className="font-mono"
-                placeholder="-y @modelcontextprotocol/server-filesystem /data"
+                placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/data"}
                 value={form.args}
                 onChange={(e) => setF({ args: e.target.value })}
               />
+              {argsWarnings(form.args, editing?.args).lossy && (
+                <p className="text-destructive text-xs">
+                  {t("Some saved arguments are empty or span lines: saving this changed text drops or splits them.")}
+                </p>
+              )}
+              {argsWarnings(form.args, editing?.args).padded && (
+                <p className="text-muted-foreground text-xs">
+                  {t("Spaces at the start or end of a line are part of the argument.")}
+                </p>
+              )}
+              {form.args.split("\n").some((line) => line.trim().includes(" ")) && (
+                <p className="text-muted-foreground text-xs">
+                  {t("A line with spaces is passed as a single argument.")}
+                </p>
+              )}
             </div>
           </>
         ) : (
@@ -473,11 +508,24 @@ export default function MCPPage() {
                     })}
                   </Badge>
                 ) : s.last_connect_ok === true ? (
-                  <Badge variant="secondary" className="font-normal">
-                    {t("ok {time}", {
-                      time: s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString(intlLocale) : "",
-                    })}
-                  </Badge>
+                  <>
+                    <Badge variant="secondary" className="font-normal">
+                      {t("ok {time}", {
+                        time: s.last_connect_at ? new Date(s.last_connect_at).toLocaleTimeString(intlLocale) : "",
+                      })}
+                    </Badge>
+                    {s.last_connect_err &&
+                      mcpListNotes(s.last_connect_err, t).map((note) => (
+                        <Badge
+                          key={note}
+                          variant="outline"
+                          className="font-normal"
+                          title={s.last_connect_err ?? undefined}
+                        >
+                          {note}
+                        </Badge>
+                      ))}
+                  </>
                 ) : (
                   <Badge variant="outline" className="text-muted-foreground font-normal">
                     {t("not connected yet")}
@@ -555,6 +603,7 @@ export default function MCPPage() {
           )}
         </SheetContent>
       </Sheet>
+      {deleteDialog}
     </div>
   );
 }

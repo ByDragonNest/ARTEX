@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -54,8 +56,71 @@ func syncMCPToolCache(save func(int64, []db.MCPTool) error, m *db.MCPServer, ts 
 	if slices.Equal(cachedNames, liveNames) {
 		return false
 	}
+	logRemovedMCPTools(m, ts)
 	_ = save(m.ID, tools)
 	return true
+}
+
+// mcpListNote is what the health of a connected server says beside "ok": the
+// tools work, but the list is not all the server has. The MCP page reads the
+// two counts from it.
+func mcpListNote(cl mcpClient, usable int, err error) string {
+	var notes []string
+	if errors.Is(err, mcphttp.ErrToolListIncomplete) {
+		notes = append(notes, fmt.Sprintf("incomplete list, %d usable tools (%v)", usable, err))
+	}
+	if s, ok := cl.(interface{ SkippedTools() int }); ok && s.SkippedTools() > 0 {
+		notes = append(notes, fmt.Sprintf("%d tools skipped: repeated or invalid name", s.SkippedTools()))
+	}
+	return strings.Join(notes, "; ")
+}
+
+// logRemovedMCPTools says which cached tools a complete list no longer has.
+// Rules that name them stay as they are.
+func logRemovedMCPTools(m *db.MCPServer, live []actool.CoreTool) {
+	names := make(map[string]bool, len(live))
+	for _, t := range live {
+		names[t.Name()] = true
+	}
+	var removed []string
+	for _, name := range m.Tools {
+		if !names[name] {
+			removed = append(removed, name)
+		}
+	}
+	if len(removed) > 0 {
+		log.Printf("[mcp] %q no longer lists %d tools: %q", m.Name, len(removed), removed)
+	}
+}
+
+// listMCPTools returns the tools of a connected server for one agent run, and
+// records its health and tool cache. An incomplete list is used as far as it
+// goes and noted in the health, but never saved over the cached one.
+func listMCPTools(
+	ctx context.Context,
+	cl mcpClient,
+	m *db.MCPServer,
+	updateHealth func(int64, bool, string) error,
+	save func(int64, []db.MCPTool) error,
+	shared bool,
+) ([]actool.CoreTool, bool) {
+	ts, err := cl.Tools(ctx)
+	incomplete := errors.Is(err, mcphttp.ErrToolListIncomplete)
+	if err != nil && !incomplete {
+		handleMCPToolsListError(m, err, updateHealth, logMCPFailure, log.Printf)
+		return nil, false
+	}
+	if incomplete {
+		logMCPFailure(m.Name, "tools/list", err)
+	}
+	_ = updateHealth(m.ID, true, mcpListNote(cl, len(ts), err))
+	if shared {
+		ts = filterSharedBrowserTools(ts)
+	}
+	if !incomplete {
+		syncMCPToolCache(save, m, ts)
+	}
+	return ts, true
 }
 
 // handleMCPToolsListError records a tools/list error without spamming repeated
@@ -135,12 +200,17 @@ func (c *taskMCPClient) request(ctx context.Context, req sandbox.MCPRequest) (sa
 		return sandbox.MCPResponse{}, err
 	}
 	req.Server, req.TimeoutMS = c.name, c.timeout
-	req.ScopeDomains, req.ScopeCIDRs, req.DenyRules = info.ScopeDomains, info.ScopeCIDRs, info.DenyRules
-	out, err := c.runner.MCP(ctx, c.taskID, req)
+	var out sandbox.MCPResponse
+	err := agent.SendWithPolicy(ctx, agent.CurrentSandboxExecutor(), func(_ agent.SandboxRunInfo, p agent.RunnerPolicy) error {
+		req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, req.Egress = p.ScopeDomains, p.ScopeCIDRs, p.DenyRules, p.Egress
+		var err error
+		out, err = c.runner.MCP(ctx, c.taskID, req)
+		return err
+	})
 	if ctx.Err() != nil {
 		return out, ctx.Err()
 	}
-	if sandbox.IsUnavailable(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && c.onUnavailable != nil {
+	if agent.RunnerFailureStopsTask(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && c.onUnavailable != nil {
 		c.onUnavailable(c.taskID, err)
 	}
 	if err == nil && out.Error != "" {

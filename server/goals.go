@@ -125,7 +125,14 @@ func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
 	return s.admitTaskWhen(t, "resume", true, false)
 }
 
+// admitTaskWhen with blockTimeoutRevive is the autonomous agents' path.
 func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive bool) (queued bool, err error) {
+	return s.admit(t, mode, requirePaused, blockTimeoutRevive, blockTimeoutRevive)
+}
+
+// admit is where every start or revival passes. byAgent marks a request that
+// comes from an agent: it cannot lift a pause held by the operator or by safety.
+func (s *Server) admit(t *Task, mode string, requirePaused, blockTimeoutRevive, byAgent bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -137,11 +144,19 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
 	// the lock so a request that captured a task pointer before successful deletion
 	// cannot revive that stale handle after StopTask clears its Engine maps.
+	if err := s.engine.heldError(t.ID); err != nil {
+		return false, err
+	}
 	current, exists := s.m.Task(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
 	}
-	if t.localPauseIncomplete {
+	if byAgent {
+		if err := s.agentHeld(t); err != nil {
+			return false, err
+		}
+	}
+	if t.lifecycleSnapshot().incomplete() {
 		return false, errLocalPauseIncomplete
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
@@ -192,6 +207,13 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		s.startAdmittedTask(t, "resume")
 		return false, nil
 	}
+
+	// Every start or revival by any road leaves the trace, once it succeeds.
+	defer func() {
+		if err == nil {
+			s.warnDirectEgress(t)
+		}
+	}()
 
 	// Preserve the original first-run mode across repeated admissions. Legacy
 	// queued rows have an empty queue_mode, so infer bootstrap from their graph.
@@ -245,6 +267,8 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 		if !wasQueued {
 			summary := fmt.Sprintf("Queued: concurrency limit %d reached; starts automatically once a slot frees up", limit)
 			switch {
+			case limit == 0:
+				summary = "Queued: the concurrency setting cannot be read; starts automatically once it can"
 			case !ready:
 				summary = "Queued: no runnable LLM configuration right now; starts automatically once one is available"
 			case readyBacklog:
@@ -261,7 +285,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) && s.engine.ReadyFor(task) {
+		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !lifecycle.incomplete() && !isTerminalStatus(lifecycle.Status) && s.engine.ReadyFor(task) {
 			return true
 		}
 	}
@@ -329,7 +353,7 @@ func (s *Server) reconcileConcurrency() {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Queued && !lifecycle.incomplete() && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
@@ -406,16 +430,29 @@ func (s *Server) reviveTask(t *Task) {
 }
 
 // reviveTaskFromAgent is the automatic revival callback for agent tools
-// (set_goals / add_intent via orchestration or mainagent). Unlike explicit UI
-// actions, it refuses to pull a timed-out task back to running, and shares the
-// in-flight settlement and run-budget exhaustion guards inside admitTaskWhen.
-func (s *Server) reviveTaskFromAgent(t *Task) {
+// (set_goals / add_intent via orchestration). Unlike explicit UI actions, it
+// refuses to pull a timed-out task back to running or to lift a pause it does not
+// own, and shares the settlement and run-budget guards inside admit. The result
+// is what the agent is told when a pause holds the task.
+func (s *Server) reviveTaskFromAgent(t *Task) string {
+	return s.reviveForAgent(t, true)
+}
+
+// reviveTaskFromChat is the same for the task's main agent, which may revive a
+// timed-out task on an operator turn.
+func (s *Server) reviveTaskFromChat(t *Task) string {
+	return s.reviveForAgent(t, false)
+}
+
+func (s *Server) reviveForAgent(t *Task, blockTimeoutRevive bool) string {
 	if t == nil {
-		return
+		return ""
 	}
-	if _, err := s.admitTaskWhen(t, "resume", false, true); err != nil {
+	_, err := s.admit(t, "resume", false, blockTimeoutRevive, true)
+	if err != nil {
 		log.Printf("[revive] task %s skipped automatic agent revival: %v", t.ID, err)
 	}
+	return pauseNote(err)
 }
 
 // createGoals materializes the goal node(s) under the task root (rel objective)

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -97,6 +98,7 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "Task is settling; cannot send a message to the Worker")
 		return
 	}
+	t.operatorSpoke()
 
 	node, err := t.Store.GetNode(iid)
 	if err != nil {
@@ -129,8 +131,10 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	// while task pause/delete/shutdown still stop it.
 	if err := s.engine.runDetachedIntent(s.ctx, t, iid, requestID, message, agentMessage); err != nil {
 		switch {
-		case errors.Is(err, db.ErrIntentStateConflict):
+		case errors.Is(err, db.ErrIntentStateConflict), errors.Is(err, errTaskBudgetSpent):
 			writeErr(w, http.StatusConflict, err.Error())
+		case errors.Is(err, agent.ErrConstraintsUnreadable):
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeErr(w, http.StatusInternalServerError, err.Error())
 		}

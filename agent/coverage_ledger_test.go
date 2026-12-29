@@ -261,7 +261,7 @@ func TestRecordCoverageChecksCitedTrafficIDs(t *testing.T) {
 	ts.SetTaskID(task.ID)
 	ts.SetAssetStore(d.Assets(), d.Companies())
 	checkCalls := map[string]int{}
-	ts.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) {
+	ts.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) {
 		checkCalls[id]++
 		return id == "1700000000-0001", nil
 	})
@@ -339,7 +339,7 @@ func TestRecordCoverageEnforcesTrafficTaskOwnershipPG(t *testing.T) {
 	ts.SetTaskID(taskA.ID)
 	ts.SetAssetStore(d.Assets(), d.Companies())
 	ts.SetFindingRecorder(ev)
-	ts.SetTrafficProofChecker(ev.TrafficExists)
+	ts.SetTrafficProofChecker(ev.TrafficOwnedBy)
 	ts.SetTaskTrafficChecker(ev.TrafficExistsForTask)
 
 	assertZeroCoverageRows := func(label string) {

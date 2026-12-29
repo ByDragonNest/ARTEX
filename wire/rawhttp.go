@@ -392,7 +392,8 @@ func DoRawHTTP(ctx context.Context, req RawHTTPRequest, dial DialContext) (RawHT
 		}
 		return res, werr
 	}
-	closeWrite(conn)
+	// Keep the write side open: Node and other servers take a half-close as the
+	// client leaving and drop the response.
 	res, err := readRawResponse(conn, requestMethod(req.Method))
 	res.RequestHead = append([]byte(nil), head...)
 	res.RequestBody = append([]byte(nil), body...)
@@ -428,17 +429,6 @@ func writeAllCount(conn net.Conn, data []byte) (int, error) {
 func writeAll(conn net.Conn, data []byte) error {
 	_, err := writeAllCount(conn, data)
 	return err
-}
-
-func closeWrite(conn net.Conn) {
-	if _, isTLS := conn.(*tls.Conn); isTLS {
-		// A TLS close_notify is not an HTTP half-close; ordinary HTTPS
-		// servers frame the response with Content-Length/chunked/Connection.
-		return
-	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
 }
 
 type bodyFramingKind int
@@ -732,7 +722,7 @@ func chunkedProgressAt(body []byte, start int) (complete bool, next int) {
 			if _, sep := findHeadEnd(body[i:]); sep > 0 {
 				return true, i
 			}
-			return false, i
+			return false, chunkStart
 		}
 		if size > int64(len(body)-i) {
 			return false, chunkStart

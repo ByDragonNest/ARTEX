@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/url"
 
 	"github.com/Autumn-27/artex/egress"
@@ -34,6 +35,21 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 	disableDirect := gated
 	checkRedirect := intercept.RedirectCheck("WebFetch")
 	var policyFn func(context.Context) *sandbox.EgressPolicy
+	// The global proxy is never WebFetch's proxy: the dialer goes through it
+	// after checking and pinning the target. Only the recording proxy, the one
+	// with a CA, stays, and its address is a hop rather than a target.
+	if caCert == "" && intercept.EgressManaged() {
+		proxy = ""
+	}
+	if hop := SandboxProxyHop(proxy); hop != "" && !SandboxRequired() {
+		direct := dialer
+		dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == hop {
+				ctx = intercept.WithPanelHop(ctx, hop)
+			}
+			return direct(ctx, network, addr)
+		}
+	}
 	if SandboxRequired() {
 		policyFn = func(callCtx context.Context) *sandbox.EgressPolicy {
 			if _, ok := SandboxRunInfoFromContext(callCtx); ok {

@@ -2,13 +2,16 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -72,11 +75,17 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 	defer s.engine.decInflight(t.ID)
 
 	var body struct {
-		Text      string `json:"text"`
-		VulnClass string `json:"vulnclass"`
+		// ConfirmDirectEgress: see directEgressRefused.
+		ConfirmDirectEgress bool   `json:"confirm_direct_egress"`
+		Text                string `json:"text"`
+		VulnClass           string `json:"vulnclass"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	if s.directEgressRefused(body.ConfirmDirectEgress) {
+		writeDirectEgress(w)
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -97,6 +106,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		_ = t.Store.Link(of, db.RelSpawns, id) // goal descends from the task root (origin fact)
 	}
 	t.NotifyGoal([]string{text}) // record a "human added a goal: …" trigger and wake the planner
+	t.operatorSpoke()            // agents add goals through NotifyGoal too: only this request is the operator
 	s.reviveTask(t)              // pull a completed/paused task back to running
 	node, _ := t.Store.GetNode(id)
 	if node == nil {
@@ -129,13 +139,19 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Text      string `json:"text"`
-		VulnClass string `json:"vulnclass"`
-		State     string `json:"state"`
-		Reason    string `json:"reason"`
+		// ConfirmDirectEgress: see directEgressRefused.
+		ConfirmDirectEgress bool   `json:"confirm_direct_egress"`
+		Text                string `json:"text"`
+		VulnClass           string `json:"vulnclass"`
+		State               string `json:"state"`
+		Reason              string `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	if s.directEgressRefused(body.ConfirmDirectEgress) {
+		writeDirectEgress(w)
 		return
 	}
 	// Operator waiver: settle the goal as abandoned with a recorded reason,
@@ -269,4 +285,87 @@ func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	t.NotifyGoalDeleted(text) // record a "human deleted the goal: …" trigger and wake the planner (task not revived)
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// reopenGoal is the operator taking back a met goal whose proof they do not
+// accept: the goal is open again, the planner is woken and the task revived. It
+// is a console action only, never a tool of the agents or the bots.
+func (s *Server) reopenGoal(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requestPrincipal(r); !ok {
+		writeErr(w, 403, "only an operator can reopen a goal")
+		return
+	}
+	gid, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || gid <= 0 {
+		writeErr(w, 400, "bad goal id")
+		return
+	}
+	taskID, err := s.m.pg.GoalTaskID(gid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		writeErr(w, 404, "goal not found")
+		return
+	}
+	if !s.engine.beginTaskOperation(t.ID) {
+		writeErr(w, 409, "Task is being deleted; cannot reopen goal")
+		return
+	}
+	defer s.engine.decInflight(t.ID)
+	if s.directEgressRefused(confirmedDirectEgress(r)) {
+		writeDirectEgress(w)
+		return
+	}
+	text, rejected, err := t.Store.ReopenGoal(r.Context(), gid)
+	if errors.Is(err, db.ErrGoalNotMet) {
+		writeErr(w, 409, "only a met goal can be reopened")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	t.NotifyGoalReopened(text, rejected)
+	// As reviveTaskFromChat: reviewing a proof does not lift anybody's pause.
+	// The error is kept to tell the operator why the task did not start.
+	_, reviveErr := s.admit(t, "resume", false, false, true)
+	updated, err := t.Store.GetNode(gid)
+	if err != nil || updated == nil {
+		writeErr(w, 500, "failed to read the goal back after reopening")
+		return
+	}
+	out := struct {
+		GoalDTO
+		Warning string `json:"warning,omitempty"`
+	}{GoalDTO: goalDTO(updated)}
+	if reviveErr != nil {
+		out.Warning = "the goal is open again, but the task was not resumed: " + reviveErr.Error()
+	}
+	writeJSON(w, 200, out)
+}
+
+// The descriptions prove_goal and record_capability were seeded with before a
+// capability stopped proving a goal by itself.
+const (
+	oldProveGoalDescription        = "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met. Evidence must belong to this task (facts or findings from linked tasks cannot close this task's goals). A finding closes a goal ONLY when it has at least one server-verified bound traffic_ref whose host matches the finding's asset (recomputed from current bindings, so a later bind_finding_traffic counts); an unbound finding stays recorded and visible but cannot close a goal. Non-HTTP goals (TCP, DNS, cloud without packets) can close with an observed task-scoped tool_output fact tied to a recorded tool_result activity in this task, or an observed operator_input fact that quotes a human message in this task. Facts with missing, unverified, or legacy provenance fail closed. A finding whose triage status is false_positive, duplicate, or ignored is refused. Any other evidence is refused and the goal stays open. A goal the operator has waived (abandoned) is already settled and cannot be proven met."
+	oldRecordCapabilityDescription = "Record an exploitation capability (held, required by an open goal, or closed/unreachable) in the exploitation capability ledger. A capability is a power the operator has obtained over the target (an actor can now do an action on an object), not a permission granted to this agent: scope, constraints and the intercept gate remain the agent's permission model. Evidence and confidence are mandatory; held capabilities without a proving finding/fact/traffic reference are stored as unverified and cannot satisfy a goal."
+)
+
+// seedGoalProofDescriptions brings the two descriptions of existing databases to
+// the code text. Only a system row still holding the old seeded text is
+// replaced, so an operator-edited one stays.
+func (s *Server) seedGoalProofDescriptions() {
+	old := map[string]string{"prove_goal": oldProveGoalDescription, "record_capability": oldRecordCapabilityDescription}
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if old[seed.Key] == "" {
+			continue
+		}
+		if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now() WHERE key=$2 AND system AND description=$3`,
+			seed.Desc, seed.Key, old[seed.Key]); err != nil {
+			log.Printf("[tools] upgrade %s description: %v", seed.Key, err)
+		}
+	}
 }

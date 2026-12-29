@@ -196,6 +196,11 @@ type ExecRequest struct {
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
 	DenyRules    []DenyRule        `json:"deny_rules,omitempty"`
+	// Egress replaces the three fields above. A runner older than
+	// FeatureEgressSpec ignores it, so the panel then leaves scope_domains and
+	// scope_cidrs empty: such a runner denies everything instead of applying
+	// part of the policy.
+	Egress *EgressSpec `json:"egress,omitempty"`
 	// Capture is set while traffic capture is on. A runner configured with a
 	// capture upstream then records the task's proxied HTTP(S) traffic and the
 	// worker trusts the recording CA; otherwise it only drops the panel's CA
@@ -229,6 +234,8 @@ type ExecResponse struct {
 	// ProxyHosts are the name and address the task's egress proxy answers on
 	// inside the task network: platform infrastructure, never a target.
 	ProxyHosts []string `json:"proxy_hosts,omitempty"`
+	// EgressRevision is the revision of the policy the command ran under.
+	EgressRevision uint64 `json:"egress_revision,omitempty"`
 }
 
 // KillResponse is the response body for POST /v1/tasks/{id}/kill.
@@ -251,6 +258,16 @@ type HealthResponse struct {
 	Workers int      `json:"workers"`
 	TaskIDs []string `json:"task_ids,omitempty"`
 	Version string   `json:"version"`
+	// Features lists what this runner supports beyond the original contract
+	// (Feature constants). An older runner reports none.
+	Features []string `json:"features,omitempty"`
+	// Boot is a random identifier of this run, to be sent as EgressSpec.Boot.
+	Boot string `json:"boot"`
+	// Recovering is true while the runner has not yet taken over the containers
+	// of its previous run: see ErrCodeRecovering. TaskIDs may be incomplete.
+	Recovering bool `json:"recovering,omitempty"`
+	// RecoveryBlocker says what the last recovery attempt failed on.
+	RecoveryBlocker string `json:"recovery_blocker,omitempty"`
 	// LandlockABI is the ABI visible to this runner. A worker may run on
 	// a different node or under a different runtime.
 	LandlockABI int `json:"landlock_abi"`

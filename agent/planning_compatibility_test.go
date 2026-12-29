@@ -62,7 +62,7 @@ func TestPlanningPreservesBudgetSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	step, err := s.AppendActivity(db.Activity{Worker: "fixture", Kind: "tool_result", Tool: "fixture_compare", Detail: "fixture A=2, B=3; difference=1"})
+	step, err := s.AppendActivity(db.Activity{Worker: "fixture", Kind: "tool_result", Tool: "Bash", Detail: "fixture A=2, B=3; difference=1"})
 	if err != nil {
 		t.Fatal(err)
 	}

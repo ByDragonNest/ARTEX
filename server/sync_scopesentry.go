@@ -3,14 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/notify"
 )
 
 // Asset sync (ScopeSentry data source).
@@ -103,7 +106,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
 		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds); cerr == nil {
-			if _, terr := cl.Tools(ctx); terr == nil {
+			if _, terr := cl.Tools(ctx); terr == nil || errors.Is(terr, mcphttp.ErrToolListIncomplete) {
 				resp["reachable"] = true
 			}
 			_ = cl.Close()
@@ -136,6 +139,14 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
+	if notify.IsMasked(body.APIKey) {
+		body.APIKey = ""
+	}
+	// A stored key is only sent to the address it was entered for.
+	if body.URL != "" && m.URL != "" && body.APIKey == "" && envHasValue(m.Env) && !sameEndpoint(m.URL, body.URL) {
+		writeErr(w, 400, "the address changed: enter the API key again")
+		return
+	}
 	if body.URL != "" {
 		m.URL = body.URL
 	}
@@ -159,6 +170,26 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "enabled": m.Enabled})
+}
+
+// sameEndpoint reports whether two URLs name the same destination: scheme,
+// host, port and path. The case of scheme and host, a default port written out
+// and a trailing slash change nothing; a URL that does not parse is only itself.
+func sameEndpoint(a, b string) bool {
+	key := func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "?" + raw
+		}
+		scheme := strings.ToLower(u.Scheme)
+		port := u.Port()
+		if port == "" {
+			port = map[string]string{"http": "80", "https": "443"}[scheme]
+		}
+		return fmt.Sprintf("%s %s %s %s %s %s", scheme, u.User.String(), strings.ToLower(u.Hostname()), port,
+			strings.TrimRight(u.EscapedPath(), "/"), u.RawQuery)
+	}
+	return key(a) == key(b)
 }
 
 // ---------- GET /api/sync/scopesentry/projects ----------
@@ -298,7 +329,6 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 	synced := map[string]int{"subdomain": 0, "app": 0, "service": 0, "ip": 0}
 	var companies []string
 	var warnings, errs []string
-	madeCompany := false
 
 	for _, target := range req.Targets {
 		filter := map[string]any{}
@@ -315,11 +345,13 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 						warnings = append(warnings, fmt.Sprintf("failed to create company %s: %v", name, cerr))
 					} else {
 						companies = append(companies, name)
-						madeCompany = true
 						if len(roots) > 0 {
 							// Imported from ScopeSentry, not entered by the operator:
 							// attributes assets but grants no sandbox egress.
-							cs.AddScope(cid, roots, "scopesentry:"+name, false)
+							_, _, _, refused := cs.AddScope(cid, roots, "scopesentry:"+name, false)
+							for _, why := range refused {
+								warnings = append(warnings, fmt.Sprintf("scope of company %s not imported: %s", name, why))
+							}
 						}
 					}
 				}
@@ -348,12 +380,6 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-	}
-
-	// Rebuild company attribution so freshly-synced assets attach to their company
-	// (scope was written above; assets came after).
-	if madeCompany {
-		_ = cs.RecomputeAttribution()
 	}
 
 	writeJSON(w, 200, map[string]any{

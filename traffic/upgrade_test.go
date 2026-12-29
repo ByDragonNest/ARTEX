@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -93,7 +94,7 @@ VALUES(?,'GET /x','','HTTP 200','legacy body text')`, row[0]); err != nil {
 	}
 	// 3. historical full-text index is still searchable
 	if tr.fts {
-		rows, err := tr.query("old.example.com", "", "secret-token", 0, 10)
+		rows, err := tr.query(context.Background(), "old.example.com", "", "secret-token", 0, 10)
 		if err != nil {
 			t.Fatalf("historical full-text search failed: %v", err)
 		}

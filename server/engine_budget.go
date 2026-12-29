@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
 )
 
@@ -39,7 +41,7 @@ func (e *Engine) seedBudget(taskID string, ledger *agent.BudgetLedger) error {
 	if ledger == nil || e == nil || e.m == nil || e.m.pg == nil || taskID == "" {
 		return nil
 	}
-	tokens, turns, err := e.m.pg.TaskLLMSpend(taskID)
+	tokens, turns, maxCall, err := e.m.pg.TaskLLMSpend(taskID)
 	if err != nil {
 		return fmt.Errorf("cannot restore spend from llm_usage: %w", err)
 	}
@@ -47,6 +49,7 @@ func (e *Engine) seedBudget(taskID string, ledger *agent.BudgetLedger) error {
 		return nil
 	}
 	ledger.RestoreSpend(agent.Spend{Tokens: tokens, Turns: turns})
+	ledger.RestoreMaxCall(maxCall)
 	log.Printf("[budget] task %s restored %d tokens / %d turns from llm_usage", taskID, tokens, turns)
 	return nil
 }
@@ -88,6 +91,67 @@ func budgetRoundCtx(ctx context.Context, l *agent.BudgetLedger, wrapup bool) con
 	return llmrec.WithUsageSink(ctx, m.Record)
 }
 
+// deadlineRoundCtx meters the final round of a timed-out task against the
+// wrap-up quota, without the "budget exhausted" words of a budget wrap-up.
+func deadlineRoundCtx(ctx context.Context, l *agent.BudgetLedger) context.Context {
+	m := l.StartPlannerRound(true)
+	ctx = agent.WithBudgetRound(ctx, agent.BudgetRound{Line: l.State().Line(), Meter: m})
+	return llmrec.WithUsageSink(ctx, m.Record)
+}
+
+// budgetSettleDue reports that no worker can start and no planner round can
+// run: the planner loop has to be woken to settle the task. Not while a round
+// is open: it counts as an agent, and the loop checks again after it.
+func (e *Engine) budgetSettleDue(taskID string) bool {
+	l, err := e.budgetFor(taskID)
+	if err != nil || l == nil {
+		return false
+	}
+	st := l.State()
+	return !st.Plan && !st.PlannerRunning
+}
+
+// settleUnrunnable closes a task with no open goal whose queued intent the
+// budget cannot run: nothing else would ever end it. No model call. A running or
+// paused intent (an operator's answer included) keeps the task open.
+func (e *Engine) settleUnrunnable(t *Task) bool {
+	l, err := e.budgetFor(t.ID)
+	if err != nil || l == nil || !l.NoWorkerPossible() || e.IsPaused(t.ID) {
+		return false
+	}
+	ready, err := t.Store.ReadyFrontier(1)
+	if err != nil || len(ready) == 0 {
+		return false
+	}
+	intents, err := t.Store.ListAllByKind(db.KindIntent, 200)
+	if err != nil || slices.ContainsFunc(intents, func(n *db.Node) bool { return n.State == "running" || n.State == "paused" }) {
+		return false
+	}
+	if !e.beginTaskOperation(t.ID) {
+		return false
+	}
+	defer e.decInflight(t.ID)
+	mu := e.taskTimeoutMu(t.ID)
+	mu.Lock()
+	marked := e.markSettling(t.ID)
+	mu.Unlock()
+	if !marked {
+		return false // a settle is already under way
+	}
+	won, err := e.m.SetTaskStatusGuarded(t.ID, "timeout", db.EndReasonBudget)
+	if err != nil || !won {
+		if err != nil {
+			log.Printf("[budget] task %s failed to settle: %v", t.ID, err)
+		}
+		e.settling.Delete(t.ID)
+		return false
+	}
+	e.cancelExec(t.ID, agent.AbortTaskEnded)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+		Summary: "Task run budget exhausted: the queued intent was not executed, task stopped (final state timeout). Raise ARTEX_TASK_BUDGET_TOKENS (or ARTEX_TASK_BUDGET_TURNS, whichever ran out) and restart the task"})
+	return true
+}
+
 // budgetBlocksClaim reports whether a worker must not claim a new intent: the
 // remaining task budget is below one worker's cost estimate, or the wrap-up started.
 func (e *Engine) budgetBlocksClaim(taskID string) bool {
@@ -107,6 +171,11 @@ func (e *Engine) checkPlanBudget(taskID string) error {
 	return nil
 }
 
+// meterContext makes ctx meter its calls and clamp its turns on m.
+func meterContext(ctx context.Context, m *agent.IntentMeter) context.Context {
+	return llmrec.WithUsageSink(agent.WithIntentMeter(ctx, m), m.Record)
+}
+
 // budgetIntent opens the meter of one worker run: ctx meters its calls and
 // clamps its turns; the returned meter feeds the tool hook. nil = no budget.
 func budgetIntent(ctx context.Context, l *agent.BudgetLedger) (context.Context, *agent.IntentMeter) {
@@ -114,5 +183,5 @@ func budgetIntent(ctx context.Context, l *agent.BudgetLedger) (context.Context, 
 		return ctx, nil
 	}
 	m := l.StartIntent()
-	return llmrec.WithUsageSink(agent.WithIntentMeter(ctx, m), m.Record), m
+	return meterContext(ctx, m), m
 }

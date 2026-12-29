@@ -196,7 +196,7 @@ func TestProveGoalRequiresObservedFact(t *testing.T) {
 		[]int64{seedFindingAsset(t, d, task, "https://guard.example.test/api/users")})
 
 	tsx := NewToolSet(s, "planner")
-	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-guard-1", nil })
+	tsx.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) { return id == "ex-guard-1", nil })
 	prove := func(goal, ev int64) actool.Result {
 		return callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(ev, 10)+`,"reason":"x"}`)
 	}
@@ -266,7 +266,8 @@ func TestRenderTriggersHintOrigin(t *testing.T) {
 	env := newDataEnvelope()
 	framed := "\n" + env.wrap("hints", "h1") + "\n"
 	for origin, want := range map[string]string{
-		"human":        "- [operator] The human (via the main agent) added a strategic hint: h1",
+		"human":        "- [operator] The human added a strategic hint: h1",
+		"mainagent":    "- The main agent added a strategic hint: " + framed,
 		"orchestrator": "- A cross-task orchestration added a strategic hint: " + framed,
 		"worker-3":     "- An agent (worker-3) added a strategic hint: " + framed,
 		"":             "- A source that was not recorded added a strategic hint: " + framed,
@@ -331,7 +332,7 @@ func TestProveGoalCompletesWithWaivedGoal(t *testing.T) {
 		[]int64{seedFindingAsset(t, d, task, "https://guard.example.test/api/users")})
 
 	tsx := NewToolSet(s, "planner")
-	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-waived-1", nil })
+	tsx.SetTrafficProofChecker(func(_ context.Context, id string, _ []string) (bool, error) { return id == "ex-waived-1", nil })
 	res := callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(f.NodeID, 10)+`,"reason":"x"}`)
 	if res.IsError {
 		t.Fatalf("prove with a waived sibling goal: %q", res.Flatten())

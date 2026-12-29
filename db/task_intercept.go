@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 )
 
 // TaskInterceptRuleInput is one task-level rule supplied at task creation.
@@ -13,6 +15,9 @@ type TaskInterceptRuleInput struct {
 	Kind    string `json:"kind"`
 	Pattern string `json:"pattern"`
 	Note    string `json:"note"`
+	// Confirm repeats the normalized value of a broad allow rule, the operator's
+	// explicit approval of it. Not stored.
+	Confirm string `json:"confirm,omitempty"`
 }
 
 const taskInterceptRuleCols = `id, enabled, action, kind, pattern, note, created_at, updated_at`
@@ -70,8 +75,12 @@ func normalizeRuleAction(action string) string {
 	return "block"
 }
 
-// CreateTaskInterceptRule inserts a rule under a task.
-func (s *AssetStore) CreateTaskInterceptRule(taskID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+// CreateTaskInterceptRule inserts a rule under a task. confirm is the
+// operator's explicit approval of a broad allow rule (see ScopeConfirmError).
+func (s *AssetStore) CreateTaskInterceptRule(taskID int64, action, kind, pattern, note string, enabled bool, confirm ...string) (AssetInterceptRule, error) {
+	if err := checkAllowRule(action, kind, pattern, strings.Join(confirm, "")); err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)
@@ -82,7 +91,10 @@ RETURNING `+taskInterceptRuleCols,
 
 // UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
 // by task_id so a rule can only be edited through its owning task).
-func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool, confirm ...string) (AssetInterceptRule, error) {
+	if err := checkAllowRule(action, kind, pattern, strings.Join(confirm, "")); err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 UPDATE task_intercept_rules
    SET enabled=$3, action=$4, kind=$5, pattern=$6, note=$7
@@ -102,8 +114,21 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 	return n > 0, nil
 }
 
-// ToggleTaskInterceptRule flips the enabled state of a task's rule.
-func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
+// ToggleTaskInterceptRule flips the enabled state of a task's rule. Switching a
+// broad allow rule back on takes the confirmation that creating it takes;
+// switching one off is always possible.
+func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool, confirm ...string) error {
+	if enabled {
+		var action, kind, pattern string
+		err := s.db.QueryRow(`SELECT action, kind, pattern FROM task_intercept_rules WHERE id=$1 AND task_id=$2`,
+			ruleID, taskID).Scan(&action, &kind, &pattern)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err := checkAllowRule(action, kind, pattern, strings.Join(confirm, " ")); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
 	return err
 }
@@ -112,6 +137,9 @@ func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool)
 // transaction (mirrors insertTaskCompanies).
 func insertTaskInterceptRules(tx *sql.Tx, taskID int64, rules []TaskInterceptRuleInput) error {
 	for _, r := range rules {
+		if err := checkAllowRule(r.Action, r.Kind, r.Pattern, r.Confirm); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)`, taskID, r.Enabled, normalizeRuleAction(r.Action), r.Kind, r.Pattern, r.Note); err != nil {

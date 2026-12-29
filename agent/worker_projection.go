@@ -62,10 +62,11 @@ func (t *ToolSet) extractIntentHostsFromNode(intent *db.Node) []string {
 		AssetIDs []json.RawMessage `json:"asset_ids"`
 	}
 	_ = json.Unmarshal(intent.Payload, &payload)
-	hosts := t.extractIntentTargetHosts(intentItem{
+	// These go into the worker's prompt: only assets the task may read.
+	hosts := t.intentHosts(intentItem{
 		Summary:  payload.Summary,
 		AssetIDs: payload.AssetIDs,
-	})
+	}, func(ids []int64) ([]*db.Asset, error) { return t.as.GetVisibleByIDs(t.taskID, ids) })
 	if len(hosts) == 0 && payload.Summary != "" {
 		// Also pick up bare host-like tokens from payload.summary (e.g. "api.example.com/v1").
 		for _, tok := range strings.Fields(payload.Summary) {

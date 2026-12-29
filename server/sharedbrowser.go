@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -139,8 +140,9 @@ type sharedBrowser struct {
 	parent context.Context
 	cfg    sharedBrowserConfig
 
-	launchMu sync.Mutex // serializes Ensure/stop
-	castMu   sync.Mutex // serializes refreshScreencast
+	launchMu sync.Mutex    // serializes Ensure/stop
+	epoch    atomic.Uint64 // bumped when the route changes
+	castMu   sync.Mutex    // serializes refreshScreencast
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
@@ -337,7 +339,9 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string, headed bool) []st
 		args = append(args, "--no-sandbox")
 	}
 	if proxy != "" {
-		args = append(args, "--proxy-server="+proxy)
+		// "<-loopback>": Chromium otherwise connects localhost and link-local
+		// addresses itself, past the proxy that refuses them.
+		args = append(args, "--proxy-server="+proxy, "--proxy-bypass-list=<-loopback>")
 	}
 	if caSPKI != "" {
 		// Pin only ARTEX's recording-proxy CA public key; never disable TLS verification globally.
@@ -368,6 +372,7 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		}
 	}
 
+	epoch := b.epoch.Load() // the proxy argument is as old as this call
 	b.launchMu.Lock()
 	defer b.launchMu.Unlock()
 	b.mu.Lock()
@@ -391,6 +396,10 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		b.stopLocked()
 	}
 	err := b.launch(ctx, scope, proxy, caSPKI)
+	if err == nil && b.epoch.Load() != epoch {
+		b.stopLocked()
+		err = errors.New("the network route changed while the shared browser was starting; try again")
+	}
 	b.mu.Lock()
 	if err != nil {
 		b.lastErr = err.Error()
@@ -610,6 +619,26 @@ func (b *sharedBrowser) Stop() {
 	b.launchMu.Lock()
 	defer b.launchMu.Unlock()
 	b.stopLocked()
+}
+
+// browserStopWait bounds how long a change of route waits for the browser.
+const browserStopWait = 3 * time.Second
+
+// StopWithin is Stop for a change of the route: it waits at most d. A launch
+// still running by then was started on the old route, so it discards its
+// browser when it ends.
+func (b *sharedBrowser) StopWithin(d time.Duration) {
+	b.epoch.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		log.Printf("[browser] still starting after %s; it stops as soon as it is up", d)
+	}
 }
 
 // Running reports whether the browser is up.

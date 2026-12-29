@@ -149,3 +149,17 @@ export function syncWorkbenchReducer(state: SyncWorkbenchState, action: SyncWork
       return { ...state, syncResult: action.result };
   }
 }
+
+// A stored API key is kept only while the data source keeps its address: scheme,
+// host, port and path. The server applies the same rule.
+export function addressChanged(stored: string | undefined, typed: string): boolean {
+  const key = (raw: string) => {
+    try {
+      const u = new URL(raw.trim());
+      return [u.protocol, u.username, u.password, u.host, u.pathname.replace(/\/+$/, ""), u.search].join(" ");
+    } catch {
+      return raw.trim();
+    }
+  };
+  return Boolean(stored) && typed.trim() !== "" && key(stored as string) !== key(typed);
+}

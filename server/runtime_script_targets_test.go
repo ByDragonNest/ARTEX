@@ -87,7 +87,7 @@ func TestRuntimeScriptDefaultBlockRulesKeepApproval(t *testing.T) {
 	t.Cleanup(func() { _ = f.pg.DeleteTask(task.ID) })
 	gate := intercept.New(f.pg)
 	scope := intercept.TargetScope{TaskID: strconv.FormatInt(task.ID, 10), Enabled: func() bool { return true }, Interceptor: gate}
-	ctx := intercept.WithRuntimeEgress(intercept.WithTargetScope(t.Context(), scope))
+	ctx := intercept.WithRuntimeEgress(intercept.WithTargetScope(t.Context(), scope), scope.TaskID)
 	requests, res := gate.CheckTargets(ctx, scope, "Bash", []byte(`{"command":"printf 'https://nonexistent.invalid/path'"}`))
 	if res.Code != "" || len(requests) != 1 || requests[0].Reason != "no_pin" {
 		t.Fatalf("default rules lost classic approval: %+v %+v", requests, res)

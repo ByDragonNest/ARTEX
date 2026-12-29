@@ -229,11 +229,16 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 
 	t.Run("stays_met_when_observed_tool_output_fact_proves_goal", func(t *testing.T) {
 		_, es, fidA, fnidA, gid := newTaskWithProvedGoal(t, "finding-and-fact")
+		act, err := es.AppendActivity(Activity{Worker: "worker-1", Kind: "tool_result", Tool: "Bash", Detail: "uid=0(root)"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		factID, err := es.AddNode(KindFact, map[string]any{
-			"summary":    "admin shell confirmed",
-			"confidence": "observed",
-			"source":     "tool_output",
-			"provenance": "activity_verified",
+			"summary":                "admin shell confirmed",
+			"confidence":             "observed",
+			"source":                 "tool_output",
+			"provenance":             "recorded_activity",
+			"provenance_activity_id": act,
 		}, 0, "confirmed", "worker-1", nil)
 		if err != nil {
 			t.Fatal(err)
